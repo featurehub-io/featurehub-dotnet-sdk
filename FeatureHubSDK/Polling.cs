@@ -44,6 +44,7 @@ namespace FeatureHubSDK
     private string _etag;
     private string _etagRequest;
     private bool _closed;
+    private bool _closedForGood;
     private bool _stale;
     private bool _dead;
 
@@ -223,7 +224,7 @@ namespace FeatureHubSDK
 
       lock (_lock)
       {
-        if (Finished) return Task.CompletedTask;
+        if (Finished || _closedForGood) return Task.CompletedTask;
 
         if (!_contextRequest.IsCompleted && header == (_header ?? "")) return _contextRequest;
 
@@ -266,7 +267,7 @@ namespace FeatureHubSDK
         lock (_lock)
         {
           started = _clock.Elapsed;
-          if (Finished || _closed && !evenIfClosed || !forced && started < _nextAllowed) return;
+          if (Finished || _closedForGood || _closed && !evenIfClosed || !forced && started < _nextAllowed) return;
           header = _header ?? "";
           context = _context.Token;
         }
@@ -387,6 +388,22 @@ namespace FeatureHubSDK
       }
 
       _closing.Cancel();
+    }
+
+    /// <summary>
+    /// Closes, as the configuration has been: not even a new context's features are fetched after this.
+    /// </summary>
+    internal void CloseForGood()
+    {
+      CancellationTokenSource context;
+      lock (_lock)
+      {
+        _closedForGood = true;
+        context = _context;
+      }
+
+      context.Cancel();
+      Close();
     }
   }
 

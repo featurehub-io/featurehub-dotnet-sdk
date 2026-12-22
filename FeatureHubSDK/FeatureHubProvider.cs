@@ -38,6 +38,8 @@ namespace FeatureHubSDK
     // OpenFeature says we are ready once InitializeAsync has returned, and our own events have to come after that
     private static readonly TimeSpan AfterReady = TimeSpan.FromMilliseconds(100);
 
+    private static readonly TimeSpan AskAgain = TimeSpan.FromMilliseconds(500);
+
     private readonly EdgeFeatureHubConfig _config;
     private readonly FeatureHubProviderOptions _options;
     private readonly object _lock = new object();
@@ -87,7 +89,7 @@ namespace FeatureHubSDK
         throw;
       }
 
-      var settled = await _repository.WaitUntilSettled(_options.WaitForReady, cancel).ConfigureAwait(false);
+      var settled = await WaitUntilSettled(cancel).ConfigureAwait(false);
 
       if (_repository.Readyness == Readyness.Failed)
       {
@@ -109,6 +111,26 @@ namespace FeatureHubSDK
       SendEvents();
       throw new GeneralException(
         $"FeatureHub did not become ready within {_options.WaitForReady.TotalSeconds} seconds");
+    }
+
+    private async Task<bool> WaitUntilSettled(CancellationToken cancel)
+    {
+      if (_options.WaitForReady != Timeout.InfiniteTimeSpan)
+      {
+        return await _repository.WaitUntilSettled(_options.WaitForReady, cancel).ConfigureAwait(false);
+      }
+
+      // OpenFeature uses no flag until this ends, and with passive polling only that asks for features again. The
+      // connection decides whether it is time to.
+      using (var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel, _shutdown.Token))
+      {
+        while (!await _repository.WaitUntilSettled(AskAgain, stop.Token).ConfigureAwait(false))
+        {
+          _ = _config.EdgeService.PollSafely();
+        }
+      }
+
+      return true;
     }
 
     private void Connect(EvaluationContext context)

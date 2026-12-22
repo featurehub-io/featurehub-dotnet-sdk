@@ -197,6 +197,7 @@ namespace FeatureHubSDK
   public class ServerEvalFeatureContext : BaseClientContext
   {
     private readonly EdgeServiceSource _edgeServiceSource;
+    private readonly object _connecting = new object();
     private IEdgeService _currentEdgeService;
     private string _xHeader;
 
@@ -238,13 +239,15 @@ namespace FeatureHubSDK
         }
       }
 
-      if (_currentEdgeService == null)
+      IEdgeService edgeService;
+      lock (_connecting)
       {
-        _currentEdgeService = _edgeServiceSource(_repository, _config);
+        // one connection, however many threads are the first to build this
+        edgeService = _currentEdgeService ?? (_currentEdgeService = _edgeServiceSource(_repository, _config));
       }
 
-      (_currentEdgeService as PollingEdgeService)?.SetContext(((IAttributeSource) this).Attributes);
-      await _currentEdgeService.ContextChange(_xHeader);
+      (edgeService as PollingEdgeService)?.SetContext(((IAttributeSource) this).Attributes);
+      await edgeService.ContextChange(newHeader);
 
       return this;
     }

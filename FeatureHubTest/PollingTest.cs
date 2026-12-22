@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using FeatureHubSDK;
 using NUnit.Framework;
@@ -343,6 +344,114 @@ namespace FeatureHubTest
 
       Assert.That(Server.Requests.Length, Is.EqualTo(before + 1));
       Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("userkey=orm"));
+    }
+
+    // one-connection
+    [Test]
+    public async Task StartingFromSeveralThreadsMakesOneConnection([Values] ConnectionMode mode, [Values] bool ownRepository)
+    {
+      Server.Handler = async r =>
+      {
+        if (mode != ConnectionMode.Streaming)
+        {
+          await r.Answer(200, Environment());
+          return;
+        }
+
+        await r.OpenStream();
+        await r.Event("features", $"[{Feature()}]");
+        await r.Hold();
+      };
+      var config = Mode(Config(ServerKey), mode, Ms(60000));
+      var context = config.NewContext(ownRepository ? new FeatureHubRepository() : null).UserKey("ling");
+      using (var together = new Barrier(20))
+      {
+        await Task.WhenAll(Enumerable.Range(0, 20).Select(_ => Task.Factory.StartNew(() =>
+        {
+          together.SignalAndWait();
+          return context.Build();
+        }, TaskCreationOptions.LongRunning).Unwrap()));
+      }
+
+      await Task.Delay(50);
+      Assert.That(context["pastry"].StringValue, Is.EqualTo("tofu"));
+      Assert.That(Server.Requests.Length, Is.EqualTo(1));
+      await config.Close();
+      if (mode == ConnectionMode.Streaming) await Eventually(() => Server.Requests[0].Closed.IsCancellationRequested);
+    }
+
+    private static EdgeFeatureHubConfig Mode(EdgeFeatureHubConfig config, ConnectionMode mode, TimeSpan interval) =>
+      mode == ConnectionMode.Streaming ? config.UseStreaming()
+      : mode == ConnectionMode.ActivePolling ? config.UseActivePolling(interval) : config.UsePassivePolling(interval);
+
+    [Test]
+    public async Task AClosedConfigurationNeverConnectsAgain([Values] ConnectionMode mode,
+      [Values(ClientKey, ServerKey)] string key, [Values] bool ownRepository, [Values] bool started)
+    {
+      Server.Handler = r => r.Answer(503);
+      var config = Mode(Config(key, new ConnectionOptions {ReconnectPolicy = Quickly()}), mode, Ms(10));
+      IClientContext New() => config.NewContext(ownRepository ? new FeatureHubRepository() : null);
+
+      var context = New();
+      if (started)
+      {
+        _ = context.UserKey("ling").Build();
+        _ = context["pastry"].StringValue;
+        await Eventually(() => Server.Requests.Length > 1 || mode == ConnectionMode.PassivePolling && Server.Requests.Length == 1);
+      }
+
+      await config.Close();
+      await Task.Delay(50);
+      var before = Server.Requests.Length;
+
+      foreach (var built in new[] {context, New()})
+      {
+        await built.UserKey("orm").Build();
+        Assert.That(built["pastry"].StringValue, Is.Null);
+      }
+
+      await config.Init();
+      await Task.Delay(50);
+      Assert.That(Server.Requests.Length, Is.EqualTo(before));
+    }
+
+    [Test]
+    public async Task ClosingAbandonsAContextsRequestAndThoseWaiting()
+    {
+      Server.Handler = r => r.Hold();
+      var config = Config(ServerKey).UsePassivePolling(Ms(10));
+      var context = config.NewContext();
+      var ling = context.UserKey("ling").Build();
+      await Eventually(() => Server.Requests.Length == 1);
+      await config.Close();
+      Assert.That(await Task.WhenAny(ling, Task.Delay(5000)), Is.SameAs(ling));
+      await Eventually(() => Server.Requests[0].Closed.IsCancellationRequested);
+    }
+
+    // passive-asks-again
+    [Test]
+    public async Task ReadingAsksAgainForAContextWhoseRequestFailed([Values("pastry", "nowhere")] string key,
+      [Values] bool first)
+    {
+      var up = !first;
+      Server.Handler = r => up ? r.Answer(200, Environment(Feature(value: $"\"{r.Header("x-featurehub")}\""))) : r.Answer(503);
+      var context = await Config(ServerKey).UsePassivePolling(Ms(100)).NewContext().UserKey("ling").Build();
+      if (!first)
+      {
+        up = false;
+        await context.UserKey("orm").Build();
+      }
+
+      var before = Server.Requests.Length;
+      for (var i = 0; i < 20; i++) _ = context[key].StringValue;
+      await Task.Delay(20);
+      Assert.That(Server.Requests.Length, Is.EqualTo(before), "within the interval");
+
+      up = true;
+      await Task.Delay(120);
+      for (var i = 0; i < 20; i++) _ = context[key].StringValue;
+      await Eventually(() => context.Repository["pastry"].StringValue == (first ? "userkey=ling" : "userkey=orm"));
+      Assert.That(Server.Requests.Length, Is.EqualTo(before + 1));
     }
 
     [Test]

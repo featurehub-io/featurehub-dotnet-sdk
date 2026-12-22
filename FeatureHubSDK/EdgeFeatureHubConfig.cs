@@ -407,7 +407,7 @@ namespace FeatureHubSDK
           if (_edgeService == null)
           {
             _edgeService = CreateEdgeService(Repository);
-            if (_closed) _edgeService.Close();
+            if (_closed) _edgeService.CloseForGood();
           }
 
           return _edgeService;
@@ -497,7 +497,7 @@ namespace FeatureHubSDK
         }
       }
 
-      edgeService.Close();
+      edgeService.CloseForGood();
       return edgeService;
     }
 
@@ -645,8 +645,8 @@ namespace FeatureHubSDK
         _contextEdgeServices.Clear();
       }
 
-      foreach (var context in contexts) context.Close();
-      edgeService?.Close();
+      foreach (var context in contexts) context.CloseForGood();
+      edgeService?.CloseForGood();
       await CloseStores().ConfigureAwait(false);
     }
 

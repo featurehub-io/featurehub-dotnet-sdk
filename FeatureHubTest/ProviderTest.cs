@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using FeatureHubSDK;
 using IO.FeatureHub.SSE.Model;
@@ -227,6 +228,43 @@ namespace FeatureHubTest
       await Eventually(() => _client.GetStringValueAsync("pastry", "x").Result == "tofu");
       await Eventually(() => _client.ProviderStatus == ProviderStatus.Ready);
       Assert.That(_events, Is.EqualTo(new[] {"Error", "Ready"}));
+    }
+
+    [Test]
+    public async Task WaitingWithNoLimitAsksAgain([Values(ClientKey, ServerKey)] string key)
+    {
+      Server.Handler = r => r.Number < 3 ? r.Answer(503) : r.Answer(200, Environment());
+      var provided = Provide(Polling(key, 100), Timeout.Infinite);
+      Assert.That(await Task.WhenAny(provided, Task.Delay(5000)), Is.SameAs(provided));
+      Assert.That(_client.ProviderStatus, Is.EqualTo(ProviderStatus.Ready));
+      Assert.That(Server.Requests.Length, Is.EqualTo(3));
+      Assert.That(Server.Requests[2].At - Server.Requests[1].At, Is.GreaterThanOrEqualTo(TimeSpan.FromMilliseconds(95)));
+    }
+
+    [Test]
+    public async Task ShuttingDownEndsAWaitWithNoLimit()
+    {
+      Server.Handler = r => r.Answer(503);
+      var provider = new FeatureHubProvider(Polling(), new FeatureHubProviderOptions {WaitForReady = Timeout.InfiniteTimeSpan});
+      var initialised = provider.InitializeAsync(EvaluationContext.Empty);
+      await Eventually(() => Server.Requests.Length == 1);
+      await provider.ShutdownAsync();
+      Assert.That(await Task.WhenAny(initialised, Task.Delay(5000)), Is.SameAs(initialised));
+      Assert.That(initialised.IsCanceled);
+    }
+
+    [Test]
+    public async Task AContextWhoseRequestFailedIsAskedForAgain()
+    {
+      var up = true;
+      Server.Handler = r => up ? Echo(r) : r.Answer(503);
+      await Provide(Polling(ServerKey, 100), 50);
+      up = false;
+      Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x", Context("orm"))), Is.EqualTo("x ERROR - ProviderNotReady"));
+      up = true;
+      await Task.Delay(120);
+      await Eventually(() => _client.GetStringValueAsync("pastry", "x", Context("orm")).Result == "userkey=orm");
+      Assert.That(Server.Requests.Count(r => r.Header("x-featurehub") == "userkey=orm"), Is.EqualTo(2));
     }
 
     [Test]

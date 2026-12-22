@@ -55,6 +55,15 @@ namespace FeatureHubSDK
       }
     }
 
+    /// <summary>
+    /// Closes, as the configuration has been, so that nothing connects again.
+    /// </summary>
+    public static void CloseForGood(this IEdgeService edge)
+    {
+      if (edge is PollingEdgeService polling) polling.CloseForGood();
+      else edge.Close();
+    }
+
     private static void Failed(IEdgeService edge, Exception e) =>
       Log.Exception(edge, "featurehub: the features could not be refreshed", e);
   }
