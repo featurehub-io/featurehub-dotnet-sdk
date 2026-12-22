@@ -210,7 +210,7 @@ namespace FeatureHubSDK
       get
       {
         // we tell edge to poll if it hasn't already, it also lets the timeout go do an update in the background
-        _currentEdgeService?.Poll();
+        _currentEdgeService?.PollSafely();
 
         return _repository.GetFeature(name);
       }
@@ -271,7 +271,7 @@ namespace FeatureHubSDK
       get
       {
         // we tell edge to poll if it hasn't already, it also lets the timeout go do an update in the background
-        _edgeService?.Poll();
+        _edgeService?.PollSafely();
         
         return _repository.GetFeature(name).WithContext(this);
       }

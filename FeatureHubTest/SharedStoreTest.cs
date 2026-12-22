@@ -221,6 +221,60 @@ namespace FeatureHubTest
     }
 
     [Test]
+    public async Task AProviderThatBecomesReadyLateKeepsItsStores([Values] bool isCache)
+    {
+      _server.Set(null);
+      var store = new Store(_server, isCache);
+      var status = 503;
+      using (var server = new FakeServer(r => r.Answer(status, ServerTest.Environment(ServerTest.Feature("ling")))))
+      {
+        PollingLimits.TestMode = true;
+        try
+        {
+          var config = new EdgeFeatureHubConfig(server.Url, "kwong/ling*orm").AddStore(store)
+            .UseActivePolling(TimeSpan.FromMilliseconds(20));
+          var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(50)});
+          Assert.ThrowsAsync<OpenFeature.Error.GeneralException>(() => provider.InitializeAsync(OpenFeature.Model.EvaluationContext.Empty));
+          Assert.That(store.ConnectionClosed, Is.False);
+
+          status = 200;
+          await Holds("id-ling:1");
+          await provider.ShutdownAsync();
+          Assert.That(store.ConnectionClosed);
+        }
+        finally
+        {
+          PollingLimits.TestMode = false;
+        }
+      }
+    }
+
+    [Test]
+    public async Task AProviderRejectedLateClosesItsStores()
+    {
+      var store = new Store(_server, false);
+      var status = 503;
+      using (var server = new FakeServer(r => r.Answer(status)))
+      {
+        PollingLimits.TestMode = true;
+        try
+        {
+          var config = new EdgeFeatureHubConfig(server.Url, "kwong/ling*orm").AddStore(store)
+            .UseActivePolling(TimeSpan.FromMilliseconds(20));
+          var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(50)});
+          Assert.ThrowsAsync<OpenFeature.Error.GeneralException>(() => provider.InitializeAsync(OpenFeature.Model.EvaluationContext.Empty));
+          status = 403;
+          await ServerTest.Eventually(() => store.ConnectionClosed);
+          await provider.ShutdownAsync();
+        }
+        finally
+        {
+          PollingLimits.TestMode = false;
+        }
+      }
+    }
+
+    [Test]
     public async Task ReadOnlyFeaturesReplaceAYamlStoresWhateverTheOrder([Values] bool addedLater)
     {
       var file = System.IO.Path.GetTempFileName();

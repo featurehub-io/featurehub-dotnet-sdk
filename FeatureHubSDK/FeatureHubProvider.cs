@@ -80,6 +80,12 @@ namespace FeatureHubSDK
         await _config.CloseStores().ConfigureAwait(false);
         throw new ProviderFatalException(e.Message, e);
       }
+      catch (Exception)
+      {
+        // a connection of the application's own could not start
+        await _config.CloseStores().ConfigureAwait(false);
+        throw;
+      }
 
       var settled = await _repository.WaitUntilSettled(_options.WaitForReady, cancel).ConfigureAwait(false);
 
@@ -98,10 +104,9 @@ namespace FeatureHubSDK
         return;
       }
 
+      // the connection and the stores carry on
       BecomeReadyLater();
       SendEvents();
-      // a read-only store is the only source of features, so it carries on looking for them
-      if (!_config.IsReadOnly) await _config.CloseStores().ConfigureAwait(false);
       throw new GeneralException(
         $"FeatureHub did not become ready within {_options.WaitForReady.TotalSeconds} seconds");
     }
@@ -154,6 +159,7 @@ namespace FeatureHubSDK
       if (_repository.Readyness == Readyness.Failed)
       {
         Emit(ProviderEventTypes.ProviderError, "FeatureHub rejected the connection", ErrorType.ProviderFatal);
+        await _config.CloseStores().ConfigureAwait(false);
         return;
       }
 
@@ -272,7 +278,12 @@ namespace FeatureHubSDK
           return Error(ErrorType.ProviderFatal, "FeatureHub rejected the connection.");
         }
 
-        if (!_repository.HasFeatures) return Error(ErrorType.ProviderNotReady, "There are no features yet.");
+        if (!_repository.HasFeatures)
+        {
+          // when polling passively, nothing else asks for them again
+          _ = _config.EdgeService.PollSafely();
+          return Error(ErrorType.ProviderNotReady, "There are no features yet.");
+        }
 
         var attributes = Map(context);
         FeatureEvaluation evaluation;
@@ -358,7 +369,7 @@ namespace FeatureHubSDK
     /// </summary>
     private async Task Refresh(CancellationToken cancel)
     {
-      var refresh = _config.EdgeService.Poll();
+      var refresh = _config.EdgeService.PollSafely();
       if (refresh.IsCompleted || _repository.Readyness != Readyness.Ready) return;
 
       using (var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel))

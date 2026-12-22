@@ -29,6 +29,36 @@ namespace FeatureHubSDK
     Task Poll();
   }
 
+  internal static class EdgeServices
+  {
+    /// <summary>
+    /// Polls because a feature is being used. A failure, which only a connection of the application's own can have, is
+    /// logged, and the features held are used.
+    /// </summary>
+    public static Task PollSafely(this IEdgeService edge)
+    {
+      try
+      {
+        var poll = edge.Poll() ?? Task.CompletedTask;
+        if (poll.Status != TaskStatus.RanToCompletion)
+        {
+          poll.ContinueWith(t => Failed(edge, t.Exception), CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        }
+
+        return poll;
+      }
+      catch (Exception e)
+      {
+        Failed(edge, e);
+        return Task.CompletedTask;
+      }
+    }
+
+    private static void Failed(IEdgeService edge, Exception e) =>
+      Log.Exception(edge, "featurehub: the features could not be refreshed", e);
+  }
+
   /// <summary>
   /// Streams features from FeatureHub, over server sent events.
   /// </summary>

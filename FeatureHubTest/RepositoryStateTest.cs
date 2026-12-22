@@ -104,6 +104,61 @@ namespace FeatureHubTest
       Assert.That(changed, Is.EqualTo(new[] {"ling-orm", "ling-orm"}));
     }
 
+    // late-delete
+    [TestCase("{\"id\":\"id-ling\",\"key\":\"ling-orm\",\"version\":9}", true)]
+    [TestCase("{\"id\":\"id-ling\",\"version\":9}", true)]
+    [TestCase("{\"id\":\"id-orm\",\"key\":\"ling-orm\"}", false)]
+    [TestCase("{\"id\":\"id-orm\"}", false)]
+    [TestCase("{\"key\":\"ling-orm\"}", false)]
+    [TestCase("{\"id\":\"\",\"key\":\"ling-orm\"}", false)]
+    public void ADeleteIsOfTheFeatureWithItsId(string deleted, bool kept)
+    {
+      _repository.UpdateFeatures(new[] {SpecVectorsTest.State("id-orm", 1, "ling-orm", "new")});
+      _repository.Notify(SSEResultState.DeleteFeature, deleted);
+      Assert.That(_repository.Exists("ling-orm"), Is.EqualTo(kept));
+    }
+
+    // value-changes-without-version
+    [Test]
+    public void AChangeWithNoNewVersionIsTold()
+    {
+      var changed = new List<string>();
+      _repository.FeaturesChangedHandler += (s, keys) => changed.AddRange(keys.OrderBy(k => k));
+      var others = ServerTest.Feature("uni");
+      _repository.Notify(SSEResultState.Features, Set(ServerTest.Feature("ling"), ServerTest.Feature("orm"), ServerTest.Feature("chago"), others));
+
+      var after = Set(ServerTest.Feature("ling", "\"char-siu\""), ServerTest.Feature("orm").Replace("\"l\":false", "\"l\":true"),
+        ServerTest.Feature("chago", more: ",\"v\":\"fiona\""), others);
+      _repository.Notify(SSEResultState.Features, after);
+      Assert.That(changed, Is.EqualTo(new[] {"chago", "ling", "orm"}));
+      _repository.Notify(SSEResultState.Features, after);
+      Assert.That(changed.Count, Is.EqualTo(3));
+    }
+
+    [Test]
+    public void ANewContextsValuesAreNotAChange()
+    {
+      var changed = new List<string>();
+      _repository.FeaturesChangedHandler += (s, keys) => changed.AddRange(keys);
+      void Receive(string context, string ling, int version = 1) => _repository.Notify(SSEResultState.Features,
+        Set(ServerTest.Feature("ling", ling), ServerTest.Feature("orm", version: version)), context);
+
+      _repository.ContextChanging("userkey=ling");
+      Receive("userkey=ling", "1");
+      _repository.ContextChanging("userkey=orm");
+      Receive("userkey=orm", "2");
+      Assert.That(_repository["ling"].StringValue, Is.EqualTo("2"));
+      Assert.That(changed, Is.Empty);
+
+      Receive("userkey=orm", "3");
+      Assert.That(changed, Is.EqualTo(new[] {"ling"}));
+
+      changed.Clear();
+      _repository.ContextChanging("userkey=ling");
+      Receive("userkey=ling", "1", 2);
+      Assert.That(changed, Is.EqualTo(new[] {"orm"}), "it has a new version");
+    }
+
     [Test]
     public void AFailedContextChangeKeepsTheOldFeatures()
     {

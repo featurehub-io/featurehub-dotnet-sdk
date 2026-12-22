@@ -452,21 +452,20 @@ namespace FeatureHubSDK
       }
 
       var supplied = Netmask.TryParse(suppliedValue);
+      var blocks = MatcherValues.Strings(attr).Select(Netmask.TryParse).ToList();
 
-      foreach (var block in MatcherValues.Strings(attr).Select(Netmask.TryParse))
+      switch (attr.Conditional)
       {
-        // the attribute cannot be judged with a value that is not a block
-        if (block == null) return false;
-
-        if (block.Contains(supplied))
-        {
-          return attr.Conditional == RolloutStrategyAttributeConditional.EQUALS ||
-                 attr.Conditional == RolloutStrategyAttributeConditional.INCLUDES;
-        }
+        case RolloutStrategyAttributeConditional.EQUALS:
+        case RolloutStrategyAttributeConditional.INCLUDES:
+          return blocks.Any(b => b != null && b.Contains(supplied));
+        case RolloutStrategyAttributeConditional.NOTEQUALS:
+        case RolloutStrategyAttributeConditional.EXCLUDES:
+          // an address cannot be said to be outside a block that cannot be read
+          return blocks.All(b => b != null && !b.Contains(supplied));
+        default:
+          return false;
       }
-
-      return attr.Conditional == RolloutStrategyAttributeConditional.NOTEQUALS ||
-             attr.Conditional == RolloutStrategyAttributeConditional.EXCLUDES;
     }
   }
 }

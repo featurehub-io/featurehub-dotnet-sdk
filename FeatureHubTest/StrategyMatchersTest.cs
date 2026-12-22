@@ -265,6 +265,28 @@ namespace FeatureHubTest
       yield return new TestCaseData(RolloutStrategyAttributeConditional.EXCLUDES,
         new List<object> {"10.7.4.8", "192.168.86.75"}, "192.168.86.75", false);
 
+      // mixed_ip_vectors: some of the values are not IPv4 blocks
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.EQUALS, new List<object> {"2001:db8::/32", "10.0.0.0/8"},
+        "10.1.1.1", true);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.EQUALS, new List<object> {"10.0.0.0/8", "2001:db8::/32"},
+        "10.1.1.1", true);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.INCLUDES, new List<object> {"10.0.0.0/33", "10.0.0.0/8"},
+        "10.1.1.1", true);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.INCLUDES, new List<object> {"10.0.0.0/8", "10.0.0.0/33"},
+        "10.1.1.1", true);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.EQUALS, new List<object> {"2001:db8::/32", "10.0.0.0/8"},
+        "8.8.8.8", false);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.EQUALS, new List<object> {"10.0.0.0/8", "2001:db8::/32"},
+        "8.8.8.8", false);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.NOTEQUALS, new List<object> {"2001:db8::/32", "10.0.0.0/8"},
+        "8.8.8.8", false);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.NOTEQUALS, new List<object> {"10.0.0.0/8", "2001:db8::/32"},
+        "8.8.8.8", false);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.EXCLUDES, new List<object> {"10.0.0.0/33", "10.0.0.0/8"},
+        "8.8.8.8", false);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.EXCLUDES, new List<object> {"10.0.0.0/8", "10.0.0.0/33"},
+        "8.8.8.8", false);
+
       // library can't handle padded zeros
       // yield return new TestCaseData(RolloutStrategyAttributeConditional.EQUALS, new List<object>{"192.168.86.75"}, "192.168.086.075", true);
     }

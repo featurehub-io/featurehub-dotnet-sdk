@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using FeatureHubSDK;
+using IO.FeatureHub.SSE.Model;
 using NUnit.Framework;
 using OpenFeature;
 using OpenFeature.Constant;
@@ -179,6 +180,118 @@ namespace FeatureHubTest
       await Eventually(() => _client.ProviderStatus == ProviderStatus.Ready);
       Assert.That(await _client.GetStringValueAsync("pastry", "x"), Is.EqualTo("tofu"));
       Assert.That(_events, Is.EqualTo(new[] {"Error", "Ready"}));
+    }
+
+    // ready-after-timeout
+    [Test]
+    public async Task AnOutageAtTheStartIsRecoveredFrom([Values] ConnectionMode mode, [Values(ClientKey, ServerKey)] string key)
+    {
+      var up = false;
+      Server.Handler = async r =>
+      {
+        if (!up)
+        {
+          await r.Answer(503);
+        }
+        else if (mode != ConnectionMode.Streaming)
+        {
+          await r.Answer(200, Environment());
+        }
+        else
+        {
+          await r.OpenStream();
+          await r.Event("features", $"[{Feature()}]");
+          await r.Hold();
+        }
+      };
+      var interval = TimeSpan.FromMilliseconds(100);
+      var config = Config(key, new ConnectionOptions {ReconnectPolicy = Quickly()});
+      if (mode == ConnectionMode.ActivePolling) config.UseActivePolling(interval);
+      if (mode == ConnectionMode.PassivePolling) config.UsePassivePolling(interval);
+      await Provide(config, 50);
+      Assert.That(_client.ProviderStatus, Is.EqualTo(ProviderStatus.Error));
+
+      if (mode == ConnectionMode.PassivePolling)
+      {
+        await Task.Delay(120);
+        Assert.That(Server.Requests.Length, Is.EqualTo(1), "nothing has asked");
+        // it is asked at most once an interval
+        await Task.WhenAll(Enumerable.Range(0, 20).Select(_ => _client.GetStringValueAsync("pastry", "x")));
+        await Eventually(() => Server.Requests.Length == 2);
+        await Task.Delay(20);
+        await _client.GetStringValueAsync("pastry", "x");
+        Assert.That(Server.Requests.Length, Is.EqualTo(2));
+      }
+
+      up = true;
+      await Eventually(() => _client.GetStringValueAsync("pastry", "x").Result == "tofu");
+      await Eventually(() => _client.ProviderStatus == ProviderStatus.Ready);
+      Assert.That(_events, Is.EqualTo(new[] {"Error", "Ready"}));
+    }
+
+    [Test]
+    public async Task AValueThatChangesWithNoNewVersionIsAnEventButANewContextIsNot()
+    {
+      var value = "tofu";
+      Server.Handler = r => r.Answer(200, Environment(Feature(value: $"\"{value} {r.Header("x-featurehub")}\"")));
+      await Provide(Config(ServerKey).UseActivePolling(TimeSpan.FromMilliseconds(50)));
+      Assert.That(await _client.GetStringValueAsync("pastry", "x", Context("ling")), Is.EqualTo("tofu userkey=ling"));
+      Assert.That(await _client.GetStringValueAsync("pastry", "x", Context("orm")), Is.EqualTo("tofu userkey=orm"));
+      await Task.Delay(200);
+      Assert.That(_events, Is.EqualTo(new[] {"Ready"}));
+
+      value = "char-siu";
+      await Eventually(() => _events.Count == 2);
+      await Task.Delay(100);
+      Assert.That(_events, Is.EqualTo(new[] {"Ready", "ConfigurationChanged pastry"}));
+    }
+
+    private class Unreliable : IEdgeService
+    {
+      public Func<Task> OnPoll = () => Task.CompletedTask;
+      public bool ClientEvaluation => true;
+      public bool IsRequiresReplacementOnHeaderChange => false;
+      public Task ContextChange(string header) => Task.CompletedTask;
+      public Task Poll() => OnPoll();
+
+      public void Close()
+      {
+      }
+    }
+
+    [Test]
+    public async Task AConnectionOfYourOwnThatFailsToRefreshIsLogged([Values("now", "later", "null")] string fails,
+      [Values(ClientKey, ServerKey)] string key)
+    {
+      var logged = new ConcurrentQueue<string>();
+      EventHandler<ExceptionEvent> logger = (s, e) => logged.Enqueue(e.Exception.ToString());
+      FeatureLogging.ExceptionLogger += logger;
+      try
+      {
+        var edge = new Unreliable();
+        var config = Config(key);
+        config.EdgeService = edge;
+        config.Repository.Notify(SSEResultState.Features, $"[{Feature()}]");
+        await Provide(config);
+        var context = await config.NewContext().Build();
+
+        edge.OnPoll = () => fails == "now" ? throw new InvalidOperationException("always wonder")
+          : fails == "null" ? null
+          : Task.Run(async () =>
+          {
+            await Task.Delay(10);
+            throw new InvalidOperationException("always wonder");
+          });
+        Assert.That(context["pastry"].StringValue, Is.EqualTo("tofu"));
+        Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x")), Is.EqualTo("tofu STATIC -"));
+
+        var times = fails == "null" ? 0 : 2;
+        await Eventually(() => logged.Count(m => m.Contains("always wonder")) == times);
+      }
+      finally
+      {
+        FeatureLogging.ExceptionLogger -= logger;
+      }
     }
 
     [Test]

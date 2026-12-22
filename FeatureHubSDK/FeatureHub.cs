@@ -247,7 +247,8 @@ namespace FeatureHubSDK
     public override event EventHandler<IFeatureHubRepository> NewFeatureHandler;
 
     /// <summary>
-    /// The keys of features that were added, removed, or have a new version, after the first set of features.
+    /// The keys of features that were added, removed or changed, after the first set of features. Values that are only
+    /// different because they are for a new context are not a change.
     /// </summary>
     public event EventHandler<IReadOnlyCollection<string>> FeaturesChangedHandler;
 
@@ -592,7 +593,7 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// Removes one feature, by its key or, without one, its id.
+    /// Removes one feature, by its id. If it or the one held has none, by its key.
     /// </summary>
     public void DeleteFeature(FeatureState feature, string source = FeatureSources.Edge) =>
       DeleteFeature(feature, source, null);
@@ -605,14 +606,17 @@ namespace FeatureHubSDK
       {
         if (!IsCurrent(forContext)) return;
 
-        FeatureStateBaseHolder holder;
-        if (feature.Key == null)
+        FeatureStateBaseHolder holder = null;
+        if (!string.IsNullOrEmpty(feature.Id))
         {
-          holder = _features.Values.FirstOrDefault(h => h.State != null && h.State.Id == feature.Id);
+          holder = _features.Values.FirstOrDefault(h => h.State?.Id == feature.Id);
         }
-        else
+
+        // the same key with another id was made again since, and a late delete of the old one is not for it
+        if (holder == null && feature.Key != null && _features.TryGetValue(feature.Key, out var sameKey) &&
+            (string.IsNullOrEmpty(feature.Id) || string.IsNullOrEmpty(sameKey.State?.Id)))
         {
-          _features.TryGetValue(feature.Key, out holder);
+          holder = sameKey;
         }
 
         var changes = new Changes();
@@ -645,15 +649,16 @@ namespace FeatureHubSDK
                   !(replaces == Replaces.OtherFeatures && held.Id != null && feature.Id != null &&
                     held.Id != feature.Id);
 
-      if (held != null && (newer ||
-                           held.VarVersion == feature.VarVersion && SameValue(held.Value, feature.Value) &&
-                           held.V == feature.V && held.Id == feature.Id && held.Type == feature.Type))
-      {
-        return;
-      }
+      if (newer) return;
+
+      var sameFeature = held != null && held.VarVersion == feature.VarVersion && held.Id == feature.Id &&
+                        held.Type == feature.Type && (held.L == true) == (feature.L == true);
+      var sameValue = held != null && SameValue(held.Value, feature.Value) && held.V == feature.V;
+      if (sameFeature && sameValue) return;
 
       changes.Any = true;
-      if (held?.VarVersion != feature.VarVersion || held.Id != feature.Id) changes.Keys.Add(feature.Key);
+      // until a new context's features have all arrived, a different value is only that context's
+      if (!sameFeature || _featuresHeader == _contextHeader) changes.Keys.Add(feature.Key);
       Replace(holder, feature);
     }
 

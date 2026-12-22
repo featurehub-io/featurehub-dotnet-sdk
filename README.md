@@ -51,7 +51,7 @@ if (await client.GetBooleanValueAsync("new-checkout", false, context)) {
  `ERROR`. A rejected API key or invalid configuration is fatal.
 - `client.Track(...)` sends usage events to the plugins you add (see [usage](#usage-events)).
 - `new FeatureHubProviderOptions { WaitForReady = ... }` sets how long initialising waits for features (10 seconds). If they
- arrive later than that, the provider becomes ready then.
+ arrive later than that, the provider becomes ready then. With passive polling, it is using a flag that asks for them again.
 - Shutting the provider down closes the config. Set `CloseConfigOnShutdown = false` if you use the config elsewhere.
 
 There is an example ASP.NET server in the [`ToDoWebApiOpenFeature`](https://github.com/featurehub-io/featurehub-dotnet-sdk/tree/master/ToDoWebApiOpenFeature) folder.

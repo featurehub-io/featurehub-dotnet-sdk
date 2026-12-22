@@ -257,9 +257,9 @@ namespace FeatureHubTest
     [Test]
     public void DeleteRemovesFeature()
     {
-      _repository.Notify(SSEResultState.Features, EncodeFeatures());
-      var feature = new FeatureState(id: Guid.NewGuid(), key: "1", varVersion: 2, value: true,
+      var feature = new FeatureState(id: Guid.NewGuid(), key: "1", varVersion: 1, value: true,
         type: FeatureValueType.BOOLEAN);
+      _repository.Notify(SSEResultState.Features, JsonConvert.SerializeObject(new[] {feature}));
       ClassicAssert.AreEqual(1, _repository.FeatureState("1").Version);
       _repository.Notify(SSEResultState.DeleteFeature, JsonConvert.SerializeObject(feature));
       ClassicAssert.IsNull(_repository.FeatureState("1").Version);
