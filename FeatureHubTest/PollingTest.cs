@@ -1,150 +1,357 @@
-
 using System;
-using System.Collections.Generic;
-using System.Net;
+using System.Linq;
 using System.Threading.Tasks;
 using FeatureHubSDK;
-using IO.FeatureHub.SSE.Api;
-using IO.FeatureHub.SSE.Client;
-using IO.FeatureHub.SSE.Model;
-using Moq;
 using NUnit.Framework;
-using NUnit.Framework.Legacy;
 
 namespace FeatureHubTest
 {
-    class PollingTest
+  class PollingTest : ServerTest
+  {
+    private static TimeSpan Ms(int milliseconds) => TimeSpan.FromMilliseconds(milliseconds);
+
+    [Test]
+    public async Task TheRequestIsTheSameAsEverySdks()
     {
-        Mock<IFeatureRepositoryContext> repository;
-        Mock<IFeatureHubConfig> config;
-        EdgeClientPoll poll;
+      var config = Track(new EdgeFeatureHubConfig(Server.Url + "/?region=isaan&contextSha=x", ServerKey)).UsePassivePolling(Ms(60000));
+      await config.NewContext().UserKey("ling").Country(IO.FeatureHub.SSE.Model.StrategyAttributeCountryName.Thailand).Build();
 
-        [SetUp]
-        public void Setup()
-        {
-            repository = new Mock<IFeatureRepositoryContext>();
-            config = new Mock<IFeatureHubConfig>();
-            poll = new EdgeClientPoll(repository.Object, config.Object);
-        }
-
-        [Test]
-        public void CacheControlContainsNewTimeout()
-        {
-            poll.DecodeCacheControl(new List<string>(new string[] {"bark, max-age=21, woof"}));
-            ClassicAssert.AreEqual(21, poll.TimeoutSeconds);
-            poll.DecodeCacheControl(new List<string>(new string[] {"no-store, no-age, bark, bark, bark"}));
-            ClassicAssert.AreEqual(21, poll.TimeoutSeconds);
-        }
-
-        [Test]
-        public void EtagHeaderContainsNewEtag()
-        {
-            var response = new ApiResponse<List<FeatureEnvironmentCollection>>(HttpStatusCode.OK,
-                new Multimap<string, string>(),
-                new List<FeatureEnvironmentCollection>());
-            poll.CheckForEtag(response);
-            ClassicAssert.IsNull(poll.Etag);
-            response.Headers["ETag"] = new List<string>(new[] {"123445"});
-            poll.CheckForEtag(response);
-            ClassicAssert.AreEqual(poll.Etag, "123445");
-        }
-
-        [Test]
-        public void StaleEnvironmentStopsConnection()
-        {
-            var response = new ApiResponse<List<FeatureEnvironmentCollection>>((HttpStatusCode)236,
-                new Multimap<string, string>(),
-                new List<FeatureEnvironmentCollection>());
-            
-            ClassicAssert.IsFalse(poll.Stopped);
-            poll.DecodeResponse(response);
-            ClassicAssert.IsTrue(poll.Stopped);
-            
-            repository.Verify(foo => foo.UpdateFeatures(It.IsAny<IEnumerable<FeatureState>>()));
-        }
-
-        [Test]
-        public void ApiKey400()
-        {
-            var response = new ApiResponse<List<FeatureEnvironmentCollection>>((HttpStatusCode)400,
-                new Multimap<string, string>(),
-                new List<FeatureEnvironmentCollection>());
-            
-            poll.DecodeResponse(response);
-            ClassicAssert.IsTrue(poll.DeadConnection);
-        }
-        
-        [Test]
-        public void ApiKey403()
-        {
-            var response = new ApiResponse<List<FeatureEnvironmentCollection>>((HttpStatusCode)403,
-                new Multimap<string, string>(),
-                new List<FeatureEnvironmentCollection>());
-            
-            poll.DecodeResponse(response);
-            ClassicAssert.IsTrue(poll.DeadConnection);
-        }
-        
-        [Test]
-        public void ApiKey404()
-        {
-            var response = new ApiResponse<List<FeatureEnvironmentCollection>>((HttpStatusCode)404,
-                new Multimap<string, string>(),
-                new List<FeatureEnvironmentCollection>());
-            
-            poll.DecodeResponse(response);
-            ClassicAssert.IsTrue(poll.DeadConnection);
-        }
-
-        [Test]
-        public void ApiKey503()
-        {
-            ClassicAssert.IsTrue(poll.CacheTimeout.CompareTo(DateTime.Now) < 0);
-            var response = new ApiResponse<List<FeatureEnvironmentCollection>>((HttpStatusCode)503,
-                new Multimap<string, string>(),
-                new List<FeatureEnvironmentCollection>());
-            poll.DecodeResponse(response);
-            ClassicAssert.IsTrue(poll.CacheTimeout.CompareTo(DateTime.Now) > 0);
-        }
-
-        [Test]
-        public async Task ExpiredCacheCausesPoll()
-        {
-            var mockApi = new Mock<IFeatureServiceApi>();
-            var response = new ApiResponse<List<FeatureEnvironmentCollection>>((HttpStatusCode)236,
-                new Multimap<string, string>(),
-                new List<FeatureEnvironmentCollection>());
-            var sdkKeys = new List<string>(new[] { "123" });
-            config.Setup(c => c.SdkKeys).Returns(sdkKeys);
-            mockApi.Setup(s => 
-                s.GetFeatureStatesWithHttpInfoAsync(
-                    sdkKeys, 
-                    "0",
-                    0,
-                    It.IsAny<System.Threading.CancellationToken >()
-                ).Result).Returns(response);
-            poll.SideloadApi(mockApi.Object);
-            await poll.Poll();
-            repository.Verify(foo => foo.UpdateFeatures(It.IsAny<IEnumerable<FeatureState>>()));
-        }
-
-        [Test]
-        public async Task ErrorResponseFromApiCallStopsClient()
-        {
-            var mockApi = new Mock<IFeatureServiceApi>();
-            var sdkKeys = new List<string>(new[] { "123" });
-            config.Setup(c => c.SdkKeys).Returns(sdkKeys);
-            mockApi.Setup(s => 
-                s.GetFeatureStatesWithHttpInfoAsync(
-                    sdkKeys, 
-                    "0",
-                    0,
-                    It.IsAny<System.Threading.CancellationToken >()
-                ).Result).Throws(new ApiException(404, "bad call"));
-            poll.SideloadApi(mockApi.Object);
-            await poll.Poll();
-            ClassicAssert.IsTrue(poll.DeadConnection);
-            repository.Verify(foo => foo.Notify(SSEResultState.Failure, null));
-        }
+      var request = Server.Requests.Single();
+      Assert.That(request.Url, Is.EqualTo(
+        $"/features?region=isaan&apiKey=kwong%2Flingorm&contextSha={ContextHeader.ContextSha("country=thailand,userkey=ling")}&sdk_version=2"));
+      Assert.That(request.Header("x-featurehub"), Is.EqualTo("country=thailand,userkey=ling"));
+      Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("tofu"));
     }
+
+    [Test]
+    public async Task ExtraHeadersCannotReplaceTheSdksOwn()
+    {
+      Server.Handler = r => r.Header("If-None-Match") == "\"orm\"" ? r.Answer(304) : r.Answer(200, Environment(), "ETag: \"orm\"");
+      var options = new ConnectionOptions
+      {
+        Headers = {["X-FeatureHub"] = "a=b", ["if-none-match"] = "\"mine\"", ["LAST-EVENT-ID"] = "1", ["X-Shop"] = "omu&co"}
+      };
+      await Config(ClientKey, options).UseActivePolling(Ms(20)).Init();
+      await Eventually(() => Server.Requests.Length >= 3);
+
+      Assert.That(Server.Requests.Take(3).Select(r => r.Header("If-None-Match")), Is.EqualTo(new[] {null, "\"orm\"", "\"orm\""}));
+      foreach (var request in Server.Requests)
+      {
+        Assert.That(request.Header("X-Shop"), Is.EqualTo("omu&co"));
+        Assert.That(request.Header("x-featurehub"), Is.Null);
+        Assert.That(request.Header("Last-Event-ID"), Is.Null);
+        Assert.That(request.Url, Does.Contain("contextSha=0&sdk_version=2"));
+      }
+    }
+
+    [Test]
+    public async Task ActivePollingWaitsTheIntervalFromTheEndOfEachPoll()
+    {
+      Server.Handler = async r =>
+      {
+        await Task.Delay(150);
+        await r.Answer(200, Environment());
+      };
+      await Config().UseActivePolling(Ms(200)).Init();
+      await Eventually(() => Server.Requests.Length >= 4);
+
+      var starts = Server.Requests.Select(r => r.At.TotalMilliseconds).ToArray();
+      for (var i = 1; i < 4; i++) Assert.That(starts[i] - starts[i - 1], Is.GreaterThan(340));
+    }
+
+    [Test]
+    public async Task PassivePollingAsksOnlyWhenUsedAndOld()
+    {
+      var config = Config().UsePassivePolling(Ms(150));
+      await config.Init();
+      var context = await config.NewContext().Build();
+      for (var i = 0; i < 20; i++) context.IsEnabled("pastry");
+      await Task.Delay(250);
+      Assert.That(Server.Requests.Length, Is.EqualTo(1));
+
+      for (var i = 0; i < 20; i++) context.IsEnabled("pastry");
+      await Eventually(() => Server.Requests.Length == 2);
+      await Task.Delay(50);
+      Assert.That(Server.Requests.Length, Is.EqualTo(2));
+    }
+
+    [Test]
+    public async Task AnIntervalOfZeroPollsOnce([Values] bool active)
+    {
+      Server.Handler = r => r.Answer(200, Environment(more: ",\"pollInterval\":1"));
+      var config = active ? Config().UseActivePolling(TimeSpan.Zero) : Config().UsePassivePolling(TimeSpan.Zero);
+      await config.Init();
+      var context = await config.NewContext().Build();
+      for (var i = 0; i < 10; i++) context.IsEnabled("pastry");
+      await Task.Delay(100);
+
+      Assert.That(Server.Requests.Length, Is.EqualTo(1));
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.Ready));
+    }
+
+    [TestCase(-1), TestCase(1), TestCase(4)]
+    public void AShortIntervalIsAnError(int seconds)
+    {
+      PollingLimits.TestMode = false;
+      Assert.Throws<FeatureHubConfigurationException>(() => Config().UsePolling(seconds));
+      Assert.Throws<FeatureHubConfigurationException>(() => Config().UseActivePolling(TimeSpan.FromSeconds(seconds)));
+      Assert.Throws<FeatureHubConfigurationException>(() =>
+        new FeatureSnapshotClient(new FeatureHubRepository(), Server.Url, false, true, TimeSpan.FromSeconds(seconds)));
+      Config().UsePolling(5);
+      Config().UsePolling(0);
+    }
+
+    [TestCase("[30]", 30), TestCase("[45, 20, null]", 20), TestCase("[3, 40]", 40), TestCase("[5]", 5),
+     TestCase("[4, 5]", 5), TestCase("[7.5, null]", 60), TestCase("[]", 60), TestCase("[120]", 120)]
+    public async Task TheServersIntervalReplacesTheConfiguredOne(string intervals, int expected)
+    {
+      PollingLimits.TestMode = false;
+      var environments = Newtonsoft.Json.Linq.JArray.Parse(intervals)
+        .Select(i => $"{{\"id\":\"e\",\"features\":[],\"pollInterval\":{i.ToString(Newtonsoft.Json.Formatting.None)}}}");
+      Server.Handler = r => r.Answer(200, $"[{string.Join(",", environments)}]", "Cache-Control: max-age=20");
+      var config = Config().UsePassivePolling(TimeSpan.FromSeconds(60));
+      await config.Init();
+
+      Assert.That(((EdgeClientPoll) config.EdgeService).TimeoutSeconds, Is.EqualTo(expected));
+    }
+
+    [Test]
+    public async Task WithoutAnOverrideTheConfiguredIntervalReturns()
+    {
+      Server.Handler = r => r.Number == 2 ? r.Answer(503) : r.Number == 1 ? r.Answer(200, Environment(more: ",\"pollInterval\":30")) : r.Answer(200, Environment());
+      var config = Config(ServerKey).UsePassivePolling(TimeSpan.FromSeconds(60));
+      var poll = (EdgeClientPoll) config.EdgeService;
+      await poll.ContextChange("userkey=ling");
+      Assert.That(poll.TimeoutSeconds, Is.EqualTo(30));
+      await poll.ContextChange("userkey=orm");
+      Assert.That(poll.TimeoutSeconds, Is.EqualTo(30));
+      await poll.ContextChange("userkey=chago");
+      Assert.That(poll.TimeoutSeconds, Is.EqualTo(60));
+    }
+
+    [TestCase(400), TestCase(403), TestCase(404), TestCase(429)]
+    public async Task ARejectionStopsPollingForGood(int status)
+    {
+      Server.Handler = r => r.Answer(status);
+      var config = Config().UseActivePolling(Ms(10));
+      await config.Init();
+      await Task.Delay(80);
+
+      Assert.That(((EdgeClientPoll) config.EdgeService).DeadConnection);
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.Failed));
+      Assert.That(config.ConnectionFailed);
+      Assert.That(Server.Requests.Length, Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task OtherErrorsAreRetriedAndChangeNothing()
+    {
+      Server.Handler = r => r.Number switch
+      {
+        1 => r.Answer(200, Environment()),
+        2 => r.Answer(500),
+        3 => r.Answer(200, "{\"id\":\"e1\",\"features\":[]}"),
+        4 => r.Answer(200, "[\"e1\"]"),
+        5 => r.Answer(200, "[{\"id\":\"e1\",\"features\":{\"key\":\"f1\"}}]"),
+        6 => r.Answer(200, "<html>", "ETag: \"bad\""),
+        7 => Task.CompletedTask, // hangs up
+        _ => r.Hold()
+      };
+      var config = Config().UseActivePolling(Ms(5));
+      await config.Init();
+      await Eventually(() => Server.Requests.Length == 8);
+
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.Ready));
+      Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("tofu"));
+      Assert.That(Server.Requests[6].Header("If-None-Match"), Is.Null);
+    }
+
+    [Test]
+    public async Task SeveralEnvironmentsAreOneSet()
+    {
+      Server.Handler = r => r.Answer(200, $"[{{\"id\":\"e1\",\"features\":[{Feature("ling")}]}},null,{{\"id\":\"e2\",\"features\":[{Feature("orm")}]}}]");
+      var config = Config().UsePassivePolling(Ms(60000));
+      await config.Init();
+      Assert.That(config.Repository.Exists("ling") && config.Repository.Exists("orm"));
+    }
+
+    [Test]
+    public async Task AStaleEnvironmentStopsPolling()
+    {
+      Server.Handler = r => r.Answer(236, Environment());
+      var config = Config().UseActivePolling(Ms(10));
+      await config.Init();
+      await Task.Delay(80);
+
+      Assert.That(Server.Requests.Length, Is.EqualTo(1));
+      Assert.That(config.EnvironmentStale && !config.ConnectionFailed);
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.Stale));
+      Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("tofu"));
+      Assert.That(Warnings.Count(w => w.Contains("stale")), Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task AnEtagBelongsToItsContext()
+    {
+      Server.Handler = r => r.Answer(200, Environment(), $"ETag: \"{r.Number}\"");
+      var poll = Config(ServerKey).UsePassivePolling(Ms(1)).EdgeService;
+      await poll.ContextChange("userkey=ling");
+      await Task.Delay(5);
+      await poll.Poll();
+      await poll.ContextChange("userkey=orm");
+      Assert.That(Server.Requests.Select(r => r.Header("If-None-Match")), Is.EqualTo(new[] {null, "\"1\"", null}));
+    }
+
+    [Test]
+    public async Task AnAnswerForAContextThatHasChangedIsNotUsed()
+    {
+      var release = new TaskCompletionSource<bool>();
+      Server.Handler = async r =>
+      {
+        if (r.Number == 1) await release.Task;
+        await r.Answer(200, Environment(Feature(value: $"\"{r.Header("x-featurehub")}\"")), $"ETag: \"{r.Number}\"");
+      };
+      var config = Config(ServerKey).UsePassivePolling(Ms(60000));
+      var first = config.NewContext().UserKey("ling").Build();
+      await Eventually(() => Server.Requests.Length == 1);
+      var second = config.NewContext().UserKey("orm").Build();
+      release.SetResult(true);
+      await Task.WhenAll(first, second);
+
+      Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("userkey=orm"));
+      Assert.That(((EdgeClientPoll) config.EdgeService).Etag, Is.EqualTo("\"2\""));
+    }
+
+    [Test]
+    public async Task GoingBackToAContextFetchesItAgain()
+    {
+      Server.Handler = r => r.Header("x-featurehub") == "userkey=orm" ? r.Answer(503)
+        : r.Header("If-None-Match") != null ? r.Answer(304)
+        : r.Answer(200, Environment(), "ETag: \"ling\"");
+      var config = Config(ServerKey).UsePassivePolling(Ms(60000));
+      var context = await config.NewContext().UserKey("ling").Build();
+      await context.UserKey("orm").Build();
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.Stale));
+      await context.UserKey("ling").Build();
+
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.Ready));
+      Assert.That(Server.Requests.Select(r => r.Header("If-None-Match")), Is.All.Null);
+    }
+
+    [Test]
+    public async Task EveryoneWaitsForTheSameContextsFeatures()
+    {
+      var release = new TaskCompletionSource<bool>();
+      Server.Handler = async r =>
+      {
+        if (r.Number == 2) await release.Task;
+        await r.Answer(200, Environment(Feature(value: $"\"{r.Header("x-featurehub")}\"")));
+      };
+      var config = Config(ServerKey).UsePassivePolling(Ms(60000));
+      await config.NewContext().UserKey("ling").Build();
+      var first = config.NewContext().UserKey("orm").Build();
+      var second = config.NewContext().UserKey("orm").Build();
+      await Eventually(() => Server.Requests.Length == 2);
+      await Task.Delay(50);
+      Assert.That(second.IsCompleted, Is.False);
+
+      release.SetResult(true);
+      Assert.That((await second)["pastry"].StringValue, Is.EqualTo("userkey=orm"));
+      await first;
+      Assert.That(Server.Requests.Length, Is.EqualTo(2));
+    }
+
+    [Test]
+    public async Task AskingAgainAfterAFailureTriesAgain([Values(0, 60000)] int interval, [Values("ling", null)] string user)
+    {
+      Server.Handler = r => r.Number == 1 ? r.Answer(503)
+        : r.Answer(200, Environment(Feature(value: $"\"{r.Header("x-featurehub")}\"")));
+      var config = Config(ServerKey).UsePassivePolling(Ms(interval));
+      IClientContext Context() => user == null ? config.NewContext() : config.NewContext().UserKey(user);
+      var context = await Context().Build();
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.NotReady));
+      _ = context["pastry"].StringValue;
+      await config.EdgeService.Poll();
+      Assert.That(Server.Requests.Length, Is.EqualTo(1));
+
+      await Context().Build();
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.Ready));
+      await Context().Build();
+      Assert.That(Server.Requests.Length, Is.EqualTo(2));
+    }
+
+    [Test]
+    public async Task AKeyInSeveralEnvironmentsDoesNotKeepChanging()
+    {
+      string Of(string id, int version) => $"{{\"id\":\"{id}\",\"key\":\"pastry\",\"version\":{version},\"type\":\"STRING\",\"value\":\"{id}\"}}";
+      Server.Handler = r => r.Answer(200, $"[{{\"id\":\"isaan\",\"features\":[{Of("ling", 7)}]}},{{\"id\":\"uni\",\"features\":[{Of("orm", 1)}]}}]");
+      var config = Config().UseActivePolling(Ms(10));
+      await config.Init();
+      var changes = 0;
+      config.Repository.NewFeatureHandler += (sender, repository) => changes++;
+      await Eventually(() => Server.Requests.Length > 4);
+      Assert.That((config.Repository["pastry"].StringValue, changes), Is.EqualTo(("ling", 0)));
+    }
+
+    [Test]
+    public async Task ContextsWithTheirOwnRepositoryStopPolling([Values] bool closeTheContext, [Values(ClientKey, ServerKey)] string key)
+    {
+      var config = Config(key).UseActivePolling(Ms(10));
+      var one = config.NewContext(new FeatureHubRepository());
+      var other = config.NewContext(new FeatureHubRepository());
+      foreach (var context in new[] {one, other})
+      {
+        await context.UserKey("ling").Build();
+        _ = context["pastry"].StringValue;
+      }
+
+      bool Stopped(IClientContext context) => ((PollingEdgeService) context.EdgeService).Stopped;
+      if (closeTheContext)
+      {
+        one.Close();
+        Assert.That((Stopped(one), Stopped(other)), Is.EqualTo((true, false)));
+      }
+
+      await config.Close();
+      Assert.That((Stopped(one), Stopped(other)), Is.EqualTo((true, true)));
+      await Task.Delay(50);
+      var requests = Server.Requests.Length;
+      await Task.Delay(100);
+      Assert.That(Server.Requests.Length, Is.EqualTo(requests));
+    }
+
+    [Test]
+    public async Task ClosingAContextLeavesTheSharedConnection()
+    {
+      var config = Config().UseActivePolling(Ms(10));
+      var context = await config.NewContext().Build();
+      context.Close();
+      Assert.That(((PollingEdgeService) config.EdgeService).Stopped, Is.False);
+    }
+
+    [Test]
+    public async Task AContextChangeAfterCloseMakesOneRequest()
+    {
+      Server.Handler = r => r.Answer(200, Environment(Feature(value: $"\"{r.Header("x-featurehub")}\"")));
+      var config = Config(ServerKey).UseActivePolling(Ms(30));
+      var context = await config.NewContext().UserKey("ling").Build();
+      config.EdgeService.Close();
+      await Task.Delay(100);
+      var before = Server.Requests.Length;
+      await context.UserKey("orm").Build();
+      await Task.Delay(100);
+
+      Assert.That(Server.Requests.Length, Is.EqualTo(before + 1));
+      Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("userkey=orm"));
+    }
+
+    [Test]
+    public async Task ARequestThatTakesTooLongIsAbandoned()
+    {
+      Server.Handler = r => r.Number == 1 ? r.Hold() : r.Answer(200, Environment());
+      var config = Config(options: new ConnectionOptions {PollingRequestTimeout = Ms(50)}).UseActivePolling(Ms(10));
+      await config.Init();
+      await Eventually(() => config.Readyness == Readyness.Ready);
+    }
+  }
 }

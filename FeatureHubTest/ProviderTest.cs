@@ -1,0 +1,293 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using FeatureHubSDK;
+using NUnit.Framework;
+using OpenFeature;
+using OpenFeature.Constant;
+using OpenFeature.Model;
+
+namespace FeatureHubTest
+{
+  /// <summary>
+  /// The provider through the OpenFeature SDK, as an application uses it.
+  /// </summary>
+  class ProviderTest : ServerTest
+  {
+    private const string Strategies =
+      ",\"fp\":{\"shop\":\"omu&co\",\"featureVersion\":\"99\"},\"strategies\":[" +
+      "{\"id\":\"chago\",\"value\":\"mango\",\"attributes\":[{\"conditional\":\"NOT_EQUALS\",\"fieldName\":\"country\",\"values\":[\"thailand\"],\"type\":\"STRING\"}]}," +
+      "{\"id\":\"omu-co\",\"value\":\"durian\",\"percentage\":1000000,\"attributes\":[]}]";
+
+    private string _domain;
+    private ConcurrentQueue<string> _events;
+    private FeatureClient _client;
+    private readonly List<FeatureHubProvider> _providers = new List<FeatureHubProvider>();
+
+    [SetUp]
+    public void Setup()
+    {
+      _domain = Guid.NewGuid().ToString();
+      _events = new ConcurrentQueue<string>();
+      _client = Api.Instance.GetClient(_domain);
+      foreach (ProviderEventTypes type in Enum.GetValues(typeof(ProviderEventTypes)))
+      {
+        _client.AddHandler(type, e =>
+        {
+          if (e.ProviderName == "FeatureHub") _events.Enqueue($"{type}{(e.FlagsChanged == null ? "" : " " + string.Join(",", e.FlagsChanged))}".Replace("Provider", ""));
+        });
+      }
+    }
+
+    [TearDown]
+    public async Task Shutdown()
+    {
+      foreach (var provider in _providers) await provider.ShutdownAsync();
+      _providers.Clear();
+    }
+
+    private async Task<FeatureHubProvider> Provide(EdgeFeatureHubConfig config, int waitForReady = 2000)
+    {
+      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(waitForReady)});
+      _providers.Add(provider);
+      await Api.Instance.SetProviderAsync(_domain, provider);
+      return provider;
+    }
+
+    private EdgeFeatureHubConfig Polling(string key = ClientKey, int milliseconds = 60000) =>
+      Config(key).UsePassivePolling(TimeSpan.FromMilliseconds(milliseconds));
+
+    private static EvaluationContext Context(string user, string country = null)
+    {
+      var context = EvaluationContext.Builder().SetTargetingKey(user);
+      if (country != null) context.Set("Country", country);
+      return context.Build();
+    }
+
+    private static string Summary<T>(FlagEvaluationDetails<T> d) =>
+      $"{d.Value} {d.Reason} {d.Variant ?? "-"}{(d.ErrorType == ErrorType.None ? "" : " " + d.ErrorType)}";
+
+    [Test]
+    public async Task ResolvesEveryKindOfFlag()
+    {
+      Server.Handler = r => r.Answer(200, Environment(string.Join(",",
+        Feature("title", "\"plain\"", 4, more: Strategies), Feature("on", "true", type: "BOOLEAN"), Feature("three", "3.0", type: "NUMBER"),
+        Feature("half", "1.5", type: "NUMBER"), Feature("big", "3000000000", type: "NUMBER"),
+        Feature("menu", "\"{\\\"shop\\\":{\\\"open\\\":true,\\\"sizes\\\":[1,2.5,null]},\\\"on\\\":\\\"2026-11-17T02:47:28Z\\\"}\"", type: "JSON"),
+        Feature("list", "\"[1]\"", type: "JSON"), Feature("bad", "\"{not json\"", type: "JSON"), Feature("empty", "null"),
+        Feature("server", "\"durian\"", more: ",\"v\":\"omu-co\""))));
+      await Provide(Polling());
+      var ling = Context("lingling", "thailand");
+
+      Assert.That(Summary(await _client.GetStringDetailsAsync("title", "x", ling)), Is.EqualTo("durian SPLIT omu-co"));
+      Assert.That(Summary(await _client.GetStringDetailsAsync("title", "x", Context("orm", "new_zealand"))), Is.EqualTo("mango TARGETING_MATCH chago"));
+      Assert.That(Summary(await _client.GetStringDetailsAsync("title", "x")), Is.EqualTo("plain STATIC -"));
+      Assert.That(Summary(await _client.GetStringDetailsAsync("server", "x")), Is.EqualTo("durian TARGETING_MATCH omu-co"));
+      Assert.That(Summary(await _client.GetBooleanDetailsAsync("on", false)), Is.EqualTo("True STATIC -"));
+      Assert.That(Summary(await _client.GetIntegerDetailsAsync("three", 1)), Is.EqualTo("3 STATIC -"));
+      Assert.That(Summary(await _client.GetIntegerDetailsAsync("half", 1)), Is.EqualTo("1 ERROR - TypeMismatch"));
+      Assert.That(Summary(await _client.GetIntegerDetailsAsync("big", 1)), Is.EqualTo("1 ERROR - TypeMismatch"));
+      Assert.That(await _client.GetDoubleValueAsync("half", 1), Is.EqualTo(1.5));
+      Assert.That(Summary(await _client.GetBooleanDetailsAsync("empty", true)), Is.EqualTo("True ERROR - TypeMismatch"));
+      Assert.That(Summary(await _client.GetStringDetailsAsync("empty", "x")), Is.EqualTo("x DISABLED -"));
+      Assert.That(Summary(await _client.GetStringDetailsAsync("nowhere", "x")), Is.EqualTo("x ERROR - FlagNotFound"));
+
+      var menu = (await _client.GetObjectValueAsync("menu", new Value())).AsStructure;
+      Assert.That(menu.GetValue("shop").AsStructure.GetValue("sizes").AsList.Select(v => v.AsDouble), Is.EqualTo(new double?[] {1, 2.5, null}));
+      Assert.That(menu.GetValue("on").AsString, Is.EqualTo("2026-11-17T02:47:28Z"));
+      Assert.That((await _client.GetObjectDetailsAsync("list", new Value())).ErrorType, Is.EqualTo(ErrorType.TypeMismatch));
+      Assert.That((await _client.GetObjectDetailsAsync("bad", new Value())).ErrorType, Is.EqualTo(ErrorType.ParseError));
+
+      var metadata = (await _client.GetStringDetailsAsync("title", "x", ling)).FlagMetadata;
+      Assert.That((metadata.GetInt("featureVersion"), metadata.GetString("featureType"), metadata.GetString("shop")), Is.EqualTo((4, "STRING", "omu&co")));
+
+      var nested = EvaluationContext.Builder().Set("shop", new Structure(new Dictionary<string, Value>())).Build();
+      Assert.That(Summary(await _client.GetStringDetailsAsync("title", "x", nested)), Is.EqualTo("x ERROR - InvalidContext"));
+    }
+
+    [Test]
+    public async Task InterceptedValuesAreConverted()
+    {
+      Server.Handler = r => r.Answer(200, Environment(Feature("on", "false", type: "BOOLEAN") + "," + Feature("seven", "1", type: "NUMBER")));
+      var config = Polling();
+      await Provide(config);
+      config.AddValueInterceptor(new RepositoryStateTest.Always("7"));
+      Assert.That(Summary(await _client.GetIntegerDetailsAsync("seven", 0)), Is.EqualTo("7 STATIC -"));
+      Assert.That(Summary(await _client.GetBooleanDetailsAsync("on", true)), Is.EqualTo("True ERROR - TypeMismatch"));
+      Assert.That(Summary(await _client.GetIntegerDetailsAsync("nowhere", 0)), Is.EqualTo("0 ERROR - FlagNotFound"));
+    }
+
+    [Test]
+    public async Task EventsFollowAStream()
+    {
+      Server.Handler = async r =>
+      {
+        await r.OpenStream();
+        await r.Event("features", $"[{Feature()}]", "1");
+        await Task.Delay(200);
+        await r.Event("features", $"[{Feature()}]", "1");
+        await r.Event("feature", Feature("fiona"), "2");
+        await r.Event("config", "{\"edge.stale\":true}");
+        await r.Hold();
+      };
+      await Provide(Config());
+      await Eventually(() => _events.Contains("Stale"));
+      await Task.Delay(50);
+      Assert.That(_events, Is.EqualTo(new[] {"Ready", "ConfigurationChanged fiona", "Stale"}));
+      Assert.That(_client.ProviderStatus, Is.EqualTo(ProviderStatus.Stale));
+      Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x")), Is.EqualTo("tofu STATIC -"));
+    }
+
+    [Test]
+    public async Task AnEnvironmentThatIsAlreadyStaleIsReadyThenStale()
+    {
+      Server.Handler = r => r.Answer(236, Environment());
+      await Provide(Polling());
+      Assert.That(_client.ProviderStatus, Is.EqualTo(ProviderStatus.Ready));
+      await Eventually(() => _events.Count == 2);
+      Assert.That(_events, Is.EqualTo(new[] {"Ready", "Stale"}));
+    }
+
+    [Test]
+    public async Task ARejectionIsFatal()
+    {
+      Server.Handler = r => r.Answer(403);
+      await Provide(Polling());
+      Assert.That(_client.ProviderStatus, Is.EqualTo(ProviderStatus.Fatal));
+      Assert.That((await _client.GetStringDetailsAsync("pastry", "x")).ErrorType, Is.EqualTo(ErrorType.ProviderFatal));
+
+      await Provide(Track(EdgeFeatureHubConfig.ForFeaturesUrl(Server.Url)));
+      Assert.That(_client.ProviderStatus, Is.EqualTo(ProviderStatus.Fatal), "there is no interval");
+    }
+
+    [Test]
+    public async Task ASlowStartIsAnErrorThenReady()
+    {
+      var release = new TaskCompletionSource<bool>();
+      Server.Handler = async r =>
+      {
+        await release.Task;
+        await r.Answer(200, Environment());
+      };
+      await Provide(Polling(), 50);
+      Assert.That(_client.ProviderStatus, Is.EqualTo(ProviderStatus.Error));
+      Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x")), Is.EqualTo("x ERROR - ProviderNotReady"));
+
+      release.SetResult(true);
+      await Eventually(() => _client.ProviderStatus == ProviderStatus.Ready);
+      Assert.That(await _client.GetStringValueAsync("pastry", "x"), Is.EqualTo("tofu"));
+      Assert.That(_events, Is.EqualTo(new[] {"Error", "Ready"}));
+    }
+
+    [Test]
+    public async Task PassivePollingIsWaitedFor()
+    {
+      Server.Handler = r => r.Answer(200, Environment(Feature(value: $"\"{r.Number}\"", version: r.Number)));
+      await Provide(Polling(milliseconds: 100));
+      Assert.That(await _client.GetStringValueAsync("pastry", "x"), Is.EqualTo("1"));
+      await Task.Delay(120);
+      Assert.That(await _client.GetStringValueAsync("pastry", "x"), Is.EqualTo("2"));
+    }
+
+    private static Task Echo(FakeRequest r) =>
+      r.Answer(200, Environment(Feature(value: $"\"{r.Header("x-featurehub")}\"")));
+
+    [Test]
+    public async Task AServerEvaluatedKeyNeverMixesContexts()
+    {
+      Server.Handler = async r =>
+      {
+        await Task.Delay(5);
+        await Echo(r);
+      };
+      await Provide(Polling(ServerKey));
+      var users = Enumerable.Range(0, 30).Select(i => i % 3 == 0 ? "ling" : i % 3 == 1 ? "orm" : "chago").ToList();
+      var values = await Task.WhenAll(users.Select(u => _client.GetStringValueAsync("pastry", "x", Context(u))));
+      Assert.That(values, Is.EqualTo(users.Select(u => "userkey=" + u)));
+      Assert.That(_events, Has.None.EqualTo("Stale"));
+    }
+
+    [Test]
+    public async Task ASlowContextIsNotReadyThenItsOwnAndIsAskedForOnce()
+    {
+      Server.Handler = async r =>
+      {
+        if (r.Header("x-featurehub") == "userkey=orm") await Task.Delay(350);
+        await Echo(r);
+      };
+      await Provide(Polling(ServerKey), 200);
+      Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x", Context("orm"))), Is.EqualTo("x ERROR - ProviderNotReady"));
+      Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x", Context("orm"))), Is.EqualTo("userkey=orm STATIC -"));
+      Assert.That(Server.Requests.Count(r => r.Header("x-featurehub") == "userkey=orm"), Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task OnceStoppedOnlyTheHeldContextResolves()
+    {
+      Server.Handler = r => r.Header("x-featurehub") == "userkey=orm" ? r.Answer(401) : Echo(r);
+      await Provide(Polling(ServerKey));
+      Assert.That(await _client.GetStringValueAsync("pastry", "x", Context("ling")), Is.EqualTo("userkey=ling"));
+      foreach (var user in new[] {"orm", "chago"})
+      {
+        Assert.That((await _client.GetStringDetailsAsync("pastry", "x", Context(user))).ErrorType, Is.EqualTo(ErrorType.ProviderNotReady));
+      }
+
+      Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x", Context("ling"))), Is.EqualTo("userkey=ling STATIC -"));
+      Assert.That(Server.Requests.Length, Is.EqualTo(3));
+      await Eventually(() => _events.Count(e => e == "Stale") == 1);
+    }
+
+    private class Recorder : IUsagePlugin
+    {
+      public readonly List<UsageEvent> Events = new List<UsageEvent>();
+      public void Send(UsageEvent usage) => Events.Add(usage);
+    }
+
+    [Test]
+    public async Task TrackingRecordsUsageAndNeverFails()
+    {
+      Server.Handler = Echo;
+      var config = Polling(ServerKey);
+      var recorder = new Recorder();
+      var broken = new Moq.Mock<IUsagePlugin>();
+      broken.Setup(p => p.Send(Moq.It.IsAny<UsageEvent>())).Throws<Exception>();
+      config.AddUsagePlugin(broken.Object).AddUsagePlugin(recorder);
+      new FeatureHubProvider(config).Track("too early");
+      var provider = await Provide(config);
+      await _client.GetStringValueAsync("pastry", "x", Context("chago"));
+      var requests = Server.Requests.Length;
+
+      _client.Track("checkout-complete", Context("lingling", "NZ"), TrackingEventDetails.Builder().SetValue(99.95).Set("currency", "NZD").Build());
+      _client.Track("todo-add", EvaluationContext.Builder().Set("session", "s1").Build());
+      _client.Track("kwong-pastry", EvaluationContext.Builder().Set("shop", new Structure(new Dictionary<string, Value>())).Build());
+
+      Assert.That(recorder.Events.Select(e => $"{e.Name} {e.UserKey}"), Is.EqualTo(new[] {"checkout-complete lingling", "todo-add s1"}));
+      var checkout = recorder.Events[0];
+      Assert.That(checkout.ContextAttributes.Single().Key, Is.EqualTo("country"));
+      Assert.That((checkout.AdditionalParams["value"], checkout.AdditionalParams["currency"]), Is.EqualTo((99.95, "NZD")));
+      Assert.That(checkout.FeatureValues["pastry"], Is.EqualTo("userkey=chago"));
+      Assert.That(await _client.GetStringValueAsync("pastry", "x", Context("chago")), Is.EqualTo("userkey=chago"));
+      Assert.That(Server.Requests.Length, Is.EqualTo(requests));
+
+      await provider.ShutdownAsync();
+      provider.Track("too late");
+      Assert.That(recorder.Events.Count, Is.EqualTo(2));
+    }
+
+    [Test]
+    public async Task ShuttingDownClosesTheConnection()
+    {
+      Server.Handler = async r =>
+      {
+        await r.OpenStream();
+        await r.Event("features", $"[{Feature()}]");
+        await r.Hold();
+      };
+      var provider = await Provide(Config());
+      await provider.ShutdownAsync();
+      await Eventually(() => Server.Requests[0].Closed.IsCancellationRequested);
+    }
+  }
+}

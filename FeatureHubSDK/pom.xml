@@ -92,7 +92,7 @@
             <phase>generate-sources</phase>
             <configuration>
               <output>${project.basedir}</output>
-              <inputSpec>http://api.dev.featurehub.io/edge/1.1.4.yaml</inputSpec>
+              <inputSpec>http://api.dev.featurehub.io/edge/1.1.10.yaml</inputSpec>
               <library>restsharp</library>
               <generatorName>csharp</generatorName>
               <generateApiDocumentation>false</generateApiDocumentation>
@@ -113,6 +113,8 @@
               <typeMappings>
                 <typeMapping>AnyType=object</typeMapping>
                 <typeMapping>ModelObject=object</typeMapping>
+                <!-- ids are strings: a feature store or your own server may have ids that are not UUIDs -->
+                <typeMapping>UUID=string</typeMapping>
               </typeMappings>
             </configuration>
           </execution>

@@ -22,6 +22,7 @@ namespace ConsoleAppExample
       Console.WriteLine("Hello World!");
 
       FeatureLogging.TraceLogger += (sender, s) => Console.WriteLine(s); 
+      FeatureLogging.WarnLogger += (sender, s) => Console.WriteLine(s);
       FeatureLogging.ErrorLogger += (sender, s) => Console.WriteLine(s); 
       FeatureLogging.DebugLogger += (sender, s) => Console.WriteLine(s); 
       FeatureLogging.InfoLogger += (sender, s) => Console.WriteLine(s);
@@ -75,7 +76,7 @@ namespace ConsoleAppExample
         .Build();
 
 
-      if (fh.Readyness == Readyness.Ready)
+      if (fh.Readyness == Readyness.Ready || fh.Readyness == Readyness.Stale)
       {
         Console.Write("Press a key (changed context)");
 
@@ -103,6 +104,7 @@ namespace ConsoleAppExample
       }
       
       context.Close();
+      await config.Close();
     }
   }
 }

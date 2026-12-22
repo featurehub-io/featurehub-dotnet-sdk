@@ -4,9 +4,11 @@
 
         <IsPackable>false</IsPackable>
 
-        <LangVersion>8</LangVersion>
+        <LangVersion>9</LangVersion>
 
         <TargetFramework>net8.0</TargetFramework>
+        <!-- the Memcache client needs ASP.NET Core: any later version will do -->
+        <RollForward>Major</RollForward>
     </PropertyGroup>
 
     <ItemGroup>
@@ -20,6 +22,12 @@
 
     <ItemGroup>
       <ProjectReference Include="..\FeatureHubSDK\FeatureHubSDK.csproj" />
+      <ProjectReference Include="..\FeatureHubSDK.Redis\FeatureHubSDK.Redis.csproj" />
+      <ProjectReference Include="..\FeatureHubSDK.Memcache\FeatureHubSDK.Memcache.csproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+      <None Include="fixtures/**" CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
 
 </Project>

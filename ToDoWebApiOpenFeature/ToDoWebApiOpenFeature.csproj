@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+    <PropertyGroup>
+        <TargetFramework>net8.0</TargetFramework>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <IsPackable>false</IsPackable>
+    </PropertyGroup>
+
+    <ItemGroup>
+      <ProjectReference Include="..\FeatureHubSDK\FeatureHubSDK.csproj" />
+    </ItemGroup>
+
+    <!-- the parts that have nothing to do with features -->
+    <ItemGroup>
+      <Compile Include="..\ToDoWebApi\Models\Todo.cs" Link="Models\Todo.cs" />
+      <Compile Include="..\ToDoWebApi\Services\TodoService.cs" Link="Services\TodoService.cs" />
+    </ItemGroup>
+
+</Project>

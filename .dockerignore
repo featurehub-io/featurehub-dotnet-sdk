@@ -1,6 +1,14 @@
-obj
-bin
+**/obj
+**/bin
+**/*.nupkg
+.git
+.github
+.idea
+.vs
 ConsoleAppExample
 FeatureHubTest
-.github
-.vs
+FeatureHubSDK.Memcache
+FeatureHubSDK.Redis
+TodoServerTests
+# holds your own API key: the image is configured with environment variables
+ToDoWebApi/appsettings.json

@@ -1,23 +1,26 @@
-
-
 public interface ITodoServiceRepository
 {
-    List<Todo> UsersTodos(string user);
+    IReadOnlyList<Todo> UsersTodos(string user);
+
+    /// <summary>
+    /// Changes a user's todos, one change at a time, and returns them.
+    /// </summary>
+    IReadOnlyList<Todo> Update(string user, Action<List<Todo>> change);
 }
 
 public class TodoServiceInMemoryRepository : ITodoServiceRepository
 {
-    private Dictionary<string, List<Todo>> todos = new Dictionary<string, List<Todo>>();
+    private readonly Dictionary<string, List<Todo>> _todos = new();
 
-    public List<Todo> UsersTodos(string user)
+    public IReadOnlyList<Todo> UsersTodos(string user) => Update(user, _ => { });
+
+    public IReadOnlyList<Todo> Update(string user, Action<List<Todo>> change)
     {
-        if (todos.ContainsKey(user))
+        lock (_todos)
         {
-            return this.todos[user];
+            if (!_todos.TryGetValue(user, out var todos)) _todos[user] = todos = new List<Todo>();
+            change(todos);
+            return todos.ToList();
         }
-
-        todos[user] = new List<Todo>();
-
-        return todos[user];
     }
 }

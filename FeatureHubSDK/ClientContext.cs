@@ -51,7 +51,7 @@ namespace FeatureHubSDK
     void Close();
   }
 
-    public abstract class BaseClientContext : IClientContext
+  public abstract class BaseClientContext : IClientContext, IAttributeSource
   {
     protected readonly Dictionary<string, List<string>> _attributes = new Dictionary<string,List<string>>();
     protected readonly IFeatureRepositoryContext _repository;
@@ -153,7 +153,9 @@ namespace FeatureHubSDK
     }
 
 
-    public string DefaultPercentageKey => _attributes.ContainsKey("session") ? _attributes["session"][0] : (_attributes.ContainsKey("userkey") ? _attributes["userkey"][0] : null);
+    EvaluationAttributes IAttributeSource.Attributes => EvaluationAttributes.FromLists(_attributes);
+
+    public string DefaultPercentageKey => ((IAttributeSource) this).Attributes.DefaultPercentageKey;
     public abstract IFeature this[string name] { get; }
 
 
@@ -169,6 +171,11 @@ namespace FeatureHubSDK
 
     public abstract Task<IClientContext> Build();
     public abstract IEdgeService EdgeService { get; }
+
+    /// <summary>
+    /// Closes the connection, if it is this context's own. Null if others use it too.
+    /// </summary>
+    internal Action<IEdgeService> CloseEdgeService { get; set; }
 
     public override string ToString()
     {
@@ -192,12 +199,10 @@ namespace FeatureHubSDK
     private readonly EdgeServiceSource _edgeServiceSource;
     private IEdgeService _currentEdgeService;
     private string _xHeader;
-    private readonly bool _weCreatedSources;
 
     public ServerEvalFeatureContext(IFeatureRepositoryContext repository, IFeatureHubConfig config, EdgeServiceSource edgeServiceSource) : base(repository, config)
     {
       _edgeServiceSource = edgeServiceSource;
-      _weCreatedSources = false;
     }
 
     public override IFeature this[string name]
@@ -215,10 +220,16 @@ namespace FeatureHubSDK
     {
       var newHeader = ContextHeader.XFeatureHubHeader(_attributes);
 
+      if (_repository is FeatureHubRepository repository)
+      {
+        // another context may have changed it since we last did
+        repository.ContextChanging(newHeader);
+      }
+
       if (!newHeader.Equals(_xHeader))
       {
         _xHeader = newHeader;
-        _repository.NotReady();
+        if (!(_repository is FeatureHubRepository)) _repository.NotReady();
 
         if (_currentEdgeService != null && _currentEdgeService.IsRequiresReplacementOnHeaderChange)
         {
@@ -232,6 +243,7 @@ namespace FeatureHubSDK
         _currentEdgeService = _edgeServiceSource(_repository, _config);
       }
 
+      (_currentEdgeService as PollingEdgeService)?.SetContext(((IAttributeSource) this).Attributes);
       await _currentEdgeService.ContextChange(_xHeader);
 
       return this;
@@ -240,23 +252,18 @@ namespace FeatureHubSDK
     public override IEdgeService EdgeService => _currentEdgeService;
     public override void Close()
     {
-      if (_weCreatedSources)
-      {
-        _currentEdgeService?.Close();
-      }
+      if (_currentEdgeService != null) CloseEdgeService?.Invoke(_currentEdgeService);
     }
   }
 
   public class ClientEvalFeatureContext : BaseClientContext
   {
     private readonly IEdgeService _edgeService;
-    private readonly bool _weCreatedSources;
 
     public ClientEvalFeatureContext(IFeatureRepositoryContext repository, IFeatureHubConfig config,
       EdgeServiceSource edgeServiceSource) : base(repository, config)
     {
       _edgeService = edgeServiceSource(repository, config);
-      _weCreatedSources = false;
     }
 
     public override IFeature this[string name]
@@ -281,10 +288,7 @@ namespace FeatureHubSDK
 
     public override void Close()
     {
-      if (_weCreatedSources)
-      {
-        _edgeService?.Close();
-      }
+      if (_edgeService != null) CloseEdgeService?.Invoke(_edgeService);
     }
   }
 }

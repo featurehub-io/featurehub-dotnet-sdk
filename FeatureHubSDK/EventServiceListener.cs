@@ -1,255 +1,460 @@
 using System;
-using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net.Http;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using IO.FeatureHub.SSE.Model;
-using LaunchDarkly.EventSource;
-using LaunchDarkly.Logging;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 
 namespace FeatureHubSDK
 {
   public interface IEdgeService
   {
+    /// <summary>
+    /// The features are now wanted for this context (its x-featurehub header, empty for none). Completes once they
+    /// have arrived, or never will.
+    /// </summary>
     Task ContextChange(string header);
     bool ClientEvaluation { get; }
 
     bool IsRequiresReplacementOnHeaderChange { get;  }
     void Close();
+
+    /// <summary>
+    /// Called to start, and then each time a feature is used.
+    /// </summary>
     Task Poll();
   }
 
-  public class ExceptionEvent
-  {
-    public readonly String Message;
-    public readonly Exception Exception;
-
-    public ExceptionEvent(string message, Exception exception)
-    {
-      this.Message = message;
-      this.Exception = exception;
-    }
-  }
-    
-
-  public static class FeatureLogging
-  {
-    // Attach event handler to receive Trace level logs
-    public static EventHandler<string> TraceLogger = (sender, args) => { };
-    // Attach event handler to receive Debug level logs
-    public static EventHandler<string> DebugLogger = (sender, args) => { };
-    // Attach event handler to receive Info level logs
-    public static EventHandler<string> InfoLogger = (sender, args) => { };
-    // Attach event handler to receive Warn level logs
-    public static EventHandler<string> WarnLogger = (sender, args) => { };
-    // Attach event handler to receive Error level logs
-    public static EventHandler<string> ErrorLogger = (sender, args) => { };
-    public static EventHandler<ExceptionEvent> ExceptionLogger = (sender, args) => { };
-  }
-
-  class ConfigData
-  {
-    [JsonProperty("edge.stale")]
-    public Boolean Stale { get; set; }
-  }
-
+  /// <summary>
+  /// Streams features from FeatureHub, over server sent events.
+  /// </summary>
   public class EventServiceListener : IEdgeService
   {
-    private EventSource _eventSource;
-    private readonly IFeatureHubConfig _featureHost;
+    // FeatureHub never ends a connection sooner than this: something in front of it has
+    internal static TimeSpan ShortConnection = TimeSpan.FromSeconds(10);
+    private const int ShortConnectionsToWarn = 3;
+
     private readonly IFeatureRepositoryContext _repository;
-    private string _xFeatureHubHeader;
+    private readonly IFeatureHubConfig _config;
+    private readonly ConnectionOptions _options;
+    private readonly ReconnectPolicy _policy;
+    private readonly TimeSpan _connectTimeout;
+    private readonly EdgeHost _host;
+    private readonly HttpClient _http;
+
+    private readonly object _lock = new object();
+    private CancellationTokenSource _connection; // null until started
+    private TaskCompletionSource<bool> _arrived = NewSignal();
+    private string _header = "";
     private bool _closed;
+    private bool _stopped;
 
     public EventServiceListener(IFeatureRepositoryContext repository, IFeatureHubConfig config)
     {
       _repository = repository;
-      _featureHost = config;
+      _config = config;
+      _host = new EdgeHost(config.EdgeUrl);
+      _options = EdgeFeatureHubConfig.OptionsOf(config);
+      _policy = _options.ReconnectPolicy ?? EnvironmentSettings.ReconnectPolicy();
+      _policy.Validate();
+      _connectTimeout = _options.StreamConnectTimeout ??
+                        EnvironmentSettings.Duration("FEATUREHUB_SSE_CONNECT_TIMEOUT") ?? TimeSpan.FromSeconds(30);
+      ReadTimeout = _options.StreamReadTimeout ??
+                    EnvironmentSettings.Duration("FEATUREHUB_SSE_READ_TIMEOUT") ?? TimeSpan.FromMinutes(6);
+      if (ReadTimeout > TimeSpan.Zero && ReadTimeout <= TimeSpan.FromMinutes(5))
+      {
+        Log.Warn(this,
+          "featurehub: the stream's read timeout should be more than 5 minutes, as FeatureHub can send nothing for that long");
+      }
+
+      _http = _options.HttpClient ?? SdkHttp.Streaming;
 
       // tell the repository about how evaluation works
       // this means features don't need to know about the IEdgeService
       _repository.ServerSideEvaluation = config.ServerEvaluation;
     }
 
-    public async Task ContextChange(string newHeader)
-    {
-      if (_closed) return;
-      
-      if (_featureHost.ServerEvaluation)
-      {
-        if (newHeader != _xFeatureHubHeader)
-        {
-          _xFeatureHubHeader = newHeader;
+    internal TimeSpan ReadTimeout { get; }
 
-          if (_eventSource == null || _eventSource.ReadyState == ReadyState.Open || _eventSource.ReadyState == ReadyState.Connecting)
-          {
-            _eventSource?.Close();
-            _eventSource = null;
-            await Poll();
-          }
-        }
-      }
-      else if (_eventSource == null)
-      {
-        Init();
-      }
-    }
-    
-    
-    
+    private static TaskCompletionSource<bool> NewSignal() =>
+      new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    public bool ClientEvaluation => !_featureHost.ServerEvaluation;
+    public bool ClientEvaluation => !_config.ServerEvaluation;
 
-    // "close" works on this events source and doesn't hang
+    // the stream is replaced with one for the new context
     public bool IsRequiresReplacementOnHeaderChange => false;
 
-    private Dictionary<string, string> BuildContextHeader()
-    {
-      var headers = new Dictionary<string, string>();
-
-      if (_featureHost.ServerEvaluation && !string.IsNullOrEmpty(_xFeatureHubHeader))
-      {
-        headers.Add("x-featurehub", _xFeatureHubHeader);
-      }
-
-      return headers;
-    }
-    
-    private string DefaultEnvConfig(string envVar, string defaultValue)
-    {
-      return Environment.GetEnvironmentVariable(envVar) ?? defaultValue;
-    }
-
+    /// <summary>
+    /// Connects, without waiting for features.
+    /// </summary>
     public void Init()
     {
-      if (_closed) return;
-
-      var config = Configuration.Builder(uri: new UriBuilder(_featureHost.Url).Uri)
-        .BackoffResetThreshold(
-          TimeSpan.FromMinutes(int.Parse(DefaultEnvConfig("FEATUREHUB_BACKOFF_RESET_THRESHOLD", "1"))))
-        .RequestHeaders(_featureHost.ServerEvaluation ? BuildContextHeader() : null)
-        .InitialRetryDelay(TimeSpan.FromMilliseconds(int.Parse(DefaultEnvConfig("FEATUREHUB_DELAY_RETRY_MS", "10000"))))
-        .Build();
-        
-
-      if (FeatureLogging.InfoLogger != null)
+      lock (_lock)
       {
-        FeatureLogging.InfoLogger(this, $"Opening connection to ${_featureHost.Url}");
+        if (!_closed && !_stopped && _connection == null) Connect();
+      }
+    }
+
+    public Task Poll()
+    {
+      Init();
+      return _repository.Readyness == Readyness.Ready ? Task.CompletedTask : Arrived;
+    }
+
+    private Task Arrived
+    {
+      get
+      {
+        lock (_lock) return _closed || _stopped ? Task.CompletedTask : _arrived.Task;
+      }
+    }
+
+    public Task ContextChange(string newHeader)
+    {
+      newHeader = newHeader ?? "";
+
+      lock (_lock)
+      {
+        if (_config.ServerEvaluation && newHeader != _header && !_closed && !_stopped)
+        {
+          _header = newHeader;
+          _arrived.TrySetResult(true); // nothing more will arrive for the last context
+          _arrived = NewSignal();
+          _connection?.Cancel();
+          Connect();
+          return _arrived.Task;
+        }
       }
 
-      _eventSource = new EventSource(config);
-      _eventSource.Error += (sender, ex) =>
-      {
-        if (!(ex.Exception is EventSourceServiceUnsuccessfulResponseException result)) return;
-        if (result.StatusCode == 503) return;
-        
-        _repository.Notify(SSEResultState.Failure, null);
-        FeatureLogging.ErrorLogger(this, "Server issued a failure, stopping.");
-        _closed = true;
-        _eventSource.Close();
-      };
-      
-      _eventSource.MessageReceived += (sender, args) =>
-      {
-        SSEResultState? state;
-        FeatureLogging.TraceLogger(this,$"received ${args.EventName} : ${args.Message.Data}");
-        switch (args.EventName)
-        {
-          case "features":
-            state = SSEResultState.Features;
-            if (FeatureLogging.TraceLogger != null)
-            {
-              FeatureLogging.TraceLogger(this, "featurehub: Features are available...");
-            }
-
-            break;
-          case "feature":
-            state = SSEResultState.Feature;
-            break;
-          case "failure":
-            state = SSEResultState.Failure;
-            break;
-          case "delete_feature":
-            state = SSEResultState.DeleteFeature;
-            break;
-          case "bye":
-            state = null;
-            if (FeatureLogging.TraceLogger != null)
-            {
-              FeatureLogging.TraceLogger(this, "featurehub: renewing connection process started");
-            }
-
-            break;
-          case "config":
-            state = SSEResultState.Config;
-
-            if (args.Message.Data != null)
-            {
-              var configData = JsonConvert.DeserializeObject<ConfigData>(args.Message.Data);
-              if (configData.Stale)
-              {
-                if (FeatureLogging.ErrorLogger != null)
-                {
-                  FeatureLogging.ErrorLogger(this,
-                    "featurehub: environment has gone stale, closing connection and won't reopen");
-                }
-
-                _closed = true;
-                _eventSource.Close();                
-              }
-            }
-            break;
-          default:
-            state = null;
-            break;
-        }
-
-        if (FeatureLogging.TraceLogger != null)
-          FeatureLogging.TraceLogger(this, $"featurehub: The state was {state} with value {args.Message.Data}");
-
-        if (state == null) return;
-
-        if (state != SSEResultState.Config)
-        {
-          _repository.Notify(state.Value, args.Message.Data);
-        }
-
-        if (state == SSEResultState.Failure)
-        {
-          if (FeatureLogging.ErrorLogger != null)
-          {
-            FeatureLogging.ErrorLogger(this, "featurehub: received a failure so closing and not restarting");
-          }
-
-          _eventSource.Close();
-        }
-      };
-
-      _eventSource.StartAsync();
+      return Poll();
     }
 
     public void Close()
     {
-      _eventSource.Close();
+      lock (_lock)
+      {
+        _closed = true;
+        _connection?.Cancel();
+        _arrived.TrySetResult(true);
+      }
     }
 
-    public async Task Poll()
+    private void Connect()
     {
-      if (_eventSource == null)
+      _connection = new CancellationTokenSource();
+      var stream = new Stream(this, _header, _arrived, _connection.Token);
+      Task.Run(stream.Run);
+    }
+
+    /// <summary>
+    /// The connection, and its reconnections, for one context.
+    /// </summary>
+    private sealed class Stream
+    {
+      private enum End
       {
-        var promise = new TaskCompletionSource<Readyness>();
+        Clean,
+        Failed,
+        ServerError,
+        Permanent,
+        Stale
+      }
 
-        EventHandler<Readyness> handler = (sender, r) =>
+      private readonly EventServiceListener _owner;
+      private readonly string _header;
+      private readonly TaskCompletionSource<bool> _arrived;
+      private readonly CancellationToken _cancel;
+
+      private string _lastEventId;
+      private bool _missedAnEvent;
+      private TimeSpan? _serverRetry;
+      private int _failures;
+      private int _shortConnections;
+
+      public Stream(EventServiceListener owner, string header, TaskCompletionSource<bool> arrived,
+        CancellationToken cancel)
+      {
+        _owner = owner;
+        _header = header;
+        _arrived = arrived;
+        _cancel = cancel;
+      }
+
+      private string ForContext => _owner._config.ServerEvaluation ? _header : null;
+
+      public async Task Run()
+      {
+        try
         {
-          promise.TrySetResult(r);
-        };
+          while (!_cancel.IsCancellationRequested)
+          {
+            var end = await Open().ConfigureAwait(false);
+            if (_cancel.IsCancellationRequested) return;
 
-        _repository.ReadynessHandler += handler;
+            if (end == End.Stale)
+            {
+              Stop(() => (_owner._repository as FeatureHubRepository)?.MarkEnvironmentStale());
+              return;
+            }
 
-        Init();
+            _failures = end == End.Clean ? 0 : _failures + 1;
+            if (end == End.Permanent || _failures > _owner._policy.MaxAttempts)
+            {
+              Log.Error(this, "featurehub: the stream has permanently failed, and will not be reconnected");
+              Stop(() => _owner._repository.Notify(SSEResultState.Failure, null));
+              return;
+            }
 
-        await promise.Task;
+            _owner._repository.Notify(SSEResultState.Bye, null);
+            var delay = _owner._policy.Delay(_failures, end == End.ServerError, _serverRetry);
+            Log.Trace(this, $"featurehub: reconnecting in {delay.TotalMilliseconds}ms");
+            await Task.Delay(delay, _cancel).ConfigureAwait(false);
+          }
+        }
+        catch (OperationCanceledException)
+        {
+          // closed, or replaced by a new context's
+        }
+        catch (Exception e)
+        {
+          Log.Exception(this, "featurehub: the stream failed unexpectedly", e);
+          Stop(() => _owner._repository.Notify(SSEResultState.Failure, null));
+        }
+      }
 
-        _repository.ReadynessHandler -= handler;
+      private void Stop(Action notify)
+      {
+        lock (_owner._lock)
+        {
+          if (_cancel.IsCancellationRequested) return;
+          _owner._stopped = true;
+        }
+
+        notify();
+        _arrived.TrySetResult(true);
+      }
+
+      /// <summary>
+      /// Makes one connection, and handles its events until it ends.
+      /// </summary>
+      private async Task<End> Open()
+      {
+        // measured from the request, as a proxy can hold back the response of a long connection
+        var open = Stopwatch.StartNew();
+        var streaming = false;
+        var works = false;
+        var end = End.Failed;
+
+        try
+        {
+          using (var stop = CancellationTokenSource.CreateLinkedTokenSource(_cancel))
+          using (var request = SdkHttp.Request(HttpMethod.Get,
+                   _owner._host.StreamUrl(_owner._config.SdkKeys[0], _header)))
+          {
+            _owner._options.AddHeaders(request);
+            request.Headers.Remove("Accept");
+            request.Headers.TryAddWithoutValidation("Accept", "text/event-stream");
+            request.Headers.TryAddWithoutValidation("Cache-Control", "no-cache");
+            if (_header != "") request.Headers.TryAddWithoutValidation("x-featurehub", _header);
+            if (!string.IsNullOrEmpty(_lastEventId))
+            {
+              request.Headers.TryAddWithoutValidation("Last-Event-ID", _lastEventId);
+            }
+
+            Log.Info(this, $"featurehub: opening a stream to {_owner._host.Base}");
+            if (_owner._connectTimeout > TimeSpan.Zero) stop.CancelAfter(_owner._connectTimeout);
+
+            using (var response = await _owner._http
+                     .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stop.Token).ConfigureAwait(false))
+            {
+              var status = (int) response.StatusCode;
+              if (status != 200)
+              {
+                Log.Warn(this, $"featurehub: the server answered {status} to the stream");
+                return !_owner._policy.ShouldRetryStatus(status) ? End.Permanent
+                  : status >= 200 && status < 300 ? End.Failed : End.ServerError;
+              }
+
+              var type = response.Content.Headers.ContentType?.MediaType;
+              if (type != null && !type.Equals("text/event-stream", StringComparison.OrdinalIgnoreCase))
+              {
+                Log.Warn(this, $"featurehub: the server answered with {type}, which is not a stream of events");
+                return End.Failed;
+              }
+
+              streaming = true;
+              using (stop.Token.Register(response.Dispose)) // or a read could wait for ever
+              using (var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
+              using (var reader = new StreamReader(stream, Encoding.UTF8))
+              {
+                end = await Read(reader, stop, () => works = true).ConfigureAwait(false);
+              }
+            }
+          }
+        }
+        catch (Exception e) when (!_cancel.IsCancellationRequested)
+        {
+          Log.Info(this, $"featurehub: the stream ended: {e.Message}");
+        }
+
+        if (!streaming || end == End.Permanent || end == End.Stale || _cancel.IsCancellationRequested) return end;
+
+        if (open.Elapsed < ShortConnection)
+        {
+          if (++_shortConnections == ShortConnectionsToWarn)
+          {
+            Log.Warn(this,
+              "featurehub: something in front of FeatureHub is ending its event streams early. They must not be cached: a CDN or proxy has to pass them through.");
+          }
+
+          return End.Failed;
+        }
+
+        _shortConnections = 0;
+        if (works) _failures = 0;
+        return end;
+      }
+
+      private async Task<End> Read(StreamReader reader, CancellationTokenSource stop, Action works)
+      {
+        var name = "";
+        var id = _lastEventId;
+        var data = new StringBuilder();
+
+        while (true)
+        {
+          stop.CancelAfter(_owner.ReadTimeout > TimeSpan.Zero ? _owner.ReadTimeout : Timeout.InfiniteTimeSpan);
+          var line = await reader.ReadLineAsync().ConfigureAwait(false);
+          if (line == null) return End.Failed; // it ended without a bye
+          _cancel.ThrowIfCancellationRequested();
+
+          if (line == "")
+          {
+            if (data.Length > 0) data.Length--; // the last new line
+            Log.Trace(this, $"featurehub: received {name}");
+            var end = Handle(name, data.ToString(), id, works);
+            if (end != null) return end.Value;
+
+            name = "";
+            data.Clear();
+            continue;
+          }
+
+          var colon = line.IndexOf(':');
+          var field = colon < 0 ? line : line.Substring(0, colon);
+          var value = colon < 0 ? "" : line.Substring(colon + 1);
+          if (value.StartsWith(" ", StringComparison.Ordinal)) value = value.Substring(1);
+
+          switch (field)
+          {
+            case "event":
+              name = value;
+              break;
+            case "data":
+              data.Append(value).Append('\n');
+              break;
+            case "id":
+              if (value.IndexOf('\0') < 0) id = value;
+              break;
+            case "retry":
+              if (int.TryParse(value, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out var milliseconds))
+              {
+                var retry = TimeSpan.FromMilliseconds(milliseconds);
+                _serverRetry = retry < ReconnectPolicy.MinServerRetry ? ReconnectPolicy.MinServerRetry : retry;
+              }
+
+              break;
+          }
+        }
+      }
+
+      /// <returns>how the connection ended, if this event ends it</returns>
+      private End? Handle(string name, string data, string id, Action works)
+      {
+        var state = SSEResultState.Ack;
+        var valid = true;
+
+        switch (name)
+        {
+          case "features":
+            state = SSEResultState.Features;
+            break;
+          case "feature":
+            state = SSEResultState.Feature;
+            break;
+          case "delete_feature":
+            state = SSEResultState.DeleteFeature;
+            break;
+          case "ack": // whatever its data is: a heartbeat's is not an object
+            works();
+            break;
+          case "bye":
+            works();
+            Remember(id);
+            return End.Clean;
+          case "failure":
+            return End.Permanent;
+          case "config":
+            works();
+            if (IsStale(data)) return End.Stale;
+            break;
+        }
+
+        if (state != SSEResultState.Ack)
+        {
+          works();
+          valid = data != "";
+          if (valid)
+          {
+            if (_owner._repository is FeatureHubRepository repository)
+            {
+              valid = repository.Notify(state, data, ForContext);
+            }
+            else
+            {
+              _owner._repository.Notify(state, data);
+            }
+
+            if (state == SSEResultState.Features && valid) _arrived.TrySetResult(true);
+          }
+        }
+
+        if (!valid)
+        {
+          // A later event's id would also say that we have this one. With none, a reconnection gets everything.
+          _missedAnEvent = true;
+          _lastEventId = null;
+        }
+        else if (state == SSEResultState.Features)
+        {
+          _missedAnEvent = false;
+        }
+
+        Remember(id);
+        return null;
+      }
+
+      private void Remember(string id)
+      {
+        if (!_missedAnEvent) _lastEventId = id;
+      }
+
+      // that the key is there is enough, whatever its value
+      private static bool IsStale(string data)
+      {
+        try
+        {
+          return FeatureStateJson.Parse(data) is JObject config && config.ContainsKey("edge.stale");
+        }
+        catch (JsonException)
+        {
+          return false;
+        }
       }
     }
   }

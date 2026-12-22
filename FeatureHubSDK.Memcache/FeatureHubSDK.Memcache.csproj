@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <Title>FeatureHub Memcache feature store for .NET</Title>
+        <Authors>FeatureHub IO</Authors>
+        <Copyright>MIT</Copyright>
+        <PackageProjectUrl>https://github.com/featurehub-io/featurehub</PackageProjectUrl>
+        <PackageLicenseExpression>MIT</PackageLicenseExpression>
+        <PackageId>FeatureHub.SDK.Memcache</PackageId>
+        <PackageIcon>FeatureHub-icon.png</PackageIcon>
+        <PackageReadmeFile>README.md</PackageReadmeFile>
+        <Description>Shares an environment's features between processes using the FeatureHub .NET SDK, in Memcache.</Description>
+        <RepositoryUrl>https://github.com/featurehub-io/featurehub-dotnet-sdk</RepositoryUrl>
+        <RepositoryType>git</RepositoryType>
+        <PackageTags>FeatureFlags FeatureToggles SDK Flags Toggles RemoteConfig Memcache</PackageTags>
+        <PackageReleaseNotes>4.0.0 - first version.</PackageReleaseNotes>
+        <Version>4.0.0</Version>
+        <PackageVersion>4.0.0</PackageVersion>
+        <LangVersion>9</LangVersion>
+        <TargetFramework>net8.0</TargetFramework>
+    </PropertyGroup>
+
+    <ItemGroup>
+      <PackageReference Include="EnyimMemcachedCore" Version="3.5.2" />
+      <ProjectReference Include="..\FeatureHubSDK\FeatureHubSDK.csproj" />
+      <None Include="../FeatureHubSDK/FeatureHub-icon.png" Pack="true" PackagePath="\" />
+      <None Include="README.md" Pack="true" PackagePath="\" />
+    </ItemGroup>
+
+</Project>

@@ -19,13 +19,14 @@ namespace FeatureHubSDK
     /// EncodeUriComponent(values joined by ","); the encoded strings are sorted by ordinal comparison and
     /// joined with ",". Returns an empty string when no attribute has a value.
     /// </summary>
-    public static string XFeatureHubHeader(IDictionary<string, List<string>> attributes)
-    {
-      if (attributes == null)
-      {
-        return "";
-      }
+    public static string XFeatureHubHeader(IDictionary<string, List<string>> attributes) =>
+      attributes == null ? "" : Build(attributes);
 
+    internal static string XFeatureHubHeader(IDictionary<string, IReadOnlyList<string>> attributes) =>
+      Build(attributes);
+
+    private static string Build<T>(IEnumerable<KeyValuePair<string, T>> attributes) where T : IEnumerable<string>
+    {
       var parts = new List<string>();
 
       foreach (var attribute in attributes)
@@ -47,16 +48,13 @@ namespace FeatureHubSDK
     /// <summary>
     /// The SHA-256 of the header as 64 lowercase hex characters, or "0" when there is no header.
     /// </summary>
-    public static string ContextSha(string header)
-    {
-      if (string.IsNullOrEmpty(header))
-      {
-        return "0";
-      }
+    public static string ContextSha(string header) => string.IsNullOrEmpty(header) ? "0" : Sha256Hex(header);
 
+    internal static string Sha256Hex(string text)
+    {
       using (var sha = SHA256.Create())
       {
-        var hash = sha.ComputeHash(Encoding.UTF8.GetBytes(header));
+        var hash = sha.ComputeHash(Encoding.UTF8.GetBytes(text));
         var hex = new StringBuilder(hash.Length * 2);
 
         foreach (var b in hash)

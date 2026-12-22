@@ -108,12 +108,12 @@ namespace FeatureHubTest
     }
 
     [Test]
-    public void ByeTurnsOffReadyness()
+    public void ByeLeavesReadynessAlone()
     {
       _repository.Notify(SSEResultState.Features, EncodeFeatures());
       ClassicAssert.AreEqual(Readyness.Ready, _repository.Readyness);
       _repository.Notify(SSEResultState.Bye, null);
-      ClassicAssert.AreEqual(Readyness.NotReady, _repository.Readyness);
+      ClassicAssert.AreEqual(Readyness.Ready, _repository.Readyness);
     }
 
     [Test]

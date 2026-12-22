@@ -1,71 +1,55 @@
-# ToDoAspCoreExample - ASP.NET Core 3.1 Server
+# Todo server
 
-## Description
-Backend Todo server app to demonstrate the usage of FeatureHub .Net SDK
+An example ASP.NET Core server that uses the FeatureHub .NET SDK. The end-to-end tests (`TodoServerTests`) run against it.
 
-Demonstrates the Feature Flag ("BOOLEAN" type)
+It changes the titles of the todos it returns, for the user in the URL:
 
-Feature key: "FEATURE_TITLE_TO_UPPERCASE"
+| Feature | |
+| --- | --- |
+| `FEATURE_STRING` (string) | added to the title `buy` |
+| `FEATURE_NUMBER` (number) | added to the title `pay` |
+| `FEATURE_JSON` (JSON) | its `foo` field is added to the title `find` |
+| `FEATURE_TITLE_TO_UPPERCASE` (boolean) | puts every title in upper case |
 
-If "FEATURE_TITLE_TO_UPPERCASE" is enabled - it will convert todo 'title' property to uppercase for every todo in the response for add/list/delete/resolve operations.
+## Configuring it
 
-If this feature is disabled it will have todo 'title' in whatever format it was sent when a todo was created.
-
-In addition, it demonstrates integration with Google Analytics.
-
-## Prerequisites
-
-* You need to setup a feature of type "Feature flag - boolean" in the FeatureHub Admin Console.
-  Set feature key to "FEATURE_TITLE_TO_UPPERCASE".
-
-* You are required to have a Service Account created in the FeatureHub Admin Console with the "read" permissions for your desired environment.
-  Once this is set, copy the API Key (Client eval key) from the API Keys page for your desired environment and set it in the `appsettings.json` file:
-
-```json
-  "FeatureHub": {
-    "Host": "http://localhost:8903",
-    "ApiKey": "default/82afd7ae-e7de-4567-817b-dd684315adf7/SHxmTA83AJupii4TsIciWvhaQYBIq2*JxIKxiUoswZPmLQAIIWN"
-  }
-```
-
-## Running the example
-
-
-## Run in Docker
+It needs FeatureHub's address and a client-evaluated API key, from the API Keys page of the Admin Console. Either set
+environment variables:
 
 ```
-cd src/ToDoAspCoreExample
-docker build -t todoaspcore .
-docker run -p 8099:8099 todoaspcore
+export FEATUREHUB_EDGE_URL=http://localhost:8903
+export FEATUREHUB_CLIENT_API_KEY=<key>
 ```
 
+or copy `appsettings.example.json` to `appsettings.json` and fill it in. That file is not in git, nor in the Docker image, so
+your key stays on your computer. Environment variables are used over it.
 
-You should see `"Features are available..."` message in the console. If no message shows up, it is likely the API Url is incorrect.
+The SDK's other variables work too, such as `FEATUREHUB_CONNECT_INTERVAL=30s` to poll.
 
-once the app is running, you should be able to do:
-
-
-```
-curl -X POST \
-http://0.0.0.0:8099/todo/add \
--H 'Content-Type: application/json' \
--d '{"title": "Hello World", "id": "456"}'
-```
-
-and to get the list of to-dos:
+## Running it
 
 ```
-curl -X GET \
-http://0.0.0.0:8099/todo/list \
--H 'Postman-Token: 6bfe318a-5481-4e8e-a3e4-ab881202ba31' \
--H 'cache-control: no-cache'
+dotnet run --project ToDoWebApi
 ```
 
-Watch how "title" value in the response changes from lower case to upper case when you turn feature on/off from the FeatureHub Admin Console
+or in Docker, from the root of the repository:
 
-Key areas of interest in this app, as much is generated from the OpenAPI C# tool are:
+```
+./make-image.sh
+./run-image.sh
+```
 
-- src/Startup.cs - where the FeatureHubConfg is wired up.
-- src/Controllers/HealthController.cs - where the health check is located
-- src/Controllers/TodoServiceApi.cs - where the body of the TODO api is and where the features are being used
+Then:
 
+```
+curl -X POST http://localhost:8099/todo/fred -H 'Content-Type: application/json' -d '{"id": "1", "title": "buy"}'
+curl http://localhost:8099/todo/fred
+curl "http://localhost:8099/features?userkey=fred"
+```
+
+## Where to look
+
+- `Program.cs` - sets up FeatureHub
+- `Controllers/TodoServiceApi.cs` - uses the features
+- `Controllers/HealthController.cs` - the health checks
+- `Controllers/FeaturesController.cs` - serves the features to clients

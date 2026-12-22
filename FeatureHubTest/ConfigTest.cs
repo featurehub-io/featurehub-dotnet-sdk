@@ -1,13 +1,34 @@
-
 using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
 using FeatureHubSDK;
+using IO.FeatureHub.SSE.Model;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
 
 namespace FeatureHubTest
 {
-  class ConfigTest
+  class ConfigTest : ServerTest
   {
+    private readonly List<string> _set = new List<string>();
+
+    private void Set(string name, string value)
+    {
+      _set.Add(name);
+      System.Environment.SetEnvironmentVariable(name, value);
+    }
+
+    [SetUp]
+    public void Production() => PollingLimits.TestMode = false;
+
+    [TearDown]
+    public void after()
+    {
+      foreach (var name in _set) System.Environment.SetEnvironmentVariable(name, null);
+      _set.Clear();
+    }
+
     [Test]
     public void EnsureConfigCorrectlyDeterminesUrl()
     {
@@ -18,32 +39,209 @@ namespace FeatureHubTest
       cfg = new EdgeFeatureHubConfig("http://localhost:80", "id/123");
       ClassicAssert.IsTrue(cfg.ServerEvaluation);
       ClassicAssert.AreEqual("http://localhost:80/features/id/123", cfg.Url);
+
+      cfg = new EdgeFeatureHubConfig("http://localhost:80/features/", "id/123");
+      ClassicAssert.AreEqual("http://localhost:80", cfg.EdgeUrl);
     }
 
     [Test]
     public void EnsureEnvConfigWorks()
     {
-      Environment.SetEnvironmentVariable("FEATUREHUB_API_KEY", "id/123");
-      Environment.SetEnvironmentVariable("FEATUREHUB_EDGE_URL", "http://localhost");
+      Set("FEATUREHUB_API_KEY", "id/123");
+      Set("FEATUREHUB_EDGE_URL", "http://localhost");
       var cfg = new EdgeFeatureHubConfig();
       ClassicAssert.AreEqual(cfg.SdkKeys.ToArray(), new string[] {"id/123"});
       ClassicAssert.AreEqual(cfg.EdgeUrl, "http://localhost");
+
+      Set("FEATUREHUB_SERVER_API_KEY", "server/ling");
+      Assert.That(new EdgeFeatureHubConfig().SdkKeys, Is.EqualTo(new[] {"server/ling"}));
+      Set("FEATUREHUB_CLIENT_API_KEY", " client/orm*1 ");
+      Assert.That(new EdgeFeatureHubConfig().SdkKeys, Is.EqualTo(new[] {"client/orm*1"}));
     }
 
-    [TearDown]
-    public void after()
+    [TestCase("http://localhost:80/", "123*123"), TestCase("http://localhost", ""), TestCase("", "id/123"),
+     TestCase(null, null)]
+    public void InvalidKeyStructureFails(string url, string key) =>
+      Assert.Throws<FeatureHubKeyInvalidException>(() => new EdgeFeatureHubConfig(url, key));
+
+    [TestCase(null, null, "stream"), TestCase("streaming", null, "stream"), TestCase("streaming", "30s", "stream"),
+     TestCase(null, "30s", "poll 30"), TestCase("ACTIVE", "1.5m", "poll 90"), TestCase(" passive ", " 5s ", "poll 5"),
+     TestCase("passive", "0", "poll 0"), TestCase("active", null, "error"), TestCase("passive", "", "error"),
+     TestCase("", "", "stream"), TestCase("sometimes", "30s", "error"), TestCase(null, "3s", "error"),
+     TestCase(null, "500ms", "error"), TestCase(null, "30", "error"), TestCase(null, "1m30s", "error")]
+    public void TheEnvironmentChoosesTheMode(string type, string interval, string expected)
     {
-      Environment.SetEnvironmentVariable("FEATUREHUB_API_KEY", null);
-      Environment.SetEnvironmentVariable("FEATUREHUB_EDGE_URL", null);
-      
+      Set("FEATUREHUB_CONNECT_TYPE", type);
+      Set("FEATUREHUB_CONNECT_INTERVAL", interval);
+      Assert.That(Mode(Config()), Is.EqualTo(expected));
+      Assert.That(Mode(Config(ServerKey)), Is.EqualTo(expected));
+      Assert.That(Mode((EdgeFeatureHubConfig) Config().UsePolling(77)), Is.EqualTo("poll 77"));
+      Assert.That(Mode(Config().UseStreaming()), Is.EqualTo("stream"));
     }
 
+    private static string Mode(EdgeFeatureHubConfig config)
+    {
+      try
+      {
+        return config.EdgeService is PollingEdgeService poll ? $"poll {poll.TimeoutSeconds}" : "stream";
+      }
+      catch (FeatureHubConfigurationException)
+      {
+        return "error";
+      }
+    }
 
     [Test]
-    public void InvalidKeyStructureFails()
+    public void TheIntervalInTheEnvironmentIsUsedWithAModeInCode()
     {
-      ClassicAssert.Throws<FeatureHubSDK.FeatureHubKeyInvalidException>(() => 
-        new EdgeFeatureHubConfig("http://localhost:80/", "123*123"));
-    } 
+      Assert.That(Mode(Config().UseActivePolling()), Is.EqualTo("error"));
+      Set("FEATUREHUB_CONNECT_INTERVAL", "10s");
+      Assert.That(Mode(Config().UseActivePolling()), Is.EqualTo("poll 10"));
+    }
+
+    [Test]
+    public void OldVariablesAreOnlyReadWithoutTheNewOnes()
+    {
+      Set("FEATUREHUB_POLL_TIMEOUT", "21");
+      Assert.That(Mode(Config()), Is.EqualTo("poll 21"));
+      Assert.That(Warnings.Any(w => w.Contains("deprecated")));
+      Set("FEATUREHUB_CONNECT_TYPE", "streaming");
+      Assert.That(Mode(Config()), Is.EqualTo("stream"));
+      Set("FEATUREHUB_CONNECT_TYPE", "passive");
+      var error = Assert.Throws<FeatureHubConfigurationException>(() => _ = Config().EdgeService);
+      Assert.That(error.Message, Does.Contain("FEATUREHUB_POLL_TIMEOUT"));
+    }
+
+    [Test]
+    public void YourOwnServerIsOnlyPolled()
+    {
+      EdgeFeatureHubConfig Own() => Track(EdgeFeatureHubConfig.ForFeaturesUrl(Server.Url));
+      Assert.That(Mode(Own()), Is.EqualTo("error"));
+      Assert.Throws<FeatureHubConfigurationException>(() => Own().UseStreaming());
+      Set("FEATUREHUB_CONNECT_INTERVAL", "10s");
+      Assert.That(Mode(Own()), Is.EqualTo("poll 10"));
+      Set("FEATUREHUB_CONNECT_TYPE", "streaming");
+      Assert.That(Mode(Own()), Is.EqualTo("error"));
+      Assert.Throws<FeatureHubConfigurationException>(() => EdgeFeatureHubConfig.ForStores());
+    }
+
+    [Test]
+    public void ReadOnlyNeedsAClientEvaluatedKeyAndASharedStore()
+    {
+      SharedFeatureStore Redis() => new FeatureHubSDK.Redis.RedisFeatureStore("localhost:1");
+      Assert.Throws<FeatureHubConfigurationException>(() => EdgeFeatureHubConfig.ReadOnly(null, Redis()));
+      Assert.Throws<FeatureHubConfigurationException>(() => EdgeFeatureHubConfig.ReadOnly(ServerKey, Redis()));
+      Assert.Throws<FeatureHubKeyInvalidException>(() => EdgeFeatureHubConfig.ReadOnly("ling*orm", Redis()));
+      foreach (var key in new[] {"/ling*orm", "kwong//ling*orm", "a/b/c/ling*orm"})
+      {
+        Assert.Throws<FeatureHubKeyInvalidException>(() => EdgeFeatureHubConfig.ReadOnly(key, Redis()), key);
+      }
+
+      Assert.Throws<FeatureHubConfigurationException>(() => EdgeFeatureHubConfig.ReadOnly(ClientKey));
+      Assert.Throws<FeatureHubConfigurationException>(() => EdgeFeatureHubConfig.ReadOnly(ClientKey, new LocalYamlFeatureStore("uni.yaml")));
+      foreach (var seconds in new[] {0, -1})
+      {
+        Assert.Throws<FeatureHubConfigurationException>(() => new FeatureHubSDK.Redis.RedisFeatureStore("localhost:1",
+          new FeatureHubSDK.Redis.RedisFeatureStoreOptions {RefreshInterval = TimeSpan.FromSeconds(seconds)}));
+      }
+
+      Set("FEATUREHUB_EDGE_URL", Server.Url);
+      Set("FEATUREHUB_CONNECT_TYPE", "nonsense");
+      Set("FEATUREHUB_CLIENT_API_KEY", ClientKey);
+      var config = EdgeFeatureHubConfig.ReadOnly(null, Redis());
+      Assert.That((config.IsReadOnly, config.EdgeUrl, config.SdkKeys.Single(), config.ServerEvaluation),
+        Is.EqualTo((true, (string) null, ClientKey, false)));
+      Assert.DoesNotThrowAsync(() => config.EdgeService.Poll());
+      Assert.Throws<FeatureHubConfigurationException>(() => _ = new FeatureHubFeatureUpdater(config));
+      Assert.That(Server.Requests, Is.Empty);
+    }
+
+    [TestCase("0", 0), TestCase("0s", 0), TestCase("30s", 30000), TestCase("500ms", 500), TestCase("1.5m", 90000),
+     TestCase("1h", 3600000), TestCase(" 30s ", 30000), TestCase("30", null), TestCase("1.5", null),
+     TestCase("-30s", null), TestCase("+30s", null), TestCase("30 s", null), TestCase("30S", null),
+     TestCase("1us", null), TestCase(".5s", null), TestCase("ten", null)]
+    public void Durations(string text, int? milliseconds) =>
+      Assert.That(EnvironmentSettings.ParseDuration(text)?.TotalMilliseconds, Is.EqualTo(milliseconds));
+
+    [Test]
+    public void TheDelayIsRightHoweverManyAttempts([Values(0, 100)] int initial, [Values(1, 1025, int.MaxValue)] int attempt)
+    {
+      var policy = new ReconnectPolicy {InitialDelay = TimeSpan.FromMilliseconds(initial), Jitter = 0};
+      Assert.That(policy.Delay(attempt, false, null).TotalMilliseconds,
+        Is.EqualTo(initial == 0 || attempt == 1 ? 100 : policy.MaxDelay.TotalMilliseconds));
+    }
+
+    [Test]
+    public void TheEnvironmentSetsTheReconnectPolicy()
+    {
+      Set("FEATUREHUB_DELAY_RETRY_MS", "20");
+      Assert.That(EnvironmentSettings.ReconnectPolicy().InitialDelay.TotalMilliseconds, Is.EqualTo(20));
+      Set("FEATUREHUB_SSE_INITIAL_RETRY_DELAY", "2s");
+      Set("FEATUREHUB_SSE_MAX_RETRY_DELAY", "1m");
+      Set("FEATUREHUB_SSE_BACKOFF_MULTIPLIER", "1.5");
+      var policy = EnvironmentSettings.ReconnectPolicy();
+      Assert.That((policy.InitialDelay.TotalSeconds, policy.MaxDelay.TotalSeconds, policy.BackoffMultiplier), Is.EqualTo((2d, 60d, 1.5)));
+
+      foreach (var invalid in new[] {"0.5", "2x", "-1"})
+      {
+        Set("FEATUREHUB_SSE_BACKOFF_MULTIPLIER", invalid);
+        Assert.Throws<FeatureHubConfigurationException>(() => EnvironmentSettings.ReconnectPolicy());
+      }
+    }
+
+    [Test]
+    public async Task AReplacedEdgeProviderIsUsed()
+    {
+      var edge = new ContextTest.EdgeServiceStub();
+      var original = FeatureHubConfig.defaultEdgeProvider;
+      try
+      {
+        FeatureHubConfig.defaultEdgeProvider = (repository, config) => edge;
+        Assert.That(Config().EdgeService, Is.SameAs(edge));
+        var context = await Config(ServerKey).NewContext().UserKey("ling").Build();
+        Assert.That(edge.header, Is.EqualTo("userkey=ling"));
+        Assert.That(context.EdgeService, Is.SameAs(edge));
+        Assert.That(Mode((EdgeFeatureHubConfig) Config().UsePolling()), Is.EqualTo("poll 360"));
+      }
+      finally
+      {
+        FeatureHubConfig.defaultEdgeProvider = original;
+      }
+    }
+
+    [Test]
+    public async Task TheUpdaterSendsWhatEdgeExpects()
+    {
+      Server.Handler = r => r.Answer(200);
+      var updater = new FeatureHubFeatureUpdater(Server.Url + "?region=isaan", ServerKey,
+        new ConnectionOptions {Headers = {["X-Shop"] = "omu&co", ["x-featurehub"] = "a=b"}});
+      await updater.SetValue("char siu/1", true, false);
+      await updater.SetValue("a", 2.5);
+      await updater.SetValue("a", new Dictionary<string, object> {["shop"] = "kwong"});
+      await updater.ClearValue("a");
+      await updater.Lock("a");
+
+      var first = Server.Requests[0];
+      Assert.That($"{first.Method} {first.Url}", Is.EqualTo("PUT /features/kwong/lingorm/char%20siu%2F1?region=isaan"));
+      Assert.That(first.Header("Content-Type"), Does.StartWith("application/json"));
+      Assert.That(first.Header("X-Shop"), Is.EqualTo("omu&co"));
+      Assert.That(first.Header("x-featurehub"), Is.Null);
+      Assert.That(Server.Requests.Select(r => r.Body), Is.EqualTo(new[]
+        {"{\"value\":true,\"lock\":false}", "{\"value\":2.5}", "{\"value\":\"{\\\"shop\\\":\\\"kwong\\\"}\"}", "{\"updateValue\":true}", "{\"lock\":true}"}));
+    }
+
+    [TestCase(200, "Applied"), TestCase(201, "Applied"), TestCase(202, "Unchanged"), TestCase(400, "Invalid"),
+     TestCase(403, "Forbidden"), TestCase(404, "NotFound"), TestCase(412, "NotPossible"),
+     TestCase(503, "Unavailable"), TestCase(500, "Failed"), TestCase(0, "Failed")]
+    public async Task UpdateOutcomes(int status, string outcome)
+    {
+      Server.Handler = r => status == 0 ? Task.CompletedTask : r.Answer(status, "", "Retry-After: 7");
+      var result = await new FeatureHubFeatureUpdater(Config()).SetValue("pastry", "tofu");
+      Assert.That(result.Outcome.ToString(), Is.EqualTo(outcome));
+      Assert.That(result.Status, Is.EqualTo(status == 0 ? (int?) null : status));
+      Assert.That(result.Success, Is.EqualTo(status > 0 && status < 300));
+      Assert.That(result.RetryAfter?.TotalSeconds, Is.EqualTo(status == 503 ? 7 : (double?) null));
+      Assert.That(Server.Requests.Length, Is.EqualTo(1));
+    }
   }
 }

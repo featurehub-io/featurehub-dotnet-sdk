@@ -1,0 +1,881 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using FeatureHubSDK;
+using IO.FeatureHub.SSE.Model;
+using Newtonsoft.Json.Linq;
+using NUnit.Framework;
+
+namespace FeatureHubTest
+{
+  /// <summary>
+  /// The rules the Redis and Memcache stores share (feature-store.yaml), with a server that does what it is told.
+  /// </summary>
+  class SharedStoreTest
+  {
+    private sealed class Server
+    {
+      public string Item;
+      public int Version;
+      public int Writes;
+
+      public void Set(string item)
+      {
+        Item = item;
+        Version++;
+      }
+    }
+
+    private sealed class Store : SharedFeatureStore
+    {
+      private readonly Server _server;
+      public Func<Task> BeforeOpen = () => Task.CompletedTask;
+      public Func<Task> AfterRead = () => Task.CompletedTask;
+      public Func<Task> BeforeWrite = () => Task.CompletedTask;
+      public bool Full;
+      public bool ConnectionClosed;
+
+      public Store(Server server, bool isCache, SharedFeatureStoreOptions options = null) : base("tofu", "tofu-store",
+        isCache, options ?? new SharedFeatureStoreOptions {Backoff = TimeSpan.Zero})
+      {
+        _server = server;
+      }
+
+      public int Reads;
+      public bool IsReadOnly => ReadOnly;
+      public void Refresh() => RefreshSoon();
+      protected override bool ServerConnected => true;
+      protected override Task Open(string name) => BeforeOpen();
+
+      protected override async Task<StoredFeatures> Read()
+      {
+        var item = _server.Item;
+        var version = _server.Version;
+        Reads++;
+        await AfterRead();
+        var features = FeatureSetJson.Read(item);
+        return new StoredFeatures(features, features == null ? null : FeaturesSha.Of(features),
+          item == null ? null : (object) version);
+      }
+
+      protected override async Task<WriteResult> Write(string features, string sha, StoredFeatures read)
+      {
+        await BeforeWrite();
+        _server.Writes++;
+        if (Full) return WriteResult.TooLarge;
+        if (read.Token == null ? _server.Item != null : !read.Token.Equals(_server.Version)) return WriteResult.Interrupted;
+        _server.Set(features);
+        return WriteResult.Written;
+      }
+
+      protected override Task CloseConnection()
+      {
+        ConnectionClosed = true;
+        return Task.CompletedTask;
+      }
+    }
+
+    private Server _server;
+    private FeatureHubRepository _repository;
+    private ConcurrentQueue<string> _errors;
+    private EventHandler<string> _errorLogger;
+    private EventHandler<ExceptionEvent> _exceptionLogger;
+
+    [SetUp]
+    public void Start()
+    {
+      _server = new Server();
+      _repository = new FeatureHubRepository();
+      _errors = new ConcurrentQueue<string>();
+      var errors = _errors;
+      FeatureLogging.ErrorLogger += _errorLogger = (sender, message) => errors.Enqueue(message);
+      FeatureLogging.ExceptionLogger += _exceptionLogger = (sender, e) => errors.Enqueue(e.Message);
+    }
+
+    [TearDown]
+    public void Stop()
+    {
+      FeatureLogging.ErrorLogger -= _errorLogger;
+      FeatureLogging.ExceptionLogger -= _exceptionLogger;
+    }
+
+    private static FeatureState[] Features(string features) => features.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+      .Select(f => f.Split(':')).Select(f => SpecVectorsTest.State(f[0], long.Parse(f[1]), value: f[0] + f[1])).ToArray();
+
+    private static string Json(string features) => features == null ? null : FeatureSetJson.Write(Features(features));
+
+    private static string Text(IEnumerable<FeatureState> features) => features == null ? null
+      : string.Join(" ", features.Select(f => $"{f.Id}:{f.VarVersion}").OrderBy(f => f, StringComparer.Ordinal));
+
+    private string Stored => Text(FeatureSetJson.Read(_server.Item));
+    private Task Holds(string features) => ServerTest.Eventually(() => Stored == features, features);
+    private Task Attach(Store store) => store.Attach(new FeatureStoreTarget(_repository, "http://localhost", "kwong/ling*orm"));
+
+    private Task AttachReadOnly(Store store) =>
+      store.Attach(new FeatureStoreTarget(_repository, null, "kwong/ling*orm", readOnly: true));
+
+    private static SharedFeatureStoreOptions Every(int milliseconds) =>
+      new SharedFeatureStoreOptions {RefreshInterval = TimeSpan.FromMilliseconds(milliseconds)};
+
+    [Test]
+    public async Task ReadOnlyFollowsTheStore([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1 chago:1"));
+      var store = new Store(_server, isCache, Every(10));
+      await AttachReadOnly(store);
+      Assert.That(store.IsReadOnly);
+      Assert.That(_repository.Readyness, Is.EqualTo(Readyness.Ready));
+      Assert.That(Text(_repository.HeldFeatures()), Is.EqualTo("chago:1 ling:1"));
+
+      var updates = 0;
+      _repository.AddFeatureUpdateListener(_ => Interlocked.Increment(ref updates));
+      var reads = store.Reads;
+      await ServerTest.Eventually(() => store.Reads > reads + 3);
+      Assert.That(updates, Is.Zero);
+
+      _server.Set(Json("ling:2 orm:1"));
+      await ServerTest.Eventually(() => Text(_repository.HeldFeatures()) == "ling:2 orm:1");
+      Assert.That(updates, Is.EqualTo(1));
+
+      await store.Close();
+      Assert.That(store.ConnectionClosed);
+      Assert.That(_server.Writes, Is.Zero);
+    }
+
+    [Test]
+    public async Task ReadOnlyNeverWrites([Values] bool isCache, [Values(null, "ling:1")] string stored)
+    {
+      _server.Set(Json(stored));
+      var store = new Store(_server, isCache, Every(10));
+      await AttachReadOnly(store);
+      _repository.UpdateFeatures(Features("ling:2 orm:1"));
+      _repository.UpdateFeature(Features("fiona:1")[0]);
+      _repository.DeleteFeature(Features("orm:1")[0]);
+      await Task.Delay(50);
+      Assert.That(_server.Writes, Is.Zero);
+      Assert.That(Stored, Is.EqualTo(stored));
+
+      // nor does what the application did stop it reading
+      _server.Set(Json("ling:3"));
+      await ServerTest.Eventually(() => Text(_repository.HeldFeatures()) == "ling:3");
+      await store.Close();
+      Assert.That(_server.Writes, Is.Zero);
+    }
+
+    [Test]
+    public async Task ReadOnlyKeepsWhatItHasWhenTheStoreFails([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1"));
+      var failing = false;
+      var store = new Store(_server, isCache, Every(10))
+      {
+        AfterRead = () => failing ? throw new InvalidOperationException("always wonder") : Task.CompletedTask
+      };
+      await AttachReadOnly(store);
+
+      async Task Keeps()
+      {
+        var reads = store.Reads;
+        await ServerTest.Eventually(() => store.Reads > reads + 3);
+        Assert.That(Text(_repository.HeldFeatures()), Is.EqualTo("ling:1"));
+        Assert.That(_repository.Readyness, Is.EqualTo(Readyness.Ready));
+      }
+
+      failing = true;
+      await Keeps();
+      failing = false;
+      _server.Set(null);
+      await Keeps();
+      _server.Set("keep silent");
+      await Keeps();
+      _server.Set("null");
+      await Keeps();
+
+      _server.Set(Json("ling:2"));
+      await ServerTest.Eventually(() => Text(_repository.HeldFeatures()) == "ling:2");
+      await store.Close();
+    }
+
+    [Test]
+    public async Task AReadOnlyProviderBecomesReadyLate([Values] bool isCache, [Values] bool outOfReach)
+    {
+      var failing = outOfReach;
+      if (outOfReach) _server.Set(Json("ling:1"));
+      var store = new Store(_server, isCache, Every(10))
+      {
+        AfterRead = () => failing ? throw new InvalidOperationException("always wonder") : Task.CompletedTask
+      };
+      var provider = new FeatureHubProvider(EdgeFeatureHubConfig.ReadOnly("kwong/ling*orm", store),
+        new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(50)});
+      Assert.ThrowsAsync<OpenFeature.Error.GeneralException>(() => provider.InitializeAsync(OpenFeature.Model.EvaluationContext.Empty));
+      Assert.That(store.ConnectionClosed, Is.False);
+
+      failing = false;
+      _server.Set(Json("ling:1"));
+      await ServerTest.Eventually(() => provider.ResolveStringValueAsync("ling", "pastry").Result.Value == "ling1");
+      await provider.ShutdownAsync();
+      Assert.That(store.ConnectionClosed);
+    }
+
+    [Test]
+    public async Task ReadOnlyFeaturesReplaceAYamlStoresWhateverTheOrder([Values] bool addedLater)
+    {
+      var file = System.IO.Path.GetTempFileName();
+      System.IO.File.WriteAllText(file, "flagValues:\n  tofu: char-siu\n");
+      try
+      {
+        _server.Set(Json("ling:1"));
+        var store = new Store(_server, false);
+        var yaml = new LocalYamlFeatureStore(file);
+        var config = addedLater
+          ? EdgeFeatureHubConfig.ReadOnly("kwong/ling*orm", store).AddStore(yaml)
+          : EdgeFeatureHubConfig.ReadOnly("kwong/ling*orm", store, yaml);
+        await config.Init();
+        Assert.That(yaml.Connected);
+        Assert.That(Text(((FeatureHubRepository) config.Repository).HeldFeatures()), Is.EqualTo("ling:1"));
+        await config.Close();
+      }
+      finally
+      {
+        System.IO.File.Delete(file);
+      }
+    }
+
+    [Test]
+    public async Task ReadOnlyTheStoreWinsWhateverTheVersions([Values] bool isCache)
+    {
+      _repository.UpdateFeatures(new[]
+      {
+        SpecVectorsTest.State("ling", 7, value: "old"), SpecVectorsTest.State("orm", 7, "tofu", "old")
+      }, FeatureSources.LocalYaml);
+      _server.Set(FeatureSetJson.Write(new[]
+      {
+        SpecVectorsTest.State("ling", 2, value: "new"), SpecVectorsTest.State("orm-2", 1, "tofu", "new")
+      }));
+      var store = new Store(_server, isCache);
+      await AttachReadOnly(store);
+      Assert.That((_repository["ling"].StringValue, _repository["tofu"].StringValue), Is.EqualTo(("new", "new")));
+      await store.Close();
+    }
+
+    // a store appends what it adds, so the last is the one made again
+    [Test]
+    public async Task TheLastOfTwoStoredFeaturesWithAKeyIsUsed([Values] bool isCache, [Values] bool readOnly)
+    {
+      _server.Set(FeatureSetJson.Write(new[]
+      {
+        SpecVectorsTest.State("orm", 7, "tofu", "old"), SpecVectorsTest.State("orm-2", 1, "tofu", "new")
+      }));
+      var store = new Store(_server, isCache);
+      await (readOnly ? AttachReadOnly(store) : Attach(store));
+      Assert.That(_repository["tofu"].StringValue, Is.EqualTo("new"));
+      await store.Close();
+    }
+
+    [Test]
+    public async Task SeveralApiKeysAreRefused([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1"));
+      var store = new Store(_server, isCache);
+      var config = new EdgeFeatureHubConfig("http://localhost:1", "kwong/ling*orm").UsePassivePolling(TimeSpan.Zero).AddStore(store);
+      config.SdkKeys.Add("isaan/ling*orm");
+      await config.AttachStores();
+      Assert.That(store.Connected, Is.False);
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.NotReady));
+      Assert.That(_errors.Single(), Does.Contain("several API keys"));
+      await config.Close();
+
+      config = EdgeFeatureHubConfig.ReadOnly("kwong/ling*orm", new Store(_server, isCache));
+      config.SdkKeys.Add("isaan/ling*orm");
+      Assert.ThrowsAsync<FeatureHubConfigurationException>(() => config.Init());
+      Assert.ThrowsAsync<OpenFeature.Error.ProviderFatalException>(() =>
+        new FeatureHubProvider(config).InitializeAsync(OpenFeature.Model.EvaluationContext.Empty));
+      await config.Close();
+    }
+
+    [Test]
+    public async Task ReadOnlyIsReadyWithNoFeaturesInTheEnvironment([Values] bool isCache)
+    {
+      _server.Set("[]");
+      var store = new Store(_server, isCache);
+      await AttachReadOnly(store);
+      Assert.That(_repository.Readyness, Is.EqualTo(Readyness.Ready));
+      await store.Close();
+    }
+
+    // memcache_store.write_vectors. Writes null: nothing is written.
+    [TestCase("set", "ling:1 orm:1", "", null, "ling:1 orm:1")]
+    [TestCase("set", "orm:1 ling:1", "ling:1 orm:1", "ling:1 orm:1", null)]
+    [TestCase("set", "ling:1", "ling:1 orm:1", "ling:1 orm:1", "ling:1")]
+    [TestCase("set", "ling:2", "ling:1", "ling:1 tofu:1", "ling:2 tofu:1")]
+    [TestCase("set", "ling:1 orm:2", "ling:5 orm:1", "ling:5 orm:1", "ling:5 orm:2")]
+    [TestCase("set", "", "ling:1", "ling:1", "")]
+    [TestCase("feature", "tofu:1", "ling:1", "ling:2", "ling:2 tofu:1")]
+    [TestCase("feature", "ling:1", "ling:2", "ling:2", null)]
+    [TestCase("feature", "ling:2", "ling:1 orm:1", null, "ling:2 orm:1")]
+    [TestCase("feature", "ling:1", "", null, null)]
+    [TestCase("delete", "ling:1", "ling:1 orm:1", "ling:1 orm:1 tofu:1", "orm:1 tofu:1")]
+    [TestCase("delete", "ling:1", "ling:1 orm:1", null, "orm:1")]
+    [TestCase("delete", "tofu:1", "ling:1", "ling:1", null)]
+    public async Task WriteVectors(string update, string incoming, string last, string stored, string writes)
+    {
+      foreach (var isCache in new[] {true, false})
+      {
+        Start();
+        _server.Set(last == "" ? null : Json(last));
+        var store = new Store(_server, isCache);
+        await Attach(store);
+        _server.Set(Json(stored));
+        var features = Features(incoming);
+        if (update == "set") _repository.UpdateFeatures(features);
+        if (update == "feature") _repository.UpdateFeature(features[0]);
+        if (update == "delete") _repository.DeleteFeature(features[0]);
+
+        if (writes != null) await Holds(writes);
+        await Task.Delay(20);
+        await store.Close();
+        Assert.That(Stored, Is.EqualTo(writes ?? stored), $"isCache {isCache}");
+        Assert.That(_server.Writes, Is.EqualTo(writes == null ? 0 : 1), $"isCache {isCache}");
+        Stop();
+      }
+    }
+
+    [Test]
+    public async Task WhatFeatureHubSendsWhileConnectingIsKept([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1 chago:1"));
+      var open = new TaskCompletionSource<bool>();
+      var store = new Store(_server, isCache) {BeforeOpen = () => open.Task};
+      var attached = Attach(store);
+      _repository.UpdateFeatures(Features("ling:2 orm:1 uni:1"));
+      _repository.UpdateFeature(Features("orm:2")[0]);
+      _repository.DeleteFeature(Features("uni:1")[0]);
+      open.SetResult(true);
+      await attached;
+
+      await Holds("ling:2 orm:2");
+      Assert.That(Text(_repository.HeldFeatures()), Is.EqualTo("ling:2 orm:2"));
+      await store.Close();
+    }
+
+    [Test]
+    public async Task ARefreshDoesNotUndoWhatFeatureHubHasSentSince([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1"));
+      var store = new Store(_server, isCache);
+      await Attach(store);
+
+      var read = new TaskCompletionSource<bool>();
+      var reading = new TaskCompletionSource<bool>();
+      store.AfterRead = () =>
+      {
+        reading.TrySetResult(true);
+        return read.Task;
+      };
+      _server.Set(Json("ling:2 chago:1"));
+      store.Refresh();
+      await reading.Task;
+      _repository.UpdateFeatures(Features("ling:3 orm:1"));
+      read.SetResult(true);
+
+      // chago was read there, so it is removed
+      await Holds("ling:3 orm:1");
+      Assert.That(Text(_repository.HeldFeatures()), Is.EqualTo("ling:3 orm:1"));
+      await store.Close();
+    }
+
+    private string Held => Text(_repository.HeldFeatures());
+
+    /// <summary>
+    /// Counts the times this store has notified the repository.
+    /// </summary>
+    private Func<int> Notified()
+    {
+      var count = 0;
+      _repository.AddFeatureUpdateListener(u =>
+      {
+        if (u.Source == "tofu-store") System.Threading.Interlocked.Increment(ref count);
+      });
+      return () => count;
+    }
+
+    /// <summary>
+    /// Refreshes, and waits until that has been done.
+    /// </summary>
+    private static async Task Refreshed(Store store)
+    {
+      var read = new TaskCompletionSource<bool>();
+      var before = store.AfterRead;
+      store.AfterRead = () =>
+      {
+        read.TrySetResult(true);
+        return before();
+      };
+      store.Refresh();
+      await read.Task;
+      store.AfterRead = before;
+      await Task.Delay(50);
+    }
+
+    /// <summary>
+    /// Makes an update, and waits until the store has dealt with it: a refresh before then is skipped.
+    /// </summary>
+    private static async Task Handled(Store store, Action update)
+    {
+      var reads = store.Reads;
+      update();
+      await ServerTest.Eventually(() => store.Reads > reads);
+      await Task.Delay(50);
+    }
+
+    [Test]
+    public async Task WhatAnotherProcessWroteArrivesAfterAMerge([Values] bool isCache, [Values] bool unchanged)
+    {
+      _server.Set(Json("ling:1 orm:1"));
+      var store = new Store(_server, isCache);
+      await Attach(store);
+      var notified = Notified();
+
+      _server.Set(Json(unchanged ? "ling:2 orm:2 uni:1" : "ling:2 orm:1 uni:1"));
+      _repository.UpdateFeature(Features("orm:2")[0]);
+      await Holds("ling:2 orm:2 uni:1");
+      await Task.Delay(50);
+      Assert.That(Held, Is.EqualTo("ling:1 orm:2"));
+
+      await Refreshed(store);
+      Assert.That(Held, Is.EqualTo("ling:2 orm:2 uni:1"));
+      await Refreshed(store);
+      Assert.That(notified(), Is.EqualTo(1));
+      await store.Close();
+    }
+
+    [Test]
+    public async Task NewerStoredFeaturesArriveWhenFeatureHubAnswersFirstWithOlder([Values] bool isCache)
+    {
+      _server.Set(Json("ling:5 orm:1"));
+      var notified = Notified();
+      var open = new TaskCompletionSource<bool>();
+      var store = new Store(_server, isCache) {BeforeOpen = () => open.Task};
+      var attached = Attach(store);
+      _repository.UpdateFeatures(Features("ling:4 orm:1"));
+      open.SetResult(true);
+      await attached;
+      await Task.Delay(50);
+      Assert.That(Held, Is.EqualTo("ling:4 orm:1"));
+
+      await Refreshed(store);
+      Assert.That(Held, Is.EqualTo("ling:5 orm:1"));
+      await Refreshed(store);
+      Assert.That(notified(), Is.EqualTo(1));
+      Assert.That(Stored, Is.EqualTo("ling:5 orm:1"));
+      await store.Close();
+    }
+
+    [Test]
+    public async Task NothingIsNotifiedAfterAWriteTheRepositoryAlreadyHas([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1"));
+      var store = new Store(_server, isCache);
+      await Attach(store);
+      var notified = Notified();
+      _repository.UpdateFeatures(Features("ling:2 orm:1"));
+      await Holds("ling:2 orm:1");
+      await Refreshed(store);
+      Assert.That(notified(), Is.Zero);
+      await store.Close();
+    }
+
+    private async Task<Store> GivesUpWriting(bool isCache, Action update, int writes = 1)
+    {
+      var store = new Store(_server, isCache, new SharedFeatureStoreOptions {Backoff = TimeSpan.Zero, RetryUpdateCount = 1});
+      await Attach(store);
+      store.BeforeWrite = () => throw new TimeoutException("always wonder");
+      update();
+      await ServerTest.Eventually(() => _errors.Count(e => e.Contains("gave up")) == writes);
+      store.BeforeWrite = () => Task.CompletedTask;
+      return store;
+    }
+
+    [Test]
+    public async Task ARefreshKeepsAFeatureWhoseWriteWasGivenUp([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1"));
+      var store = await GivesUpWriting(isCache, () => _repository.UpdateFeature(Features("orm:1")[0]));
+      _server.Set(Json("ling:2"));
+      await Refreshed(store);
+      Assert.That(Held, Is.EqualTo("ling:2 orm:1"));
+
+      // it is dropped once it has been written: another process can then remove it
+      _repository.UpdateFeatures(Features("ling:2 orm:1"));
+      await Holds("ling:2 orm:1");
+      _server.Set(Json("ling:3"));
+      await Refreshed(store);
+      Assert.That(Held, Is.EqualTo("ling:3"));
+      await store.Close();
+    }
+
+    [Test]
+    public async Task ASetWhoseWriteWasGivenUpIsKeptUntilTheNext([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1 chago:1"));
+      var store = await GivesUpWriting(isCache, () => _repository.UpdateFeatures(Features("ling:2 orm:1")));
+      _server.Set(Json("ling:1 chago:1 uni:1"));
+      await Refreshed(store);
+      // FeatureHub had removed chago
+      Assert.That(Held, Is.EqualTo("ling:2 orm:1 uni:1"));
+
+      _repository.UpdateFeatures(Features("ling:2"));
+      await Holds("ling:2");
+      _server.Set(Json("ling:3"));
+      await Refreshed(store);
+      Assert.That(Held, Is.EqualTo("ling:3"));
+      await store.Close();
+    }
+
+    [Test]
+    public async Task ARemovalThatWasGivenUpIsNotUndoneAndIsMadeByTheNextWrite([Values] bool isCache,
+      [Values("delete", "delete by key", "set")] string removal)
+    {
+      _server.Set(Json("ling:1 orm:1"));
+      var store = await GivesUpWriting(isCache, () => Remove(removal));
+
+      // another process, which still has it
+      _server.Set(Json("ling:2 orm:1"));
+      _server.Writes = 0;
+      await Refreshed(store);
+      Assert.That(Held, Is.EqualTo("ling:2"));
+      Assert.That(Stored, Is.EqualTo("ling:2 orm:1"));
+
+      // it may be missing for a while
+      _server.Set(Json("ling:3"));
+      await Refreshed(store);
+      _server.Set(Json("ling:4 orm:1"));
+      await Refreshed(store);
+      Assert.That(Held, Is.EqualTo("ling:4"));
+      Assert.That(_server.Writes, Is.Zero);
+
+      _repository.UpdateFeature(Features("uni:1")[0]);
+      await Holds("ling:4 uni:1");
+
+      // that is the end of it
+      _server.Set(Json("ling:4 orm:1 uni:1"));
+      await Refreshed(store);
+      Assert.That(Held, Is.EqualTo("ling:4 orm:1 uni:1"));
+      await store.Close();
+    }
+
+    private void Remove(string how)
+    {
+      if (how == "set") _repository.UpdateFeatures(Features("ling:1"));
+      if (how == "delete") _repository.DeleteFeature(Features("orm:0")[0]);
+      if (how == "delete by key") _repository.DeleteFeature(new FeatureState("", "orm") {Id = null});
+    }
+
+    [Test]
+    public async Task ARemovalThatWasGivenUpLeavesAFeatureMadeAgain([Values] bool isCache,
+      [Values("delete", "delete by key", "set")] string removal, [Values] bool byFeatureHub)
+    {
+      _server.Set(Json("ling:1 orm:1"));
+      var store = await GivesUpWriting(isCache, () => Remove(removal));
+      if (byFeatureHub)
+      {
+        await Handled(store, () => _repository.UpdateFeature(Features("orm:1")[0]));
+        await Refreshed(store);
+        Assert.That(Held, Is.EqualTo("ling:1 orm:1"));
+        _repository.UpdateFeature(Features("uni:1")[0]);
+        await Holds("ling:1 orm:1 uni:1");
+      }
+      else
+      {
+        _server.Set(Json("ling:1 orm:2"));
+        await Refreshed(store);
+        Assert.That(Held, Is.EqualTo("ling:1 orm:2"));
+        _repository.UpdateFeature(Features("uni:1")[0]);
+        await Holds("ling:1 orm:2 uni:1");
+      }
+
+      await store.Close();
+    }
+
+    [TestCase("ling:1 orm:1", true), TestCase("ling:1 orm:1", false), TestCase("ling:1", true), TestCase("ling:1", false)]
+    public async Task ARemovalThatWasGivenUpRemembersAVersionThatWasNotWritten(string last, bool isCache)
+    {
+      _server.Set(Json(last));
+      var store = await GivesUpWriting(isCache, () =>
+      {
+        _repository.UpdateFeature(Features("orm:3")[0]);
+        _repository.UpdateFeatures(Features("ling:2"));
+      }, 2);
+
+      _server.Set(Json("ling:3 orm:3"));
+      await Refreshed(store);
+      Assert.That(Held, Is.EqualTo("ling:3"));
+      _repository.UpdateFeature(Features("uni:1")[0]);
+      await Holds("ling:3 uni:1");
+      await store.Close();
+    }
+
+    [Test]
+    public async Task ARemovalThatWasGivenUpRemembersAVersionItRead([Values] bool isCache,
+      [Values("delete", "delete by key", "set")] string removal)
+    {
+      _server.Set(Json("ling:1 orm:1"));
+      var store = await GivesUpWriting(isCache, () =>
+      {
+        _server.Set(Json("ling:1 orm:2"));
+        Remove(removal);
+      });
+      _server.Set(Json("ling:2 orm:2"));
+      await Refreshed(store);
+      Assert.That(Held, Is.EqualTo("ling:2"));
+      _repository.UpdateFeature(Features("uni:1")[0]);
+      await Holds("ling:2 uni:1");
+      await store.Close();
+    }
+
+    [Test]
+    public async Task ARemovalThatWasGivenUpOutlivesASetThatIsToo([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1 orm:1"));
+      var store = await GivesUpWriting(isCache, () => _repository.DeleteFeature(Features("orm:1")[0]));
+      _server.Set(Json("ling:1"));
+      await Refreshed(store);
+      _server.Set(Json("ling:1 orm:1 uni:1"));
+      _repository.UpdateFeatures(Features("ling:2"));
+      await Holds("ling:2 uni:1");
+      await store.Close();
+    }
+
+    [Test]
+    public async Task FeaturesReadFromTheServerAreGivenBackToIt([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1 orm:1"));
+      var store = new Store(_server, isCache);
+      await Attach(store);
+      await Handled(store, () => _repository.UpdateFeatures(Features("ling:1 orm:1")));
+      _server.Set(Json("ling:1 orm:1 uni:1"));
+      await Refreshed(store);
+      Assert.That(Held, Is.EqualTo("ling:1 orm:1 uni:1"));
+      _server.Set(null);
+      _repository.DeleteFeature(Features("orm:1")[0]);
+      await Holds("ling:1 uni:1");
+      await store.Close();
+    }
+
+    [Test]
+    public async Task AGivenUpFeatureThatIsThenDeletedDoesNotComeBack([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1"));
+      var store = await GivesUpWriting(isCache, () => _repository.UpdateFeature(Features("orm:1")[0]));
+      await Handled(store, () => _repository.DeleteFeature(Features("orm:1")[0]));
+      _server.Set(Json("ling:2"));
+      await Refreshed(store);
+      Assert.That(Held, Is.EqualTo("ling:2"));
+      await store.Close();
+    }
+
+    [Test]
+    public async Task AGivenUpFeatureIsInWhatACacheIsGivenBack()
+    {
+      _server.Set(Json("ling:1"));
+      var store = await GivesUpWriting(true, () => _repository.UpdateFeature(Features("orm:1")[0]));
+      _server.Set(Json("ling:2"));
+      await Refreshed(store);
+      _server.Set(null);
+      _repository.UpdateFeature(Features("uni:1")[0]);
+      await Holds("ling:2 orm:1 uni:1");
+      await store.Close();
+    }
+
+    [Test]
+    public async Task ARefreshKeepsALoneFeatureThatIsNotWritten([Values] bool isCache)
+    {
+      var store = new Store(_server, isCache);
+      await Attach(store);
+      _repository.UpdateFeature(Features("orm:1")[0]);
+      await Task.Delay(50);
+      Assert.That(_server.Item, Is.Null);
+      _server.Set(Json("ling:1"));
+      await Refreshed(store);
+      Assert.That(Held, Is.EqualTo("ling:1 orm:1"));
+      await store.Close();
+    }
+
+    [Test]
+    public async Task StoredFeaturesStillArriveIfFeatureHubOnlySentOne([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1 orm:1"));
+      var open = new TaskCompletionSource<bool>();
+      var store = new Store(_server, isCache) {BeforeOpen = () => open.Task};
+      var attached = Attach(store);
+      _repository.UpdateFeature(Features("tofu:1")[0]);
+      open.SetResult(true);
+      await attached;
+
+      await ServerTest.Eventually(() => _repository.Readyness == Readyness.Ready);
+      Assert.That(Text(_repository.HeldFeatures()), Is.EqualTo("ling:1 orm:1 tofu:1"));
+      Assert.That(Stored, Is.EqualTo("ling:1 orm:1 tofu:1"));
+      await store.Close();
+    }
+
+    [Test]
+    public async Task ARefreshOnlyReads([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1"));
+      var store = new Store(_server, isCache, new SharedFeatureStoreOptions {RefreshInterval = TimeSpan.FromMilliseconds(10)});
+      await Attach(store);
+      _server.Set(null);
+      await Task.Delay(100);
+      Assert.That(_server.Item, Is.Null);
+      Assert.That(_repository.Exists("ling"));
+
+      _server.Set(Json("orm:1"));
+      await ServerTest.Eventually(() => Text(_repository.HeldFeatures()) == "orm:1");
+      await store.Close();
+    }
+
+    [Test]
+    public async Task AnotherStoresFeaturesAreNotWritten([Values] bool isCache)
+    {
+      var store = new Store(_server, isCache);
+      await Attach(store);
+      _repository.UpdateFeatures(Features("fiona:1"), FeatureSources.LocalYaml);
+      _repository.UpdateFeature(Features("juad:1")[0], FeatureSources.LocalYaml);
+      _repository.UpdateFeatures(Features("ling:1"));
+      await Holds("ling:1");
+      Assert.That(_server.Writes, Is.EqualTo(1));
+      await store.Close();
+    }
+
+    [Test]
+    public async Task ALostRaceIsTriedAgain([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1"));
+      var store = new Store(_server, isCache);
+      await Attach(store);
+      var races = new Queue<string>(new[] {"ling:1 tofu:1", null});
+      store.BeforeWrite = () =>
+      {
+        if (races.Count > 0) _server.Set(Json(races.Dequeue()));
+        return Task.CompletedTask;
+      };
+      _repository.UpdateFeatures(Features("ling:2 orm:1"));
+      await Holds("ling:2 orm:1");
+      Assert.That(_server.Writes, Is.EqualTo(3));
+      await store.Close();
+    }
+
+    [Test]
+    public async Task WhatCouldNotBeWrittenIsInTheNextWriteAfterTheServerRestarts()
+    {
+      var store = new Store(_server, true, new SharedFeatureStoreOptions {Backoff = TimeSpan.Zero, RetryUpdateCount = 2});
+      await Attach(store);
+      store.AfterRead = () => throw new TimeoutException("always wonder");
+      _repository.UpdateFeatures(Features("ling:1 orm:1"));
+      _repository.UpdateFeature(Features("ling:2")[0]);
+      await ServerTest.Eventually(() => _errors.Count(e => e.Contains("gave up") && e.Contains("2 attempt")) == 2);
+
+      store.AfterRead = () => Task.CompletedTask;
+      _repository.UpdateFeature(Features("orm:2")[0]);
+      await Holds("ling:2 orm:2");
+      await store.Close();
+    }
+
+    [Test]
+    public async Task GivesUp()
+    {
+      var store = new Store(_server, true, new SharedFeatureStoreOptions {Backoff = TimeSpan.Zero, RetryUpdateCount = 3});
+      await Attach(store);
+      store.Full = true;
+      _repository.UpdateFeatures(Features("ling:1"));
+      await ServerTest.Eventually(() => _errors.Any(e => e.Contains("too many")));
+      Assert.That(_server.Writes, Is.EqualTo(1));
+
+      store.Full = false;
+      store.BeforeWrite = () =>
+      {
+        _server.Set(Json("orm:1"));
+        return Task.CompletedTask;
+      };
+      _repository.UpdateFeatures(Features("ling:2"));
+      await ServerTest.Eventually(() => _errors.Any(e => e.Contains("gave up")));
+      Assert.That(_server.Writes, Is.EqualTo(4));
+      await store.Close();
+    }
+
+    [Test]
+    public async Task Closing()
+    {
+      var store = new Store(_server, true, new SharedFeatureStoreOptions {Backoff = TimeSpan.FromMinutes(1)});
+      await Attach(store);
+      Assert.That(store.Connected);
+      store.AfterRead = () => throw new TimeoutException("keep silent");
+      _repository.UpdateFeatures(Features("ling:1"));
+      await Task.Delay(50);
+      _repository.UpdateFeatures(Features("ling:2"));
+      await Task.Delay(50);
+      var closed = store.Close();
+      Assert.That(await Task.WhenAny(closed, Task.Delay(5000)), Is.SameAs(closed));
+      Assert.That(store.Connected, Is.False);
+      Assert.That(store.ConnectionClosed);
+      await store.Close();
+
+      store.AfterRead = () => Task.CompletedTask;
+      _repository.UpdateFeatures(Features("ling:3"));
+      await Task.Delay(50);
+      Assert.That(_server.Item, Is.Null);
+    }
+
+    [Test]
+    public void AStoreThatCannotBeOpenedStopsFollowing()
+    {
+      var store = new Store(_server, true) {BeforeOpen = () => throw new InvalidOperationException("fwend")};
+      Assert.ThrowsAsync<InvalidOperationException>(() => Attach(store));
+      _repository.UpdateFeatures(Features("ling:1"));
+      Assert.That(store.Connected, Is.False);
+      Assert.That(_repository.Exists("ling"));
+    }
+
+    [TestCase("{\"not\": \"a list\"}"), TestCase("[1, 2]"), TestCase("[{\"isaan\": 1}]"), TestCase("[{")]
+    public async Task WhatIsNotFeaturesIsIgnoredThenReplaced(string item)
+    {
+      _server.Set(item);
+      var store = new Store(_server, true);
+      await Attach(store);
+      Assert.That(_repository.Readyness, Is.EqualTo(Readyness.NotReady));
+      _repository.UpdateFeature(Features("orm:1")[0]);
+      _repository.UpdateFeatures(Features("ling:1"));
+      await Holds("ling:1");
+      await store.Close();
+    }
+
+    [Test]
+    public async Task AnEmptySetIsASet()
+    {
+      _server.Set("[]");
+      var store = new Store(_server, true);
+      await Attach(store);
+      Assert.That(_repository.Readyness, Is.EqualTo(Readyness.Ready));
+      await store.Close();
+    }
+
+    [Test]
+    public async Task WhatThisSdkDoesNotKnowIsKept()
+    {
+      const string held = @"{""id"":""ling"",""key"":""ling"",""l"":false,""version"":1,""type"":""STRING"",""value"":""鄺玲玲"",
+        ""kohn-kaen"":{},""strategies"":[{""id"":""s"",""value"":""orm"",""omu&co"":[],
+        ""attributes"":[{""conditional"":""NEWER"",""fieldName"":""country"",""values"":[""thailand""],""type"":""STRING""}]}]}";
+      _server.Set("[" + held + "]");
+      var store = new Store(_server, true);
+      await Attach(store);
+      _repository.UpdateFeature(Features("orm:1")[0]);
+      await Holds("ling:1 orm:1");
+      Assert.That(JToken.DeepEquals(JArray.Parse(_server.Item).Single(f => (string) f["id"] == "ling"), JObject.Parse(held)),
+        _server.Item);
+      await store.Close();
+    }
+  }
+}

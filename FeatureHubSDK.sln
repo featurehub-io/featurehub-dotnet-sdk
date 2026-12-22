@@ -1,6 +1,5 @@
 ﻿
 Microsoft Visual Studio Solution File, Format Version 12.00
-#
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "FeatureHubSDK", "FeatureHubSDK\FeatureHubSDK.csproj", "{0775375C-09ED-4086-8F39-69FC5039F0DD}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ConsoleAppExample", "ConsoleAppExample\ConsoleAppExample.csproj", "{258A00EC-9D1B-4180-811E-FC8E0D808E81}"
@@ -8,6 +7,14 @@ EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "FeatureHubTest", "FeatureHubTest\FeatureHubTest.csproj", "{284F78BD-1C24-4ED0-8789-585095F1F40D}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ToDoWebApi", "ToDoWebApi\ToDoWebApi.csproj", "{4E49A47B-42EE-4461-9FCD-C62C92400DEE}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "FeatureHubSDK.Redis", "FeatureHubSDK.Redis\FeatureHubSDK.Redis.csproj", "{1968E466-7586-4976-944A-0E2768524C30}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TodoServerTests", "TodoServerTests\TodoServerTests.csproj", "{B332BBD9-C109-42E8-BAFE-BA863E24FB67}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ToDoWebApiOpenFeature", "ToDoWebApiOpenFeature\ToDoWebApiOpenFeature.csproj", "{61D8EFAF-06E9-4530-AF30-3CFCE1A2B20C}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "FeatureHubSDK.Memcache", "FeatureHubSDK.Memcache\FeatureHubSDK.Memcache.csproj", "{540AFB02-3B40-4EEC-B5F3-8494BB931DA3}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -31,5 +38,24 @@ Global
 		{4E49A47B-42EE-4461-9FCD-C62C92400DEE}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{4E49A47B-42EE-4461-9FCD-C62C92400DEE}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{4E49A47B-42EE-4461-9FCD-C62C92400DEE}.Release|Any CPU.Build.0 = Release|Any CPU
+		{1968E466-7586-4976-944A-0E2768524C30}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{1968E466-7586-4976-944A-0E2768524C30}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{1968E466-7586-4976-944A-0E2768524C30}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{1968E466-7586-4976-944A-0E2768524C30}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B332BBD9-C109-42E8-BAFE-BA863E24FB67}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B332BBD9-C109-42E8-BAFE-BA863E24FB67}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B332BBD9-C109-42E8-BAFE-BA863E24FB67}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B332BBD9-C109-42E8-BAFE-BA863E24FB67}.Release|Any CPU.Build.0 = Release|Any CPU
+		{61D8EFAF-06E9-4530-AF30-3CFCE1A2B20C}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{61D8EFAF-06E9-4530-AF30-3CFCE1A2B20C}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{61D8EFAF-06E9-4530-AF30-3CFCE1A2B20C}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{61D8EFAF-06E9-4530-AF30-3CFCE1A2B20C}.Release|Any CPU.Build.0 = Release|Any CPU
+		{540AFB02-3B40-4EEC-B5F3-8494BB931DA3}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{540AFB02-3B40-4EEC-B5F3-8494BB931DA3}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{540AFB02-3B40-4EEC-B5F3-8494BB931DA3}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{540AFB02-3B40-4EEC-B5F3-8494BB931DA3}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
 	EndGlobalSection
 EndGlobal

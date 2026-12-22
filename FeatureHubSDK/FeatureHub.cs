@@ -1,10 +1,12 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using IO.FeatureHub.SSE.Model;
 using Newtonsoft.Json;
-
-// because dependent library does
+using Newtonsoft.Json.Linq;
 
 namespace FeatureHubSDK
 {
@@ -19,9 +21,14 @@ namespace FeatureHubSDK
     /// </summary>
     Ready,
     /// <summary>
-    /// The connection failed because the URL was wrong or some other failure even happened.
+    /// The connection was rejected, or gave up, before any features were received. This is final.
     /// </summary>
-    Failed
+    Failed,
+    /// <summary>
+    /// Features are held and still being used, but may not be current: they are being fetched again for a new context,
+    /// or the connection has permanently stopped.
+    /// </summary>
+    Stale
   }
   
   public interface IFeature
@@ -82,145 +89,92 @@ namespace FeatureHubSDK
     IFeature WithContext(IClientContext context);
 
     /// <summary>
-    /// Triggered when the value changes
+    /// Triggered when the feature's own value (before any rollout strategies), or its lock, changes. The feature given
+    /// to the handler has no context.
     /// </summary>
     event EventHandler<IFeature> FeatureUpdateHandler;
-    //IFeatureStateHolder Copy();
   }
 
 
   internal class FeatureStateBaseHolder : IFeature
   {
-    private FeatureState _feature;
-    private readonly ApplyFeature _applyFeature;
+    private readonly string _key;
+    private readonly FeatureHubRepository _repository;
+    private readonly FeatureStateBaseHolder _base;
+    private readonly IClientContext _context;
+    private volatile FeatureState _feature;
+    private EventHandler<IFeature> _handler;
 
-    public IFeature WithContext(IClientContext context)
+    public FeatureStateBaseHolder(string key, FeatureHubRepository repository)
     {
-      var fsh = Copy() as FeatureStateBaseHolder;
-      fsh.SetContext( context );
-      return fsh;
+      _key = key;
+      _repository = repository;
     }
 
-    public event EventHandler<IFeature> FeatureUpdateHandler;
-    private IClientContext _context;
-
-    internal void SetContext(IClientContext context)
+    private FeatureStateBaseHolder(FeatureStateBaseHolder source, IClientContext context)
     {
+      _key = source._key;
+      _repository = source._repository;
+      _base = source._base ?? source;
+      _feature = source._feature;
       _context = context;
     }
 
-    public FeatureStateBaseHolder(FeatureStateBaseHolder fs, ApplyFeature applyFeature)
-    {
-      _applyFeature = applyFeature;
+    public IFeature WithContext(IClientContext context) => new FeatureStateBaseHolder(this, context);
 
-      if (fs != null)
+    public event EventHandler<IFeature> FeatureUpdateHandler
+    {
+      add
       {
-        FeatureUpdateHandler = fs.FeatureUpdateHandler;
+        if (_base != null) _base.FeatureUpdateHandler += value;
+        else _handler += value;
+      }
+      remove
+      {
+        if (_base != null) _base.FeatureUpdateHandler -= value;
+        else _handler -= value;
       }
     }
 
-    public bool IsLocked => _feature?.L == true;
-
-    public IFeature Copy()
+    internal FeatureState State
     {
-      return new FeatureStateBaseHolder(null, _applyFeature) {FeatureState = this._feature};
+      get => _feature;
+      set => _feature = value;
     }
 
-    public bool Exists => _feature != null;
+    internal void TriggerUpdate()
+    {
+      try
+      {
+        _handler?.Invoke(this, this);
+      }
+      catch (Exception e)
+      {
+        Log.Error(this, $"Failed to process update for feature {_key} {e.Message}");
+      }
+    }
 
     private object GetValue(FeatureValueType? type)
     {
-      if (type == null || _feature?.Type != type)
-      {
-        return null;
-      }
-
-      if (_context != null)
-      {
-        Applied matched = _applyFeature.Apply(_feature.Strategies, Key, _feature.Id, _context);
-
-        if (matched.Matched)
-        {
-          return matched.Value;
-        }
-      }
-
-      return _feature.Value;
+      var feature = _feature;
+      return type == null || feature?.Type != type
+        ? null
+        : _repository.Evaluate(feature,
+          feature.Strategies?.Count > 0 ? EvaluationAttributes.From(_context) : null).Value;
     }
 
-    public bool? BooleanValue
-    {
-      get
-      {
-        var val = GetValue(FeatureValueType.BOOLEAN);
-        return val == null ? (bool?)null : Convert.ToBoolean(val);
-      }
-    }
-
-    public string StringValue
-    {
-      get
-      {
-        var val = GetValue(FeatureValueType.STRING);
-        return val == null ? null : Convert.ToString(val);
-      }
-    }
-
-    public double? NumberValue
-    {
-      get
-      {
-        var val = GetValue(FeatureValueType.NUMBER);
-        return val == null ? (double?)null : Convert.ToDouble(val);
-      }
-    }
-
-    public string JsonValue
-    {
-      get
-      {
-        var val = GetValue(FeatureValueType.JSON);
-        return val == null ? null : Convert.ToString(val);
-      }
-    }
+    public bool Exists => _feature != null;
+    public bool IsLocked => _feature?.L == true;
+    public bool? BooleanValue => JsConvert.ToBool(GetValue(FeatureValueType.BOOLEAN));
+    public string StringValue => JsConvert.ToWire(GetValue(FeatureValueType.STRING));
+    public double? NumberValue => JsConvert.StrictNumber(GetValue(FeatureValueType.NUMBER));
+    public string JsonValue => JsConvert.ToWire(GetValue(FeatureValueType.JSON));
     public string Key => _feature?.Key;
     public FeatureValueType? Type => _feature?.Type;
-    public object Value => _feature == null ? null : GetValue(_feature.Type);
-
-    public bool IsEnabled =>  BooleanValue == true;
-
-    public bool IsSet => GetValue(_feature?.Type) != null;
-
+    public object Value => GetValue(_feature?.Type);
+    public bool IsEnabled => BooleanValue == true;
+    public bool IsSet => Value != null;
     public long? Version => _feature?.VarVersion;
-
-    public FeatureState FeatureState
-    {
-      set
-      {
-        var oldVal = GetValue(_feature?.Type);
-        _feature = value;
-        var val = GetValue(_feature?.Type);
-
-        // did the value change? if so, tell everyone listening via event handler
-        if (ValueChanged(oldVal, val))
-        {
-          var handler = FeatureUpdateHandler;
-          try
-          {
-            handler?.Invoke(this, this);
-          }
-          catch (Exception e)
-          {
-            FeatureLogging.ErrorLogger(this, $"Failed to process update for feature {Key} {e.Message}");
-          }
-        }
-      }
-    }
-
-    public static bool ValueChanged(object oldVal, object value)
-    {
-      return (value != null && !value.Equals(oldVal)) || (oldVal != null && !oldVal.Equals(value));
-    }
   }
 
   public interface IFeatureHubRepository
@@ -262,22 +216,45 @@ namespace FeatureHubSDK
   }
 
 
+  /// <summary>
+  /// The features held in memory. Changes are made under a lock, and listeners are told, in order, outside it.
+  /// </summary>
   public class FeatureHubRepository : AbstractFeatureHubRepository, IFeatureRepositoryContext
   {
     private readonly ConcurrentDictionary<string, FeatureStateBaseHolder> _features =
       new ConcurrentDictionary<string, FeatureStateBaseHolder>();
 
-    private Readyness _readyness = Readyness.NotReady;
+    private readonly object _lock = new object();
+    private readonly OrderedDispatcher _events = new OrderedDispatcher();
+    private readonly OrderedDispatcher _updates = new OrderedDispatcher();
+    private readonly List<Action<ConnectionEvent>> _connectionListeners = new List<Action<ConnectionEvent>>();
+    private readonly List<Action<FeatureUpdate>> _updateListeners = new List<Action<FeatureUpdate>>();
+    private readonly ApplyFeature _applyFeature;
+
+    private volatile KeyValuePair<IValueInterceptor, bool>[] _interceptors =
+      new KeyValuePair<IValueInterceptor, bool>[0];
+
+    private volatile Readyness _readyness = Readyness.NotReady;
+    private bool _hasFeatures;
+    private bool _connectionFailed;
+    private bool _environmentStale;
+    private string _contextHeader;
+    private string _featuresHeader;
+    private long _featureHubUpdates;
+    private TaskCompletionSource<bool> _stateChanged = NewSignal();
+
     public override event EventHandler<Readyness> ReadynessHandler;
     public override event EventHandler<IFeatureHubRepository> NewFeatureHandler;
-    private readonly ApplyFeature _applyFeature;
-    private bool _serverSideEvaluation;
+
+    /// <summary>
+    /// The keys of features that were added, removed, or have a new version, after the first set of features.
+    /// </summary>
+    public event EventHandler<IReadOnlyCollection<string>> FeaturesChangedHandler;
 
     public override Readyness Readyness => _readyness;
 
-    public FeatureHubRepository()
+    public FeatureHubRepository() : this(new ApplyFeature(new PercentageMurmur3Calculator(), new MatcherRegistry()))
     {
-      _applyFeature = new ApplyFeature(new PercentageMurmur3Calculator(), new MatcherRegistry());
     }
 
     public FeatureHubRepository(ApplyFeature applyFeature)
@@ -285,181 +262,688 @@ namespace FeatureHubSDK
       _applyFeature = applyFeature;
     }
 
-    private void TriggerReadyness()
+    public bool ServerSideEvaluation { get; set; }
+
+    /// <summary>
+    /// True once the connection has permanently failed. Features already held are kept.
+    /// </summary>
+    public bool ConnectionFailed
     {
-      var handler = ReadynessHandler;
-      try
+      get
       {
-        handler?.Invoke(this, _readyness);
+        lock (_lock) return _connectionFailed;
       }
-      catch (Exception e)
+    }
+
+    /// <summary>
+    /// True once FeatureHub has said it will not update this environment again.
+    /// </summary>
+    public bool EnvironmentStale
+    {
+      get
       {
-        FeatureLogging.ExceptionLogger(this,new ExceptionEvent($"Failed to indicate readyness change to {_readyness}", e));
+        lock (_lock) return _environmentStale;
       }
+    }
+
+    /// <summary>
+    /// Nothing will fetch features again.
+    /// </summary>
+    internal bool StoppedForGood
+    {
+      get
+      {
+        lock (_lock) return _connectionFailed || _environmentStale;
+      }
+    }
+
+    /// <summary>
+    /// Has there ever been a full set of features?
+    /// </summary>
+    internal bool HasFeatures
+    {
+      get
+      {
+        lock (_lock) return _hasFeatures;
+      }
+    }
+
+    #region listeners
+
+    /// <summary>
+    /// Calls the listener once for each event, after any change of readyness it causes. Events that have already
+    /// happened are told straight away. Dispose of the result to stop listening.
+    /// </summary>
+    public IDisposable AddConnectionEventListener(Action<ConnectionEvent> listener)
+    {
+      if (listener == null) throw new ArgumentNullException(nameof(listener));
+
+      lock (_lock)
+      {
+        _connectionListeners.Add(listener);
+        if (_connectionFailed) _events.Enqueue(() => listener(ConnectionEvent.ConnectionFailed));
+        if (_environmentStale) _events.Enqueue(() => listener(ConnectionEvent.EnvironmentStale));
+      }
+
+      _events.Drain();
+      return new Subscription(() =>
+      {
+        lock (_lock) _connectionListeners.Remove(listener);
+      });
+    }
+
+    /// <summary>
+    /// Follows every update as it arrives, with where it came from, as a feature store does. Listeners are called in
+    /// order, on another thread. Dispose of the result to stop listening.
+    /// </summary>
+    public IDisposable AddFeatureUpdateListener(Action<FeatureUpdate> listener)
+    {
+      if (listener == null) throw new ArgumentNullException(nameof(listener));
+
+      lock (_lock) _updateListeners.Add(listener);
+      return new Subscription(() =>
+      {
+        lock (_lock) _updateListeners.Remove(listener);
+      });
+    }
+
+    /// <summary>
+    /// Follows every update, as AddFeatureUpdateListener does.
+    /// </summary>
+    /// <param name="before">how many updates from FeatureHub there were before those the listener is told of</param>
+    internal IDisposable Follow(Action<FeatureUpdate> listener, out long before)
+    {
+      lock (_lock)
+      {
+        before = _featureHubUpdates;
+        return AddFeatureUpdateListener(listener);
+      }
+    }
+
+    /// <summary>
+    /// Overrides features' values. Interceptors are asked in the order they are added.
+    /// </summary>
+    /// <param name="allowLockOverride">if false, features that are locked are not overridden</param>
+    public void AddValueInterceptor(IValueInterceptor interceptor, bool allowLockOverride = true)
+    {
+      if (interceptor == null) throw new ArgumentNullException(nameof(interceptor));
+
+      lock (_lock)
+      {
+        _interceptors = _interceptors
+          .Concat(new[] {new KeyValuePair<IValueInterceptor, bool>(interceptor, allowLockOverride)}).ToArray();
+      }
+    }
+
+    private sealed class Subscription : IDisposable
+    {
+      private Action _remove;
+
+      public Subscription(Action remove)
+      {
+        _remove = remove;
+      }
+
+      public void Dispose() => Interlocked.Exchange(ref _remove, null)?.Invoke();
+    }
+
+    private void SetReadyness(Readyness readyness)
+    {
+      if (_readyness == readyness) return;
+
+      _readyness = readyness;
+      _events.Enqueue(() =>
+      {
+        try
+        {
+          ReadynessHandler?.Invoke(this, readyness);
+        }
+        catch (Exception e)
+        {
+          Log.Exception(this, $"Failed to indicate readyness change to {readyness}", e);
+        }
+      });
     }
 
     private void TriggerNewUpdate()
     {
-      var handler = NewFeatureHandler;
       try
       {
-        handler?.Invoke(this, this);
+        NewFeatureHandler?.Invoke(this, this);
       }
       catch (Exception e)
       {
-        FeatureLogging.ExceptionLogger(this,new ExceptionEvent("Failed to indicate trigger new feature change.", e));
+        Log.Exception(this, "Failed to indicate trigger new feature change.", e);
       }
     }
 
-    public void UpdateFeatures(IEnumerable<FeatureState> features)
+    private void Broadcast(ConnectionEvent connectionEvent)
     {
-      var updated = false;
-      foreach (var featureState in features)
+      foreach (var listener in _connectionListeners.ToArray())
       {
-        updated = FeatureUpdate(featureState) || updated;
-      }
-
-      if (_readyness != Readyness.Ready)
-      {
-        // are we newly ready?
-        _readyness = Readyness.Ready;
-        TriggerReadyness();
-      }
-
-      // we updated something, so let the folks know
-      if (updated)
-      {
-        TriggerNewUpdate();
+        _events.Enqueue(() => listener(connectionEvent));
       }
     }
 
-    // Notify
-    public bool ServerSideEvaluation
+    private void Publish(FeatureUpdateKind kind, IReadOnlyList<FeatureState> features, string source)
     {
-      get => _serverSideEvaluation;
-      set => _serverSideEvaluation = value;
+      if ((source ?? FeatureSources.Edge) == FeatureSources.Edge) _featureHubUpdates++;
+
+      var update = new FeatureUpdate(kind, features, source ?? FeatureSources.Edge);
+      foreach (var listener in _updateListeners.ToArray())
+      {
+        _updates.Enqueue(() => listener(update));
+      }
     }
 
-    public void Notify(SSEResultState state, string data)
+    /// <summary>
+    /// Makes a change under the lock, then tells the listeners.
+    /// </summary>
+    private void Change(Action change)
     {
-      // Console.WriteLine($"received {state} with object {data}");
+      TaskCompletionSource<bool> changed;
+      lock (_lock)
+      {
+        change();
+        changed = _stateChanged;
+        _stateChanged = NewSignal();
+      }
 
+      _events.Drain();
+      _updates.DrainInBackground();
+      changed.TrySetResult(true);
+    }
+
+    #endregion
+
+    #region updates
+
+    public void UpdateFeatures(IEnumerable<FeatureState> features) => UpdateFeatures(features, FeatureSources.Edge);
+
+    /// <summary>
+    /// Replaces all the features held with these.
+    /// </summary>
+    public void UpdateFeatures(IEnumerable<FeatureState> features, string source) =>
+      UpdateFeatures(features, source, null);
+
+    /// <param name="forContext">the context header the features were fetched for, if the source sends one: features
+    /// for a context that has since changed are ignored</param>
+    internal void UpdateFeatures(IEnumerable<FeatureState> features, string source, string forContext) =>
+      Replace(features, source, () => IsCurrent(forContext),
+        (source ?? FeatureSources.Edge) == FeatureSources.Edge ? Replaces.OtherFeatures : Replaces.OlderVersions);
+
+    /// <summary>
+    /// Replaces all the features held with these, whatever their versions, as nothing else is a source of them.
+    /// </summary>
+    internal void LoadOnlySource(IEnumerable<FeatureState> features, string source) =>
+      Replace(features, source, () => true, Replaces.Everything);
+
+    /// <summary>
+    /// Replaces all the features held with stored ones, unless FeatureHub has sent something the store has not seen.
+    /// </summary>
+    /// <param name="seen">how many updates from FeatureHub there have been, as far as the store knows</param>
+    internal bool LoadStored(IEnumerable<FeatureState> features, string source, long seen)
+    {
+      var current = false;
+      Replace(features, source, () => current = _featureHubUpdates == seen, Replaces.OlderVersions);
+      return current;
+    }
+
+    /// <summary>
+    /// What a feature replaces, of those held with its key.
+    /// </summary>
+    private enum Replaces
+    {
+      OlderVersions,
+
+      /// <summary>
+      /// Also one with another id, whatever its version: it was deleted, and this one made with the same key.
+      /// </summary>
+      OtherFeatures,
+      Everything
+    }
+
+    private void Replace(IEnumerable<FeatureState> features, string source, Func<bool> isCurrent, Replaces replaces)
+    {
+      if (features == null)
+      {
+        Log.Error(this, "featurehub: ignoring features that are not a list");
+        return;
+      }
+
+      var states = features.Where(f => f?.Key != null && f.Type != 0).ToList();
+
+      Change(() =>
+      {
+        if (!isCurrent()) return;
+
+        var changes = new Changes();
+        // Several environments can have the same key: the highest version is used, then the last. A store is for one,
+        // and adds to the end, so its last is the one made again.
+        var byKey = new Dictionary<string, FeatureState>();
+        foreach (var feature in states)
+        {
+          if (replaces != Replaces.OtherFeatures || !byKey.TryGetValue(feature.Key, out var other) ||
+              feature.VarVersion >= other.VarVersion)
+          {
+            byKey[feature.Key] = feature;
+          }
+        }
+
+        foreach (var feature in byKey.Values)
+        {
+          Apply(feature, changes, replaces);
+        }
+
+        foreach (var held in _features)
+        {
+          if (held.Value.State != null && !byKey.ContainsKey(held.Key))
+          {
+            Remove(held.Value, changes);
+          }
+        }
+
+        var first = !_hasFeatures;
+        _hasFeatures = true;
+        _featuresHeader = _contextHeader;
+
+        // Failed is final, and nothing brings the features up to date once the connection has stopped
+        if (_readyness != Readyness.Failed)
+        {
+          if (!_connectionFailed && !_environmentStale || _readyness == Readyness.NotReady)
+          {
+            SetReadyness(Readyness.Ready);
+          }
+
+          if (_connectionFailed || _environmentStale)
+          {
+            SetReadyness(Readyness.Stale);
+          }
+        }
+
+        Tell(changes, first);
+        Publish(FeatureUpdateKind.FeaturesReceived, states, source);
+      });
+    }
+
+    /// <summary>
+    /// Adds or updates one feature.
+    /// </summary>
+    public void UpdateFeature(FeatureState feature, string source = FeatureSources.Edge) =>
+      UpdateFeature(feature, source, null);
+
+    internal void UpdateFeature(FeatureState feature, string source, string forContext)
+    {
+      if (feature?.Key == null || feature.Type == 0)
+      {
+        Log.Error(this, "featurehub: ignoring a feature with no key or type");
+        return;
+      }
+
+      Change(() =>
+      {
+        if (!IsCurrent(forContext)) return;
+
+        var changes = new Changes();
+        Apply(feature, changes, Replaces.OlderVersions);
+        Tell(changes, !_hasFeatures);
+        Publish(FeatureUpdateKind.FeatureReceived, new[] {feature}, source);
+      });
+    }
+
+    /// <summary>
+    /// Removes one feature, by its key or, without one, its id.
+    /// </summary>
+    public void DeleteFeature(FeatureState feature, string source = FeatureSources.Edge) =>
+      DeleteFeature(feature, source, null);
+
+    internal void DeleteFeature(FeatureState feature, string source, string forContext)
+    {
+      if (feature == null) return;
+
+      Change(() =>
+      {
+        if (!IsCurrent(forContext)) return;
+
+        FeatureStateBaseHolder holder;
+        if (feature.Key == null)
+        {
+          holder = _features.Values.FirstOrDefault(h => h.State != null && h.State.Id == feature.Id);
+        }
+        else
+        {
+          _features.TryGetValue(feature.Key, out holder);
+        }
+
+        var changes = new Changes();
+        if (holder?.State != null) Remove(holder, changes);
+        Tell(changes, !_hasFeatures);
+        Publish(FeatureUpdateKind.FeatureDeleted, new[] {feature}, source);
+      });
+    }
+
+    private sealed class Changes
+    {
+      public bool Any;
+      public readonly HashSet<string> Keys = new HashSet<string>();
+    }
+
+    private bool IsCurrent(string forContext)
+    {
+      if (forContext == null) return true;
+      if (_contextHeader == null) _contextHeader = forContext;
+      return _contextHeader == forContext;
+    }
+
+    // a server-evaluated feature changes its value with the context, and not its version
+    private void Apply(FeatureState feature, Changes changes, Replaces replaces)
+    {
+      var holder = Holder(feature.Key);
+      var held = holder.State;
+
+      var newer = held?.VarVersion > feature.VarVersion && replaces != Replaces.Everything &&
+                  !(replaces == Replaces.OtherFeatures && held.Id != null && feature.Id != null &&
+                    held.Id != feature.Id);
+
+      if (held != null && (newer ||
+                           held.VarVersion == feature.VarVersion && SameValue(held.Value, feature.Value) &&
+                           held.V == feature.V && held.Id == feature.Id && held.Type == feature.Type))
+      {
+        return;
+      }
+
+      changes.Any = true;
+      if (held?.VarVersion != feature.VarVersion || held.Id != feature.Id) changes.Keys.Add(feature.Key);
+      Replace(holder, feature);
+    }
+
+    private void Remove(FeatureStateBaseHolder holder, Changes changes)
+    {
+      changes.Any = true;
+      changes.Keys.Add(holder.State.Key);
+      Replace(holder, null);
+    }
+
+    private void Replace(FeatureStateBaseHolder holder, FeatureState feature)
+    {
+      var held = holder.State;
+      holder.State = feature;
+
+      if (!SameValue(held?.Value, feature?.Value) || (held?.L == true) != (feature?.L == true))
+      {
+        _events.Enqueue(holder.TriggerUpdate);
+      }
+    }
+
+    private void Tell(Changes changes, bool first)
+    {
+      if (changes.Any)
+      {
+        _events.Enqueue(TriggerNewUpdate);
+      }
+
+      if (!first && changes.Keys.Count > 0)
+      {
+        _events.Enqueue(() => FeaturesChangedHandler?.Invoke(this, changes.Keys));
+      }
+    }
+
+    private static bool SameValue(object a, object b) => Equals(a, b) ||
+      JsConvert.IsNumber(a) && JsConvert.IsNumber(b) && Equals(JsConvert.StrictNumber(a), JsConvert.StrictNumber(b));
+
+    public void Notify(SSEResultState state, string data) => Notify(state, data, null);
+
+    /// <returns>false if the data could not be used</returns>
+    internal bool Notify(SSEResultState state, string data, string forContext)
+    {
       switch (state)
       {
-        case SSEResultState.Ack:
-          break;
-        case SSEResultState.Bye:
-          // swap to not ready and let everyone know
-          _readyness = Readyness.NotReady;
-          TriggerReadyness();
-          break;
         case SSEResultState.Failure:
-          _readyness = Readyness.Failed;
-          TriggerReadyness();
-          break;
-        case SSEResultState.Features:
-          if (data != null)
+          Change(() =>
           {
-            UpdateFeatures(JsonConvert.DeserializeObject<List<FeatureState>>(data));
-          }
+            if (_connectionFailed) return;
+            _connectionFailed = true;
 
-          break;
+            if (!_hasFeatures) SetReadyness(Readyness.Failed);
+            else if (_readyness == Readyness.Ready) SetReadyness(Readyness.Stale);
+
+            Broadcast(ConnectionEvent.ConnectionFailed);
+          });
+          return true;
+        case SSEResultState.Features:
         case SSEResultState.Feature:
-          if (data != null)
+        case SSEResultState.DeleteFeature:
+          return data == null || NotifyFeatures(state, data, forContext);
+        default:
+          // bye: the connection is being made again, and the features held are still the latest
+          return true;
+      }
+    }
+
+    private bool NotifyFeatures(SSEResultState state, string data, string forContext)
+    {
+      try
+      {
+        var json = FeatureStateJson.Parse(data);
+        switch (state)
+        {
+          case SSEResultState.Features:
+            if (!(json is JArray features)) throw new FormatException("the features are not a list");
+            UpdateFeatures(FeatureStateJson.ReadValid(features), FeatureSources.Edge, forContext);
+            break;
+          case SSEResultState.Feature:
+            UpdateFeature(FeatureStateJson.Read(json), FeatureSources.Edge, forContext);
+            break;
+          default:
+            DeleteFeature(FeatureStateJson.ReadDeleted(json), FeatureSources.Edge, forContext);
+            break;
+        }
+
+        return true;
+      }
+      catch (Exception e) when (e is JsonException || e is FormatException)
+      {
+        Log.Error(this, $"featurehub: ignoring invalid {state} data: {e.Message}");
+        return false;
+      }
+    }
+
+    /// <summary>
+    /// The source says this environment will never change again, after its last features.
+    /// </summary>
+    public void MarkEnvironmentStale()
+    {
+      Change(() =>
+      {
+        if (_environmentStale) return;
+        _environmentStale = true;
+        _events.Enqueue(() => Log.Warn(this,
+          "featurehub: this environment is stale, its features will not be updated again"));
+
+        if (_readyness == Readyness.Ready) SetReadyness(Readyness.Stale);
+        Broadcast(ConnectionEvent.EnvironmentStale);
+      });
+    }
+
+    #endregion
+
+    #region contexts
+
+    /// <summary>
+    /// The features are being fetched again, for a new context. Those held are kept, and are now Stale.
+    /// </summary>
+    public void NotReady() => Change(() =>
+    {
+      if (_readyness == Readyness.Ready) SetReadyness(Readyness.Stale);
+    });
+
+    /// <summary>
+    /// Features are now wanted for this context (its x-featurehub header).
+    /// </summary>
+    internal void ContextChanging(string header)
+    {
+      header = header ?? "";
+      Change(() =>
+      {
+        if (_contextHeader == header) return;
+
+        var first = _contextHeader == null;
+        _contextHeader = header;
+
+        if (first && _hasFeatures)
+        {
+          // these came from a store, and count as the first context's
+          _featuresHeader = header;
+        }
+        else if (_featuresHeader == header && StoppedForGood)
+        {
+          // back to the context whose features are held: nothing else will be fetched
+        }
+        else if (_readyness == Readyness.Ready)
+        {
+          SetReadyness(Readyness.Stale);
+        }
+      });
+    }
+
+    /// <summary>
+    /// The context features are wanted for, or null if there has not been one.
+    /// </summary>
+    internal string ContextWanted
+    {
+      get
+      {
+        lock (_lock) return _contextHeader;
+      }
+    }
+
+    internal enum ContextState
+    {
+      Waiting,
+      Held,
+      Unavailable
+    }
+
+    /// <summary>
+    /// Waits for the features of this context to arrive.
+    /// </summary>
+    internal async Task<ContextState> WaitForContext(string header, TimeSpan timeout, CancellationToken cancel)
+    {
+      var state = ContextState.Waiting;
+      await WaitUntil(() =>
+      {
+        state = _hasFeatures && _contextHeader == header && _featuresHeader == header &&
+                (_readyness == Readyness.Ready || StoppedForGood) ? ContextState.Held
+          : StoppedForGood ? ContextState.Unavailable
+          : ContextState.Waiting;
+        return state != ContextState.Waiting;
+      }, timeout, cancel).ConfigureAwait(false);
+      return state;
+    }
+
+    /// <summary>
+    /// Waits until features have arrived, or never will.
+    /// </summary>
+    /// <returns>false if it is still waiting at the end of the timeout</returns>
+    internal Task<bool> WaitUntilSettled(TimeSpan timeout, CancellationToken cancel) => WaitUntil(
+      () => _readyness == Readyness.Ready || _readyness == Readyness.Failed ||
+            _readyness == Readyness.Stale && StoppedForGood, timeout, cancel);
+
+    private async Task<bool> WaitUntil(Func<bool> condition, TimeSpan timeout, CancellationToken cancel)
+    {
+      Task expired = null;
+      using (var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel))
+      {
+        try
+        {
+          while (true)
           {
-            if (FeatureUpdate(JsonConvert.DeserializeObject<FeatureState>(data)))
+            Task changed;
+            lock (_lock)
             {
-              TriggerNewUpdate();
+              if (condition()) return true;
+              changed = _stateChanged.Task;
+            }
+
+            expired = expired ?? Task.Delay(timeout, stop.Token);
+            if (await Task.WhenAny(changed, expired).ConfigureAwait(false) == expired)
+            {
+              cancel.ThrowIfCancellationRequested();
+              lock (_lock) return condition();
             }
           }
-
-          break;
-        case SSEResultState.DeleteFeature:
-          if (data != null)
-          {
-            DeleteFeature(JsonConvert.DeserializeObject<FeatureState>(data));
-          }
-
-          break;
-        default:
-          throw new ArgumentOutOfRangeException(nameof(state), state, null);
-      }
-    }
-
-    public void NotReady()
-    {
-      _readyness = Readyness.NotReady;
-      TriggerReadyness();
-    }
-
-    private void DeleteFeature(FeatureState fs)
-    {
-      if (_features.TryRemove(fs.Key, out var _))
-      {
-        TriggerNewUpdate();        
-      }
-    }
-
-
-    // update the feature if its version is greater than the version we currently store
-    private bool FeatureUpdate(FeatureState fs)
-    {
-      var keyExists = _features.ContainsKey(fs.Key);
-      FeatureStateBaseHolder holder = keyExists ? _features[fs.Key] : null;
-      if (holder?.Key == null)
-      {
-        holder = new FeatureStateBaseHolder(holder, _applyFeature);
-      }
-      else if (holder.Version != null)
-      {
-        if (holder.Version > fs.VarVersion || (
-              holder.Version == fs.VarVersion && !FeatureStateBaseHolder.ValueChanged(holder.Value, fs.Value)))
+        }
+        finally
         {
-          return false;
+          stop.Cancel();
+        }
+      }
+    }
+
+    private static TaskCompletionSource<bool> NewSignal() =>
+      new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    #endregion
+
+    #region reading
+
+    private FeatureStateBaseHolder Holder(string key) =>
+      _features.GetOrAdd(key, k => new FeatureStateBaseHolder(k, this));
+
+    /// <summary>
+    /// The features held, as they were delivered. They are shared: do not change them.
+    /// </summary>
+    internal List<FeatureState> HeldFeatures()
+    {
+      lock (_lock) return _features.Values.Select(h => h.State).Where(f => f != null).ToList();
+    }
+
+    /// <summary>
+    /// The SHA of the ids and versions of the features held.
+    /// </summary>
+    public string FeaturesSha => FeatureHubSDK.FeaturesSha.Of(HeldFeatures());
+
+    /// <summary>
+    /// Evaluates a feature for a context.
+    /// </summary>
+    /// <returns>null if there is no such feature</returns>
+    public FeatureEvaluation Evaluate(string key, EvaluationAttributes context) =>
+      _features.TryGetValue(key, out var holder) && holder.State is FeatureState feature
+        ? Evaluate(feature, context)
+        : null;
+
+    internal FeatureEvaluation Evaluate(FeatureState feature, EvaluationAttributes context, bool intercept = true)
+    {
+      if (intercept)
+      {
+        foreach (var interceptor in _interceptors)
+        {
+          if ((interceptor.Value || feature.L != true) && interceptor.Key.TryGetValue(feature.Key, feature, out var value))
+          {
+            return new FeatureEvaluation(feature, value, intercepted: true);
+          }
         }
       }
 
-      holder.FeatureState = fs;
-      if (keyExists)
+      if (feature.Strategies == null || feature.Strategies.Count == 0)
       {
-        _features[fs.Key] = holder;
-      }
-      else
-      {
-        _features.TryAdd(fs.Key, holder);
+        return new FeatureEvaluation(feature, feature.Value, string.IsNullOrEmpty(feature.V) ? null : feature.V);
       }
 
-      return true;
+      var applied = _applyFeature.Apply(feature.Strategies, feature.Id, context);
+      return applied.Matched
+        ? new FeatureEvaluation(feature, applied.Value, applied.StrategyId, applied.Split)
+        : new FeatureEvaluation(feature, feature.Value);
     }
 
-    public IFeature FeatureState(string key)
-    {
-      if (!_features.ContainsKey(key))
-      {
-        _features.TryAdd(key, new FeatureStateBaseHolder(null, _applyFeature));
-      }
+    public IFeature FeatureState(string key) => Holder(key);
 
-      return _features[key];
-    }
+    public override bool Exists(string key) => _features.TryGetValue(key, out var holder) && holder.Exists;
 
-    public override bool Exists(string key)
-    {
-      if (_features.ContainsKey(key))
-      {
-        return _features[key].Type != null;
-      }
+    public override IFeature GetFeature(string key) => Holder(key);
 
-      return false;
-    }
+    public bool IsSet(string key) => Holder(key).IsSet;
 
-    public override IFeature GetFeature(string key)
-    {
-      return FeatureState(key);
-    }
-
-    public bool IsSet(string key)
-    {
-      return FeatureState(key).IsSet;
-    }
+    #endregion
   }
 }
