@@ -452,7 +452,7 @@ namespace FeatureHubSDK
       TimeSpan interval) : base(repositoryContext, active, interval, EdgeFeatureHubConfig.OptionsOf(config))
     {
       _config = config;
-      _host = new EdgeHost(config.EdgeUrl);
+      _host = EdgeHost.Of(config);
       repositoryContext.ServerSideEvaluation = config.ServerEvaluation;
     }
 

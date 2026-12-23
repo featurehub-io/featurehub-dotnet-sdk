@@ -181,7 +181,7 @@ namespace FeatureHubTest
       var context = await remote.NewContext().Attrs("tags", new List<string> {"a,b", "c d"}).Attr("country", "nz").UserKey("หลิงหลิง").Build();
       Assert.That(context["colour"].StringValue, Is.EqualTo("green"));
       Assert.That(Server.Requests.Single().Url, Is.EqualTo(
-        $"/f?app=web&userkey={Uri.EscapeDataString("หลิงหลิง")}&tags=a%2Cb&tags=c%20d&country=nz"));
+        $"/f?app=web&country=nz&tags=a%2Cb&tags=c%20d&userkey={Uri.EscapeDataString("หลิงหลิง")}"));
       Assert.That(((PollingEdgeService) remote.EdgeService).Etag, Is.EqualTo(snapshots.Snapshot(
         Context(("tags", new[] {"a,b", "c d"}), ("country", "nz"), ("userkey", "หลิงหลิง"))).ETag));
     }

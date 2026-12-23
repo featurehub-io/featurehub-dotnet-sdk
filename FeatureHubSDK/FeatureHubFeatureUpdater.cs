@@ -85,16 +85,20 @@ namespace FeatureHubSDK
     private readonly TimeSpan _timeout;
 
     public FeatureHubFeatureUpdater(EdgeFeatureHubConfig config, TimeSpan? timeout = null) : this(
-      config.EdgeUrl ?? throw new FeatureHubConfigurationException("Updating features needs a connection to FeatureHub."),
+      config.Host ?? throw new FeatureHubConfigurationException("Updating features needs a connection to FeatureHub."),
       config.SdkKeys[0], config.Options, timeout)
     {
     }
 
     /// <param name="timeout">3 seconds if not given</param>
     public FeatureHubFeatureUpdater(string edgeUrl, string apiKey, ConnectionOptions options = null,
-      TimeSpan? timeout = null)
+      TimeSpan? timeout = null) : this(new EdgeHost(edgeUrl), apiKey, options, timeout)
     {
-      _host = new EdgeHost(edgeUrl);
+    }
+
+    private FeatureHubFeatureUpdater(EdgeHost host, string apiKey, ConnectionOptions options, TimeSpan? timeout)
+    {
+      _host = host;
       _apiKey = apiKey;
       _options = options ?? new ConnectionOptions();
       _timeout = timeout ?? TimeSpan.FromSeconds(3);

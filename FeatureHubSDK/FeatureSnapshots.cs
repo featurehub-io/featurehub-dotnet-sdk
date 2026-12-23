@@ -199,27 +199,26 @@ namespace FeatureHubSDK
     internal override void SetContext(EvaluationAttributes context) => _context = context;
 
     /// <summary>
-    /// The server's URL, with the context added to its query. An attribute replaces a parameter of the same name.
+    /// The server's URL, with the context added to its query, sorted by name so that every SDK sends the same one. An
+    /// attribute replaces a parameter of the same name.
     /// </summary>
     private protected override string Url(string header)
     {
       if (header == "") return _url;
 
       var held = _context;
-      var context = held?.Header == header
-        ? held.All.OrderBy(a => a.Key == "userkey" ? 0 : 1).ToDictionary(a => a.Key, a => a.Value)
-        : FromHeader(header);
+      var context = held?.Header == header ? held.All : FromHeader(header);
 
-      var at = _url.IndexOf('?');
-      var parameters = (at < 0 ? "" : _url.Substring(at + 1)).Split('&')
-        .Where(p => p != "" && !context.ContainsKey(EdgeHost.NameOf(p)))
-        .Concat(context.SelectMany(a => a.Value.Select(v =>
-          ContextHeader.EncodeUriComponent(a.Key) + "=" + ContextHeader.EncodeUriComponent(v))));
-      return (at < 0 ? _url : _url.Substring(0, at)) + "?" + string.Join("&", parameters);
+      var (path, query) = EdgeHost.Split(_url);
+      var parameters = query.Where(p => !context.ContainsKey(EdgeHost.NameOf(p)))
+        .Concat(context.Select(a => (Name: QueryEncoding.Encode(a.Key), Values: a.Value))
+          .OrderBy(a => a.Name, StringComparer.Ordinal)
+          .SelectMany(a => a.Values.Select(v => a.Name + "=" + QueryEncoding.Encode(v))));
+      return path + "?" + string.Join("&", parameters);
     }
 
     // for an IClientContext that only has a header to give us, in which a list looks the same as a value with commas
-    private static Dictionary<string, IReadOnlyList<string>> FromHeader(string header) => header.Split(',')
+    private static IReadOnlyDictionary<string, IReadOnlyList<string>> FromHeader(string header) => header.Split(',')
       .Select(a => a.Split('=')).ToDictionary(a => Uri.UnescapeDataString(a[0]),
         a => (IReadOnlyList<string>) Uri.UnescapeDataString(a[1]).Split(','));
 

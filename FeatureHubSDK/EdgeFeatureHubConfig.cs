@@ -108,9 +108,9 @@ namespace FeatureHubSDK
 
       SdkKeys.Add(sdkKey);
 
-      var host = new EdgeHost(edgeUrl);
-      EdgeUrl = host.ToString();
-      Url = host.FeatureUrl(sdkKey);
+      Host = new EdgeHost(edgeUrl);
+      EdgeUrl = Host.ToString();
+      Url = Host.FeatureUrl(sdkKey);
     }
 
     /// <summary>
@@ -236,6 +236,7 @@ namespace FeatureHubSDK
     /// </summary>
     public ConnectionOptions Options { get; set; } = new ConnectionOptions();
 
+    internal EdgeHost Host { get; } // null if FeatureHub is not connected to
     public string EdgeUrl { get; }
     public List<string> SdkKeys { get; } = new List<string>();
     public string Url { get; }

@@ -96,7 +96,7 @@ namespace FeatureHubSDK
     {
       _repository = repository;
       _config = config;
-      _host = new EdgeHost(config.EdgeUrl);
+      _host = EdgeHost.Of(config);
       _options = EdgeFeatureHubConfig.OptionsOf(config);
       _policy = _options.ReconnectPolicy ?? EnvironmentSettings.ReconnectPolicy();
       _policy.Validate();

@@ -29,12 +29,32 @@ namespace FeatureHubSDK
 
     public EdgeHost(string host)
     {
-      var at = host.IndexOf('?');
-      var path = (at < 0 ? host : host.Substring(0, at)).TrimEnd('/');
-      Base = path.EndsWith("/features") ? path.Substring(0, path.Length - "/features".Length) : path;
-      _query = at < 0
-        ? new List<string>()
-        : host.Substring(at + 1).Split('&').Where(p => p != "" && !OwnParameters.Contains(NameOf(p))).ToList();
+      var (path, query) = Split(host);
+      path = path.TrimEnd('/');
+      // http://features is a server with that name
+      Base = path.EndsWith("/features", StringComparison.Ordinal) && !path.EndsWith("://features", StringComparison.Ordinal)
+        ? path.Substring(0, path.Length - "/features".Length).TrimEnd('/')
+        : path;
+      _query = query.Where(p => !OwnParameters.Contains(NameOf(p))).ToList();
+    }
+
+    /// <summary>
+    /// The host the application gave. Its EdgeUrl is already shortened, which must not be done twice.
+    /// </summary>
+    public static EdgeHost Of(IFeatureHubConfig config) =>
+      (config as EdgeFeatureHubConfig)?.Host ?? new EdgeHost(config.EdgeUrl);
+
+    /// <summary>
+    /// What is before a URL's query, and the parts of the query that are not empty, with what a query cannot have
+    /// encoded. A fragment is dropped.
+    /// </summary>
+    public static (string, IEnumerable<string>) Split(string url)
+    {
+      url = url.Split('#')[0];
+      var at = url.IndexOf('?');
+      return at < 0
+        ? (url, Enumerable.Empty<string>())
+        : (url.Substring(0, at), QueryEncoding.Correct(url.Substring(at + 1)).Split('&').Where(p => p != ""));
     }
 
     public static string NameOf(string parameter) => Uri.UnescapeDataString(parameter.Split('=')[0].Replace('+', ' '));
@@ -47,7 +67,7 @@ namespace FeatureHubSDK
       new[] {"contextSha=" + ContextHeader.ContextSha(header), SdkVersion});
 
     public string PollUrl(IEnumerable<string> apiKeys, string header) => WithQuery($"{Base}/features",
-      apiKeys.Select(k => "apiKey=" + ContextHeader.EncodeUriComponent(k))
+      apiKeys.Select(k => "apiKey=" + QueryEncoding.Encode(k))
         .Concat(new[] {"contextSha=" + ContextHeader.ContextSha(header), SdkVersion}));
 
     public string UpdateUrl(string apiKey, string featureKey) => WithQuery(
@@ -58,6 +78,27 @@ namespace FeatureHubSDK
       var query = string.Join("&", _query.Concat(parameters));
       return query == "" ? url : url + "?" + query;
     }
+  }
+
+  /// <summary>
+  /// What goes in a query, exactly as every SDK sends it (featurehub-protocol.yaml request_url).
+  /// </summary>
+  internal static class QueryEncoding
+  {
+    private static readonly Regex Removed = new Regex("[\t\r\n]+", RegexOptions.CultureInvariant);
+    private static readonly Regex Invalid = new Regex(
+      @"(?:[^A-Za-z0-9\-._~!$()*+,;=:@/?&%]|%(?![0-9A-Fa-f]{2}))+", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// A name or value of the SDK's own.
+    /// </summary>
+    public static string Encode(string value) => ContextHeader.EncodeUriComponent(value).Replace("'", "%27");
+
+    /// <summary>
+    /// A query the application gave: only what a query cannot have is changed. Doing it again changes nothing.
+    /// </summary>
+    public static string Correct(string query) => Invalid.Replace(Removed.Replace(query, ""),
+      m => Encode(m.Value));
   }
 
   internal static class SdkHttp
@@ -79,26 +120,29 @@ namespace FeatureHubSDK
     public static HttpRequestMessage Request(HttpMethod method, string url) =>
       new HttpRequestMessage(method, AsWritten(url));
 
-    // everything from the host on, if it is already valid: it needs no encoding, and has no fragment
-    private static readonly Regex Written = new Regex(
-      @"^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]+(?<target>/(?:[A-Za-z0-9\-._~!$&'()*+,;=:@/?]|%[0-9A-Fa-f]{2})*)\z",
-      RegexOptions.CultureInvariant);
+    private static readonly Regex Absolute =
+      new Regex(@"^[Hh][Tt][Tt][Pp][Ss]?://[^/?#\\]+(?<path>/[^?#]*)?(?<query>\?[^#]*)?", RegexOptions.CultureInvariant);
 
     /// <summary>
-    /// Uri decodes some of what need not have been encoded, such as %7E, but a cache keys on the URL as it was given.
-    /// Before .NET 6 that cannot be avoided.
+    /// Uri rewrites some of a URL, such as %7E as ~, but a cache keys on it as it was given. So this only encodes what a
+    /// URL cannot have. Before .NET 6 the rewriting cannot be avoided.
     /// </summary>
     internal static Uri AsWritten(string url)
     {
       var uri = new UriBuilder(url).Uri;
-      var written = Written.Match(url);
+      var written = Absolute.Match(url.Trim());
       if (!written.Success) return uri;
 
-      var target = written.Groups["target"].Value;
-      // it also resolves /../, which has to stay so
-      if (uri.PathAndQuery == target || target.Split('?')[0].Split('/').Any(IsDots)) return uri;
+      var path = written.Groups["path"].Value;
+      // Uri also resolves /../, which has to stay so
+      path = path == "" || path.Split('/').Any(IsDots)
+        ? uri.AbsolutePath
+        : InvalidInPath.Replace(path, m => ContextHeader.EncodeUriComponent(m.Value));
+      var target = path + QueryEncoding.Correct(written.Groups["query"].Value);
+      if (uri.PathAndQuery == target) return uri;
 
-      return VerbatimUri.Value?.Invoke(uri.GetLeftPart(UriPartial.Authority) + target) ?? uri;
+      var corrected = uri.GetLeftPart(UriPartial.Authority) + target;
+      return VerbatimUri.Value?.Invoke(corrected) ?? new Uri(corrected);
     }
 
     private static bool IsDots(string segment)
@@ -106,6 +150,9 @@ namespace FeatureHubSDK
       var name = Uri.UnescapeDataString(segment);
       return name == "." || name == "..";
     }
+
+    private static readonly Regex InvalidInPath =
+      new Regex("[^!-~]+|[\"<>]|%(?![0-9A-Fa-f]{2})", RegexOptions.CultureInvariant);
 
     // new Uri(url, new UriCreationOptions {DangerousDisablePathAndQueryCanonicalization = true}), or null without it
     private static readonly Lazy<Func<string, Uri>> VerbatimUri = new Lazy<Func<string, Uri>>(() =>

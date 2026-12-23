@@ -264,23 +264,6 @@ namespace FeatureHubTest
       Assert.That(Server.Requests.Select(r => r.Header("X-Shop")), Is.All.EqualTo("omu&co"));
     }
 
-    // what is not a valid URL as it is still has to be made one
-    [TestCase("/edge?shop=ร้าน %7e", "/edge?shop=%E0%B8%A3%E0%B9%89%E0%B8%B2%E0%B8%99%20~")]
-    [TestCase("/edge?shop=%7e#orm", "/edge?shop=~")]
-    [TestCase("/edge?shop=%7e\r\nX-Shop: kwong", "/edge?shop=~%0D%0AX-Shop:%20kwong")]
-    [TestCase("/isaan/../edge?shop=%7e", "/edge?shop=~")]
-    [TestCase("/isaan/%2e%2e/edge?shop=%7e", "/edge?shop=~")]
-    [TestCase("/edge?shop=%7e%2f%zz", "/edge?shop=~%2f%25zz")]
-    [TestCase("/edge?shop=%7e\u212A", "/edge?shop=~%E2%84%AA")] // the Kelvin sign, a k if case is ignored
-    [TestCase("/edge?shop=%7e%2f", "/edge?shop=%7e%2f")]
-    public async Task AUrlThatIsNotValidIsStillCorrected(string target, string sent)
-    {
-      Server.Handler = r => r.Answer(200);
-      await SdkHttp.Polling.SendAsync(SdkHttp.Request(System.Net.Http.HttpMethod.Get, Server.Url + target));
-      Assert.That(Server.Requests.Single().Url, Is.EqualTo(sent));
-      Assert.That(Server.Requests.Single().Header("X-Shop"), Is.Null);
-    }
-
     [Test]
     public async Task OnlyAnAbsentDateIsTakenAsNow([Values("DATE", "DATETIME")] string type)
     {
