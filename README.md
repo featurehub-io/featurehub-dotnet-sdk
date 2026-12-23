@@ -210,6 +210,11 @@ or if you are using multiple rules, you can combine attributes as follows:
 For *Server Evaluated keys*, the  `Build()` method will trigger the regeneration of a 
 special header (`x-featurehub`), get the features for the new context, and wait for them.
 
+> **Warning:** until the new context's features arrive, reading a feature gives the value for the _previous_ context. That
+> is so while `Build()` is running, and also after it returns if the request failed, as `Build()` does not throw. If the
+> contexts are different users, wait for `Build()` and then check that `config.Readyness` is `Ready` before using a value.
+> The OpenFeature provider does not do this: it gives your default until the right features arrive.
+
 For *Client Evaluated API keys*, the `Build()` method does nothing, as all
 the necessary decision making information is already available.
 

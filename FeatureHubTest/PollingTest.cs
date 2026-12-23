@@ -380,6 +380,106 @@ namespace FeatureHubTest
       if (mode == ConnectionMode.Streaming) await Eventually(() => Server.Requests[0].Closed.IsCancellationRequested);
     }
 
+    [Test]
+    public async Task ConnectingAfterAContextsRequestAsksNothingMore([Values] bool active, [Values(0, 60000)] int interval,
+      [Values(200, 503)] int status)
+    {
+      Server.Handler = r => r.Answer(status, Environment());
+      var config = Mode(Config(ServerKey), active ? ConnectionMode.ActivePolling : ConnectionMode.PassivePolling, Ms(interval));
+      await config.NewContext().UserKey("ling").Build();
+      await config.Init();
+      await Task.Delay(50);
+      Assert.That(Server.Requests.Length, Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task ConnectingAsAContextIsBuiltAsksOnceForIt([Values] bool active, [Values(0, 60000)] int interval,
+      [Values(200, 503)] int status)
+    {
+      Server.Handler = r => r.Answer(status, Environment());
+      for (var i = 0; i < 30; i++)
+      {
+        var config = Mode(Config(ServerKey), active ? ConnectionMode.ActivePolling : ConnectionMode.PassivePolling, Ms(interval));
+        var connecting = config.Init();
+        await config.NewContext().UserKey($"ling{i}").Build();
+        await connecting;
+      }
+
+      await Task.Delay(50);
+      var twice = Server.Requests.Select(r => r.Header("x-featurehub")).Where(h => h != null).GroupBy(h => h).Where(g => g.Count() > 1);
+      Assert.That(twice.Count(), Is.EqualTo(0));
+    }
+
+    [Test]
+    public async Task QuickContextChangesAskOnceForTheLast([Values] ConnectionMode mode, [Values(0, 60000)] int interval,
+      [Values(200, 503)] int status, [Values] bool started)
+    {
+      Server.Handler = async r =>
+      {
+        if (mode != ConnectionMode.Streaming || status != 200)
+        {
+          await r.Answer(status, Environment(Feature(value: $"\"{r.Header("x-featurehub")}\"")));
+          return;
+        }
+
+        await r.OpenStream();
+        await r.Event("features", $"[{Feature(value: $"\"{r.Header("x-featurehub")}\"")}]");
+        await r.Hold();
+      };
+      for (var i = 0; i < 5; i++)
+      {
+        var config = Mode(Config(ServerKey), mode, Ms(interval));
+        if (started && status == 200) await config.Init();
+        var building = Enumerable.Range(0, 10).Select(n => config.NewContext().UserKey($"ling{i}-{n}").Build()).ToArray();
+        if (status == 200 || mode != ConnectionMode.Streaming) await Task.WhenAll(building);
+        if (status == 200) Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo($"userkey=ling{i}-9"));
+      }
+
+      await Task.Delay(50);
+      var asked = Server.Requests.Select(r => r.Header("x-featurehub")).Where(h => h != null).ToList();
+      Assert.That(asked, Is.Unique);
+      Assert.That(asked.Count(h => h.EndsWith("-9")), Is.EqualTo(5));
+    }
+
+    // the README warns of this
+    [Test]
+    public async Task UntilANewContextsFeaturesArriveTheLastOnesAreReadAndAreStale()
+    {
+      var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      Server.Handler = async r =>
+      {
+        if (r.Number == 2) await release.Task;
+        await r.Answer(r.Number == 2 ? 503 : 200, Environment(Feature(value: $"\"{r.Header("x-featurehub")}\"")));
+      };
+      var config = Config(ServerKey).UsePassivePolling(Ms(60000));
+      var context = await config.NewContext().UserKey("ling").Build();
+      var building = context.UserKey("orm").Build();
+      Assert.That((context["pastry"].StringValue, config.Readyness), Is.EqualTo(("userkey=ling", Readyness.Stale)));
+      release.SetResult(true);
+      await building;
+      Assert.That((context["pastry"].StringValue, config.Readyness), Is.EqualTo(("userkey=ling", Readyness.Stale)));
+      await context.Build();
+      Assert.That((context["pastry"].StringValue, config.Readyness), Is.EqualTo(("userkey=orm", Readyness.Ready)));
+    }
+
+    [Test]
+    public async Task EveryoneWaitingSharesAFailure([Values] bool active)
+    {
+      var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      Server.Handler = async r =>
+      {
+        await release.Task;
+        await r.Answer(503);
+      };
+      var config = Mode(Config(ServerKey), active ? ConnectionMode.ActivePolling : ConnectionMode.PassivePolling, Ms(60000));
+      var all = Enumerable.Range(0, 20).Select(_ => config.NewContext().UserKey("orm").Build()).ToArray();
+      await Eventually(() => Server.Requests.Length == 1);
+      release.SetResult(true);
+      await Task.WhenAll(all);
+      await Task.Delay(50);
+      Assert.That(Server.Requests.Length, Is.EqualTo(1));
+    }
+
     private static EdgeFeatureHubConfig Mode(EdgeFeatureHubConfig config, ConnectionMode mode, TimeSpan interval) =>
       mode == ConnectionMode.Streaming ? config.UseStreaming()
       : mode == ConnectionMode.ActivePolling ? config.UseActivePolling(interval) : config.UsePassivePolling(interval);

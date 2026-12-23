@@ -314,12 +314,13 @@ namespace FeatureHubSDK
           await _oneContext.WaitAsync(cancel).ConfigureAwait(false);
           try
           {
-            if (!await HoldContext(attributes, cancel).ConfigureAwait(false))
+            var (state, held) = await HoldContext(key, attributes, cancel).ConfigureAwait(false);
+            if (state != FeatureHubRepository.ContextState.Held)
             {
               return Error(ErrorType.ProviderNotReady, "The features for this context have not been received.");
             }
 
-            evaluation = _repository.Evaluate(key, attributes);
+            evaluation = held == null ? null : _repository.Evaluate(held, attributes);
           }
           finally
           {
@@ -368,10 +369,11 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// Has the repository hold the features evaluated for this context.
+    /// Has the repository hold the features evaluated for this context, and gets one of them.
     /// </summary>
-    /// <returns>false if it cannot, or not in time</returns>
-    private async Task<bool> HoldContext(EvaluationAttributes context, CancellationToken cancel)
+    /// <returns>not Held if it cannot, or not in time</returns>
+    private async Task<(FeatureHubRepository.ContextState State, FeatureState Feature)> HoldContext(string key,
+      EvaluationAttributes context, CancellationToken cancel)
     {
       if (_repository.ContextWanted != context.Header)
       {
@@ -382,8 +384,7 @@ namespace FeatureHubSDK
         await Refresh(cancel).ConfigureAwait(false);
       }
 
-      return await _repository.WaitForContext(context.Header, _options.WaitForReady, cancel).ConfigureAwait(false) ==
-             FeatureHubRepository.ContextState.Held;
+      return await _repository.WaitForContext(context.Header, key, _options.WaitForReady, cancel).ConfigureAwait(false);
     }
 
     /// <summary>

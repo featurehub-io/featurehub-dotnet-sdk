@@ -2,6 +2,8 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using FeatureHubSDK;
@@ -9,6 +11,7 @@ using IO.FeatureHub.SSE.Model;
 using NUnit.Framework;
 using OpenFeature;
 using OpenFeature.Constant;
+using OpenFeature.Error;
 using OpenFeature.Model;
 
 namespace FeatureHubTest
@@ -358,6 +361,143 @@ namespace FeatureHubTest
       var values = await Task.WhenAll(users.Select(u => _client.GetStringValueAsync("pastry", "x", Context(u))));
       Assert.That(values, Is.EqualTo(users.Select(u => "userkey=" + u)));
       Assert.That(_events, Has.None.EqualTo("Stale"));
+    }
+
+    // thousands of requests a second would use every port the computer has
+    private class EchoInMemory : HttpMessageHandler
+    {
+      protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
+      {
+        await Task.Yield();
+        cancel.ThrowIfCancellationRequested();
+        var context = request.Headers.TryGetValues("x-featurehub", out var values) ? values.Single() : "";
+        return new HttpResponseMessage {Content = new StringContent(Environment(Feature(value: $"\"{context}\"")))};
+      }
+    }
+
+    [Test]
+    public async Task ReadingNeverGivesAnotherContextsValue([Values] bool applicationChangesItToo)
+    {
+      var config = Config(ServerKey, new ConnectionOptions {HttpClient = new HttpClient(new EchoInMemory())})
+        .UsePassivePolling(TimeSpan.FromMinutes(1));
+      await Provide(config, 200);
+      var stop = Stopwatch.StartNew();
+      bool Running() => stop.ElapsedMilliseconds < 2000;
+      var wrong = new ConcurrentQueue<string>();
+      var right = 0;
+
+      var readers = Enumerable.Range(0, 16).Select(i => Task.Run(async () =>
+      {
+        var user = i % 2 == 0 ? "ling" : "orm";
+        while (Running())
+        {
+          var value = await _client.GetStringValueAsync("pastry", "x", Context(user));
+          if (value == "userkey=" + user) Interlocked.Increment(ref right);
+          else if (value != "x") wrong.Enqueue($"{user} read {value}");
+          else await Task.Delay(1); // or an answer at once leaves no thread for the features to arrive on
+        }
+      })).ToList();
+      if (applicationChangesItToo)
+      {
+        readers.AddRange(new[] {"ling", "orm", "chago"}.Select(user => Task.Run(async () =>
+        {
+          while (Running()) await config.NewContext().UserKey(user).Build();
+        })));
+      }
+
+      await Task.WhenAll(readers);
+      Assert.That(wrong, Is.Empty, $"{wrong.Count} of {right + wrong.Count}");
+      Assert.That(right, Is.GreaterThan(0));
+    }
+
+    [Test]
+    public async Task AContextThatChangesDuringAReadIsNotTakenForAnother()
+    {
+      var config = Config(ServerKey);
+      config.EdgeService = new Unreliable();
+      var repository = (FeatureHubRepository) config.Repository;
+      void Arrive(string user)
+      {
+        repository.ContextChanging("userkey=" + user);
+        repository.Notify(SSEResultState.Features, $"[{Feature(value: $"\"userkey={user}\"")}]", "userkey=" + user);
+      }
+
+      Arrive("ling");
+      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(20)});
+      _providers.Add(provider);
+      await provider.InitializeAsync(Context("ling"));
+
+      var clock = Stopwatch.StartNew();
+      var changing = Task.Run(() =>
+      {
+        while (clock.ElapsedMilliseconds < 2000)
+        {
+          Arrive("orm");
+          Arrive("ling");
+        }
+      });
+      int right = 0, wrong = 0;
+      while (!changing.IsCompleted)
+      {
+        var read = (await provider.ResolveStringValueAsync("pastry", "x", Context("ling"))).Value;
+        if (read == "userkey=ling") right++;
+        else if (read != "x") wrong++;
+      }
+
+      await changing;
+      Assert.That(wrong, Is.EqualTo(0), $"{wrong} of {right + wrong}");
+      Assert.That(right, Is.GreaterThan(0));
+    }
+
+    [Test]
+    public async Task StartingWithAnotherContextNeverGivesTheLastOnesValues([Values] ConnectionMode mode, [Values] bool fails)
+    {
+      var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      Server.Handler = async r =>
+      {
+        if (r.Header("x-featurehub") == "userkey=orm")
+        {
+          if (!fails) await release.Task;
+          else
+          {
+            await r.Answer(503);
+            return;
+          }
+        }
+
+        if (mode != ConnectionMode.Streaming)
+        {
+          await Echo(r);
+          return;
+        }
+
+        await r.OpenStream();
+        await r.Event("features", $"[{Feature(value: $"\"{r.Header("x-featurehub")}\"")}]");
+        await r.Hold();
+      };
+      var interval = TimeSpan.FromMinutes(1);
+      var config = Config(ServerKey);
+      if (mode == ConnectionMode.ActivePolling) config.UseActivePolling(interval);
+      if (mode == ConnectionMode.PassivePolling) config.UsePassivePolling(interval);
+      await config.NewContext().UserKey("ling").Build();
+      await Eventually(() => config.Repository["pastry"].StringValue == "userkey=ling");
+
+      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(100)});
+      async Task<string> Read()
+      {
+        var read = await provider.ResolveStringValueAsync("pastry", "x", Context("orm"));
+        return $"{read.Value} {read.ErrorType}";
+      }
+
+      var starting = provider.InitializeAsync(Context("orm"));
+      Assert.That(await Read(), Is.EqualTo("x ProviderNotReady"));
+      Assert.ThrowsAsync<GeneralException>(() => starting);
+      Assert.That(await Read(), Is.EqualTo("x ProviderNotReady"));
+      if (fails) return;
+
+      var reading = Read();
+      release.SetResult(true);
+      Assert.That(await reading, Is.EqualTo("userkey=orm None"));
     }
 
     [Test]

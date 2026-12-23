@@ -40,6 +40,7 @@ namespace FeatureHubSDK
     private Task _firstRequest = Task.CompletedTask;
     private Task _contextRequest = Task.CompletedTask;
     private bool _contextFetched;
+    private bool _contextAsked; // a request for the context has finished, whether or not it worked
     private string _header;
     private string _etag;
     private string _etagRequest;
@@ -157,7 +158,7 @@ namespace FeatureHubSDK
 
         if (_start == null)
         {
-          _firstRequest = Task.Run(() => Request(false));
+          _firstRequest = Task.Run(() => Request(true));
           _start = Start(_firstRequest);
           return _start;
         }
@@ -200,7 +201,7 @@ namespace FeatureHubSDK
 
         if (wait <= TimeSpan.Zero)
         {
-          await Request(true).ConfigureAwait(false);
+          await Request(false).ConfigureAwait(false);
           continue;
         }
 
@@ -233,7 +234,7 @@ namespace FeatureHubSDK
                              _start != null && _firstRequest.IsCompleted && !_contextFetched))
         {
           _header = header;
-          _contextFetched = false;
+          _contextFetched = _contextAsked = false;
           // even if this context comes back, its features have to be sent again
           _etag = _etagRequest = null;
           _context.Cancel(); // what is being fetched is no longer wanted
@@ -256,7 +257,9 @@ namespace FeatureHubSDK
     /// <summary>
     /// Makes a request, after any already being made. Never fails: errors are logged, and the next poll tries again.
     /// </summary>
-    private async Task Request(bool forced, bool evenIfClosed = false)
+    /// <param name="initial">it is the first for this context, so is not needed if another has asked by the time it
+    /// can run. Otherwise it is not needed until the interval has passed</param>
+    private async Task Request(bool initial, bool evenIfClosed = false)
     {
       await _requests.WaitAsync().ConfigureAwait(false);
       try
@@ -267,12 +270,14 @@ namespace FeatureHubSDK
         lock (_lock)
         {
           started = _clock.Elapsed;
-          if (Finished || _closedForGood || _closed && !evenIfClosed || !forced && started < _nextAllowed) return;
+          if (Finished || _closedForGood || _closed && !evenIfClosed) return;
+          if (initial ? _contextAsked : started < _nextAllowed) return;
           header = _header ?? "";
           context = _context.Token;
         }
 
         var succeeded = false;
+        var abandoned = false;
         try
         {
           using (var cancel = CancellationTokenSource.CreateLinkedTokenSource(context,
@@ -286,7 +291,7 @@ namespace FeatureHubSDK
         }
         catch (Exception e)
         {
-          var abandoned = context.IsCancellationRequested || _closing.IsCancellationRequested && !evenIfClosed;
+          abandoned = context.IsCancellationRequested || _closing.IsCancellationRequested && !evenIfClosed;
           if (!abandoned)
           {
             Log.Warn(this,
@@ -298,8 +303,9 @@ namespace FeatureHubSDK
         {
           _lastFinished = _clock.Elapsed;
           // after a failure, wait as long again before trying
-          if ((_header ?? "") == header)
+          if (context == _context.Token)
           {
+            _contextAsked |= !abandoned;
             _nextAllowed = (succeeded ? started : _lastFinished) + _interval;
             _contextFetched |= succeeded;
           }

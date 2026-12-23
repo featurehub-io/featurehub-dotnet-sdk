@@ -830,20 +830,24 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// Waits for the features of this context to arrive.
+    /// Waits for the features of this context to arrive, and gives the one with this key, or null if there is none. It
+    /// is taken as the context is checked, as another's features could arrive straight after.
     /// </summary>
-    internal async Task<ContextState> WaitForContext(string header, TimeSpan timeout, CancellationToken cancel)
+    internal async Task<(ContextState State, FeatureState Feature)> WaitForContext(string header, string key,
+      TimeSpan timeout, CancellationToken cancel)
     {
       var state = ContextState.Waiting;
+      FeatureState feature = null;
       await WaitUntil(() =>
       {
         state = _hasFeatures && _contextHeader == header && _featuresHeader == header &&
                 (_readyness == Readyness.Ready || StoppedForGood) ? ContextState.Held
           : StoppedForGood ? ContextState.Unavailable
           : ContextState.Waiting;
+        if (state == ContextState.Held && _features.TryGetValue(key, out var holder)) feature = holder.State;
         return state != ContextState.Waiting;
       }, timeout, cancel).ConfigureAwait(false);
-      return state;
+      return (state, feature);
     }
 
     /// <summary>
