@@ -210,6 +210,101 @@ namespace FeatureHubTest
     }
 
     [Test]
+    public async Task PollingAsksForEveryApiKeyAndHoldsEveryEnvironmentsFeatures([Values] bool active)
+    {
+      Server.Handler = r => r.Answer(200,
+        $"[{{\"id\":\"kwong\",\"features\":[{Feature()}]}},{{\"id\":\"isaan\",\"features\":[{Feature("title", "\"durian\"")}]}}," +
+        $"{{\"id\":\"uni\",\"features\":[{Feature("shop", "\"omu&co\"")}]}}]");
+      var config = Config();
+      config.SdkKeys.Add("isaan/orm*korn");
+      config.SdkKeys.Add("uni/fiona*juad");
+      var interval = TimeSpan.FromSeconds(60);
+      await (active ? config.UseActivePolling(interval) : config.UsePassivePolling(interval)).Init();
+
+      Assert.That(Server.Requests.Single().Url, Is.EqualTo(
+        "/features?apiKey=kwong%2Fling*orm&apiKey=isaan%2Form*korn&apiKey=uni%2Ffiona*juad&contextSha=0&sdk_version=2"));
+      var context = await config.NewContext().Build();
+      Assert.That(new[] {"pastry", "title", "shop"}.Select(k => context[k].StringValue),
+        Is.EqualTo(new[] {"tofu", "durian", "omu&co"}));
+    }
+
+    [Test]
+    public async Task TheHostsQueryStaysAfterThePathAndBeforeOurOwn([Values("/edge", "/edge/", "/edge/features/", "", "/")] string path)
+    {
+      Server.Handler = async r =>
+      {
+        if (r.Header("Accept") != "text/event-stream")
+        {
+          await r.Answer(200, r.Method == "PUT" ? "" : Environment());
+          return;
+        }
+
+        await r.OpenStream();
+        await r.Event("features", $"[{Feature()}]");
+        await r.Hold();
+      };
+      var host = Server.Url + path + "?apiKey=orm&tenant=omu%26co&sdk_version=1&contextSha=x&shop=a+b&xfeaturehub=y&z=a%20b%7e%7E%41%2d%2f%e0%b8%a3%27%2A&a=2";
+      const string kept = "tenant=omu%26co&shop=a+b&z=a%20b%7e%7E%41%2d%2f%e0%b8%a3%27%2A&a=2";
+      var root = path.StartsWith("/edge") ? "/edge" : "";
+      var options = new ConnectionOptions {Headers = {["X-Shop"] = "omu&co"}};
+
+      var polling = Track(new EdgeFeatureHubConfig(host, ClientKey) {Options = options});
+      await polling.UsePassivePolling(TimeSpan.FromSeconds(60)).Init();
+      await Track(new EdgeFeatureHubConfig(host, ClientKey) {Options = options}).UseStreaming().Init();
+      await new FeatureHubFeatureUpdater(polling).SetValue("char siu/1?", true);
+      await new FeatureHubFeatureUpdater(host, ClientKey, options).SetValue("ร้าน", true);
+
+      Assert.That(Server.Requests.Select(r => $"{r.Method} {r.Url}"), Is.EqualTo(new[]
+      {
+        $"GET {root}/features?{kept}&apiKey=kwong%2Fling*orm&contextSha=0&sdk_version=2",
+        $"GET {root}/features/kwong/ling*orm?{kept}&contextSha=0&sdk_version=2",
+        $"PUT {root}/features/kwong/ling*orm/char%20siu%2F1%3F?{kept}",
+        $"PUT {root}/features/kwong/ling*orm/%E0%B8%A3%E0%B9%89%E0%B8%B2%E0%B8%99?{kept}"
+      }));
+      Assert.That(Server.Requests.Select(r => r.Header("X-Shop")), Is.All.EqualTo("omu&co"));
+    }
+
+    // what is not a valid URL as it is still has to be made one
+    [TestCase("/edge?shop=ร้าน %7e", "/edge?shop=%E0%B8%A3%E0%B9%89%E0%B8%B2%E0%B8%99%20~")]
+    [TestCase("/edge?shop=%7e#orm", "/edge?shop=~")]
+    [TestCase("/edge?shop=%7e\r\nX-Shop: kwong", "/edge?shop=~%0D%0AX-Shop:%20kwong")]
+    [TestCase("/isaan/../edge?shop=%7e", "/edge?shop=~")]
+    [TestCase("/isaan/%2e%2e/edge?shop=%7e", "/edge?shop=~")]
+    [TestCase("/edge?shop=%7e%2f%zz", "/edge?shop=~%2f%25zz")]
+    [TestCase("/edge?shop=%7e\u212A", "/edge?shop=~%E2%84%AA")] // the Kelvin sign, a k if case is ignored
+    [TestCase("/edge?shop=%7e%2f", "/edge?shop=%7e%2f")]
+    public async Task AUrlThatIsNotValidIsStillCorrected(string target, string sent)
+    {
+      Server.Handler = r => r.Answer(200);
+      await SdkHttp.Polling.SendAsync(SdkHttp.Request(System.Net.Http.HttpMethod.Get, Server.Url + target));
+      Assert.That(Server.Requests.Single().Url, Is.EqualTo(sent));
+      Assert.That(Server.Requests.Single().Header("X-Shop"), Is.Null);
+    }
+
+    [Test]
+    public async Task OnlyAnAbsentDateIsTakenAsNow([Values("DATE", "DATETIME")] string type)
+    {
+      // any time since 2000 matches
+      var strategies = ",\"strategies\":[{\"id\":\"s1\",\"value\":\"durian\",\"attributes\":[{\"fieldName\":\"birthday\"," +
+        $"\"type\":\"{type}\",\"conditional\":\"GREATER\",\"values\":[\"2000-01-01{(type == "DATE" ? "" : "T00:00:00Z")}\"]}}]}}]";
+      Server.Handler = r => r.Answer(200, Environment(Feature(more: strategies)));
+      var config = Config().UsePassivePolling(TimeSpan.FromSeconds(60));
+      await config.Init();
+
+      var absent = await config.NewContext().UserKey("ling").Build();
+      var empty = await config.NewContext().UserKey("ling").Attrs("birthday", new List<string>()).Build();
+      Assert.That((absent["pastry"].StringValue, empty["pastry"].StringValue), Is.EqualTo(("durian", "tofu")));
+
+      var provider = new FeatureHubProvider(config);
+      await provider.InitializeAsync(OpenFeature.Model.EvaluationContext.Empty);
+      var emptyList = OpenFeature.Model.EvaluationContext.Builder().SetTargetingKey("orm")
+        .Set("birthday", new OpenFeature.Model.Value(new List<OpenFeature.Model.Value>())).Build();
+      Assert.That((await provider.ResolveStringValueAsync("pastry", "x", OpenFeature.Model.EvaluationContext.Empty)).Value,
+        Is.EqualTo("durian"));
+      Assert.That((await provider.ResolveStringValueAsync("pastry", "x", emptyList)).Value, Is.EqualTo("tofu"));
+    }
+
+    [Test]
     public async Task TheUpdaterSendsWhatEdgeExpects()
     {
       Server.Handler = r => r.Answer(200);

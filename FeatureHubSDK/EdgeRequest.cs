@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace FeatureHubSDK
@@ -76,6 +77,47 @@ namespace FeatureHubSDK
       new HttpClient(handler) {Timeout = Timeout.InfiniteTimeSpan};
 
     public static HttpRequestMessage Request(HttpMethod method, string url) =>
-      new HttpRequestMessage(method, new UriBuilder(url).Uri);
+      new HttpRequestMessage(method, AsWritten(url));
+
+    // everything from the host on, if it is already valid: it needs no encoding, and has no fragment
+    private static readonly Regex Written = new Regex(
+      @"^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]+(?<target>/(?:[A-Za-z0-9\-._~!$&'()*+,;=:@/?]|%[0-9A-Fa-f]{2})*)\z",
+      RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Uri decodes some of what need not have been encoded, such as %7E, but a cache keys on the URL as it was given.
+    /// Before .NET 6 that cannot be avoided.
+    /// </summary>
+    internal static Uri AsWritten(string url)
+    {
+      var uri = new UriBuilder(url).Uri;
+      var written = Written.Match(url);
+      if (!written.Success) return uri;
+
+      var target = written.Groups["target"].Value;
+      // it also resolves /../, which has to stay so
+      if (uri.PathAndQuery == target || target.Split('?')[0].Split('/').Any(IsDots)) return uri;
+
+      return VerbatimUri.Value?.Invoke(uri.GetLeftPart(UriPartial.Authority) + target) ?? uri;
+    }
+
+    private static bool IsDots(string segment)
+    {
+      var name = Uri.UnescapeDataString(segment);
+      return name == "." || name == "..";
+    }
+
+    // new Uri(url, new UriCreationOptions {DangerousDisablePathAndQueryCanonicalization = true}), or null without it
+    private static readonly Lazy<Func<string, Uri>> VerbatimUri = new Lazy<Func<string, Uri>>(() =>
+    {
+      var type = typeof(Uri).Assembly.GetType("System.UriCreationOptions");
+      var verbatim = type?.GetProperty("DangerousDisablePathAndQueryCanonicalization");
+      var constructor = type == null ? null : typeof(Uri).GetConstructor(new[] {typeof(string), type.MakeByRefType()});
+      if (verbatim == null || constructor == null) return null;
+
+      var options = Activator.CreateInstance(type);
+      verbatim.SetValue(options, true);
+      return url => (Uri) constructor.Invoke(new[] {url, options});
+    });
   }
 }
