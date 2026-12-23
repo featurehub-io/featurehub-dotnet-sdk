@@ -79,6 +79,29 @@ namespace FeatureHubTest
     [TestCase("IP_ADDRESS", "INCLUDES", "['10.0.0.0/24','192.168.0.0/16']", "192.168.0.0/24", true)]
     [TestCase("PLANET", "EQUALS", "['a']", "a", false)]
     [TestCase("STRING", "SOUNDS_LIKE", "['a']", "a", false)]
+    // regex_vectors: \p, \P and \k
+    [TestCase("STRING", "REGEX", "['^\\\\p{L}$']", "p{L}", true)]
+    [TestCase("STRING", "REGEX", "['^\\\\p{L}$']", "o", false)]
+    [TestCase("STRING", "REGEX", "['^\\\\pL$']", "pL", true)]
+    [TestCase("STRING", "REGEX", "['^\\\\p{2}$']", "pp", true)]
+    [TestCase("STRING", "REGEX", "['^[\\\\p{L}]$']", "L", true)]
+    [TestCase("STRING", "REGEX", "['^[\\\\p{L}]$']", "o", false)]
+    [TestCase("STRING", "REGEX", "['^\\\\P{L}$']", "P{L}", true)]
+    [TestCase("STRING", "REGEX", "['^\\\\P{L}$']", "1", false)]
+    [TestCase("STRING", "REGEX", "['^\\\\k$']", "k", true)]
+    [TestCase("STRING", "REGEX", "['^\\\\k<a>$']", "k<a>", true)]
+    // with a group that has a name it is a reference, as in JavaScript. These are not from the specification
+    [TestCase("STRING", "REGEX", "['^(?<a>orm|ling)\\\\k<a>$']", "ormorm", true)]
+    [TestCase("STRING", "REGEX", "['^(?<a>orm|ling)\\\\k<a>$']", "ormling", false)]
+    [TestCase("STRING", "REGEX", "['^\\\\(?<a>\\\\k$']", "<a>k", true)]
+    [TestCase("STRING", "REGEX", "['^[(?<a>]\\\\k$']", "ak", true)]
+    [TestCase("STRING", "REGEX", "['(?<=orm)\\\\k$']", "ormk", true)]
+    // unicode_vectors
+    [TestCase("STRING", "EQUALS", "['\u00e9']", "e\u0301", false)]
+    [TestCase("STRING", "NOT_EQUALS", "['\u00e9']", "e\u0301", true)]
+    [TestCase("STRING", "ENDS_WITH", "['\u00e9']", "cafe\u0301", false)]
+    [TestCase("STRING", "STARTS_WITH", "['e']", "e\u0301", true)]
+    [TestCase("STRING", "INCLUDES", "['\u0301']", "e\u0301", true)]
     public void Matcher(string type, string conditional, string values, object supplied, bool expected)
     {
       var feature = State("f", 1, strategies:

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Net.Http;
 using System.Text.RegularExpressions;
 
@@ -127,7 +128,8 @@ namespace FeatureHubSDK
     public IDictionary<string, string> Headers { get; set; } = new Dictionary<string, string>();
 
     /// <summary>
-    /// Your own client, to use a proxy for example. You dispose of it.
+    /// Your own client, to use a proxy for example. You dispose of it. Do not give it x-featurehub, If-None-Match or
+    /// Last-Event-ID as default headers: they would be sent whenever the SDK has no value of its own to send.
     /// </summary>
     public HttpClient HttpClient { get; set; }
 
@@ -154,6 +156,19 @@ namespace FeatureHubSDK
 
     private static readonly HashSet<string> ProtocolHeaders =
       new HashSet<string>(StringComparer.OrdinalIgnoreCase) {"x-featurehub", "if-none-match", "last-event-id"};
+
+    /// <summary>
+    /// The SDK's own headers replace an HttpClient's defaults, but nothing can stop it sending those when there are none.
+    /// </summary>
+    internal void CheckHttpClient()
+    {
+      var defaults = HttpClient?.DefaultRequestHeaders;
+      if (defaults != null && ProtocolHeaders.Any(defaults.Contains))
+      {
+        Log.Warn(this,
+          "featurehub: remove x-featurehub, If-None-Match and Last-Event-ID from your HttpClient's default headers: they are the SDK's own, and can stop features arriving");
+      }
+    }
 
     internal void AddHeaders(HttpRequestMessage request, bool protectProtocol = true)
     {

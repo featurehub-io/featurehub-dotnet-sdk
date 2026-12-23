@@ -501,13 +501,15 @@ namespace FeatureHubTest
     [Test]
     public async Task ASlowContextIsNotReadyThenItsOwnAndIsAskedForOnce()
     {
+      var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
       Server.Handler = async r =>
       {
-        if (r.Header("x-featurehub") == "userkey=orm") await Task.Delay(350);
+        if (r.Header("x-featurehub") == "userkey=orm") await release.Task;
         await Echo(r);
       };
-      await Provide(Polling(ServerKey), 200);
+      await Provide(Polling(ServerKey), 1000);
       Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x", Context("orm"))), Is.EqualTo("x ERROR - ProviderNotReady"));
+      release.SetResult(true);
       Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x", Context("orm"))), Is.EqualTo("userkey=orm STATIC -"));
       Assert.That(Server.Requests.Count(r => r.Header("x-featurehub") == "userkey=orm"), Is.EqualTo(1));
     }

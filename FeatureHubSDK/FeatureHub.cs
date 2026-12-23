@@ -89,8 +89,9 @@ namespace FeatureHubSDK
     IFeature WithContext(IClientContext context);
 
     /// <summary>
-    /// Triggered when the feature's own value (before any rollout strategies), or its lock, changes. The feature given
-    /// to the handler has no context.
+    /// Triggered when the feature's own value (before any rollout strategies), its rollout strategies or its lock
+    /// change. The feature given to the handler has no context. A feature that is renamed has no value under its old key:
+    /// handlers stay with the key they were added for.
     /// </summary>
     event EventHandler<IFeature> FeatureUpdateHandler;
   }
@@ -469,7 +470,8 @@ namespace FeatureHubSDK
 
     /// <param name="forContext">the context header the features were fetched for, if the source sends one: features
     /// for a context that has since changed are ignored</param>
-    internal void UpdateFeatures(IEnumerable<FeatureState> features, string source, string forContext) =>
+    /// <returns>false if they were ignored</returns>
+    internal bool UpdateFeatures(IEnumerable<FeatureState> features, string source, string forContext) =>
       Replace(features, source, () => IsCurrent(forContext),
         (source ?? FeatureSources.Edge) == FeatureSources.Edge ? Replaces.OtherFeatures : Replaces.OlderVersions);
 
@@ -483,12 +485,8 @@ namespace FeatureHubSDK
     /// Replaces all the features held with stored ones, unless FeatureHub has sent something the store has not seen.
     /// </summary>
     /// <param name="seen">how many updates from FeatureHub there have been, as far as the store knows</param>
-    internal bool LoadStored(IEnumerable<FeatureState> features, string source, long seen)
-    {
-      var current = false;
-      Replace(features, source, () => current = _featureHubUpdates == seen, Replaces.OlderVersions);
-      return current;
-    }
+    internal bool LoadStored(IEnumerable<FeatureState> features, string source, long seen) =>
+      Replace(features, source, () => _featureHubUpdates == seen, Replaces.OlderVersions);
 
     /// <summary>
     /// What a feature replaces, of those held with its key.
@@ -504,19 +502,21 @@ namespace FeatureHubSDK
       Everything
     }
 
-    private void Replace(IEnumerable<FeatureState> features, string source, Func<bool> isCurrent, Replaces replaces)
+    /// <returns>false if they were ignored</returns>
+    private bool Replace(IEnumerable<FeatureState> features, string source, Func<bool> isCurrent, Replaces replaces)
     {
       if (features == null)
       {
         Log.Error(this, "featurehub: ignoring features that are not a list");
-        return;
+        return false;
       }
 
       var states = features.Where(f => f?.Key != null && f.Type != 0).ToList();
 
+      var used = false;
       Change(() =>
       {
-        if (!isCurrent()) return;
+        if (!(used = isCurrent())) return;
 
         var changes = new Changes();
         // Several environments can have the same key: the highest version is used, then the last. A store is for one,
@@ -531,14 +531,12 @@ namespace FeatureHubSDK
           }
         }
 
-        foreach (var feature in byKey.Values)
-        {
-          Apply(feature, changes, replaces);
-        }
+        var ignored = Apply(byKey.Values, changes, replaces);
 
         foreach (var held in _features)
         {
-          if (held.Value.State != null && !byKey.ContainsKey(held.Key))
+          // one that is here under another key, from before it was renamed, is not left out
+          if (held.Value.State != null && !byKey.ContainsKey(held.Key) && !ignored.Contains(held.Value.State.Id))
           {
             Remove(held.Value, changes);
           }
@@ -565,6 +563,7 @@ namespace FeatureHubSDK
         Tell(changes, first);
         Publish(FeatureUpdateKind.FeaturesReceived, states, source);
       });
+      return used;
     }
 
     /// <summary>
@@ -573,23 +572,26 @@ namespace FeatureHubSDK
     public void UpdateFeature(FeatureState feature, string source = FeatureSources.Edge) =>
       UpdateFeature(feature, source, null);
 
-    internal void UpdateFeature(FeatureState feature, string source, string forContext)
+    /// <returns>false if it was ignored</returns>
+    internal bool UpdateFeature(FeatureState feature, string source, string forContext)
     {
       if (feature?.Key == null || feature.Type == 0)
       {
         Log.Error(this, "featurehub: ignoring a feature with no key or type");
-        return;
+        return false;
       }
 
+      var used = false;
       Change(() =>
       {
-        if (!IsCurrent(forContext)) return;
+        if (!(used = IsCurrent(forContext))) return;
 
         var changes = new Changes();
-        Apply(feature, changes, Replaces.OlderVersions);
+        Apply(new[] {feature}, changes, Replaces.OlderVersions);
         Tell(changes, !_hasFeatures);
         Publish(FeatureUpdateKind.FeatureReceived, new[] {feature}, source);
       });
+      return used;
     }
 
     /// <summary>
@@ -598,32 +600,34 @@ namespace FeatureHubSDK
     public void DeleteFeature(FeatureState feature, string source = FeatureSources.Edge) =>
       DeleteFeature(feature, source, null);
 
-    internal void DeleteFeature(FeatureState feature, string source, string forContext)
+    /// <returns>false if it was ignored</returns>
+    internal bool DeleteFeature(FeatureState feature, string source, string forContext)
     {
-      if (feature == null) return;
+      if (feature == null) return false;
 
+      var used = false;
       Change(() =>
       {
-        if (!IsCurrent(forContext)) return;
+        if (!(used = IsCurrent(forContext))) return;
 
-        FeatureStateBaseHolder holder = null;
-        if (!string.IsNullOrEmpty(feature.Id))
-        {
-          holder = _features.Values.FirstOrDefault(h => h.State?.Id == feature.Id);
-        }
+        // whatever its key is now, as it may have been renamed
+        var holders = string.IsNullOrEmpty(feature.Id)
+          ? new List<FeatureStateBaseHolder>()
+          : _features.Values.Where(h => h.State?.Id == feature.Id).ToList();
 
         // the same key with another id was made again since, and a late delete of the old one is not for it
-        if (holder == null && feature.Key != null && _features.TryGetValue(feature.Key, out var sameKey) &&
-            (string.IsNullOrEmpty(feature.Id) || string.IsNullOrEmpty(sameKey.State?.Id)))
+        if (holders.Count == 0 && feature.Key != null && _features.TryGetValue(feature.Key, out var sameKey) &&
+            sameKey.State != null && (string.IsNullOrEmpty(feature.Id) || string.IsNullOrEmpty(sameKey.State.Id)))
         {
-          holder = sameKey;
+          holders.Add(sameKey);
         }
 
         var changes = new Changes();
-        if (holder?.State != null) Remove(holder, changes);
+        foreach (var holder in holders) Remove(holder, changes);
         Tell(changes, !_hasFeatures);
         Publish(FeatureUpdateKind.FeatureDeleted, new[] {feature}, source);
       });
+      return used;
     }
 
     private sealed class Changes
@@ -639,20 +643,97 @@ namespace FeatureHubSDK
       return _contextHeader == forContext;
     }
 
-    // a server-evaluated feature changes its value with the context, and not its version
-    private void Apply(FeatureState feature, Changes changes, Replaces replaces)
+    /// <summary>
+    /// As IsCurrent, for what does not bring features, so does not decide whose they are.
+    /// </summary>
+    private bool IsNotSuperseded(string forContext) =>
+      forContext == null || _contextHeader == null || _contextHeader == forContext;
+
+    private sealed class Incoming
     {
-      var holder = Holder(feature.Key);
+      public FeatureState Feature;
+      public FeatureStateBaseHolder Holder;
+
+      /// <summary>
+      /// What holds this feature under another key, which it had until it was renamed. Null if nothing does.
+      /// </summary>
+      public FeatureStateBaseHolder From;
+    }
+
+    /// <summary>
+    /// Adds or replaces features, each with a different key. A feature is its id: one held under another key has been
+    /// renamed, and moves.
+    /// </summary>
+    /// <returns>the ids of those that are older than what is held, so are not used</returns>
+    private HashSet<string> Apply(IEnumerable<FeatureState> features, Changes changes, Replaces replaces)
+    {
+      var held = new Dictionary<string, FeatureStateBaseHolder>();
+      foreach (var holder in _features.Values)
+      {
+        if (!string.IsNullOrEmpty(holder.State?.Id)) held[holder.State.Id] = holder;
+      }
+
+      var incoming = features.Select(feature =>
+      {
+        var holder = Holder(feature.Key);
+        FeatureStateBaseHolder from = null;
+        if (!string.IsNullOrEmpty(feature.Id) && holder.State?.Id != feature.Id) held.TryGetValue(feature.Id, out from);
+        return new Incoming {Feature = feature, Holder = holder, From = from};
+      }).ToList();
+
+      // one that stays where it is can be what another cannot replace
+      var ignored = new HashSet<string>();
+      List<Incoming> older;
+      do
+      {
+        var leaving = new HashSet<FeatureStateBaseHolder>(incoming.Where(i => i.From != null).Select(i => i.From));
+        older = incoming.Where(i => IsOlder(i, leaving, replaces)).ToList();
+        foreach (var one in older)
+        {
+          incoming.Remove(one);
+          if (one.From != null) ignored.Add(one.Feature.Id);
+        }
+      } while (older.Count > 0);
+
+      var keys = new HashSet<string>(incoming.Select(i => i.Feature.Key));
+      foreach (var one in incoming)
+      {
+        Apply(one.Holder, one.Feature, changes);
+      }
+
+      foreach (var from in incoming.Select(i => i.From).Where(f => f?.State != null && !keys.Contains(f.State.Key)))
+      {
+        Remove(from, changes);
+      }
+
+      return ignored;
+    }
+
+    private static bool IsOlder(Incoming one, ICollection<FeatureStateBaseHolder> leaving, Replaces replaces)
+    {
+      if (replaces == Replaces.Everything) return false;
+
+      var feature = one.Feature;
+      if (one.From != null)
+      {
+        if (replaces == Replaces.OtherFeatures) return false;
+        if (one.From.State.VarVersion > feature.VarVersion) return true;
+      }
+
+      var held = one.Holder.State;
+      if (held == null || held.VarVersion <= feature.VarVersion) return false;
+
+      var isOther = held.Id != null && feature.Id != null && held.Id != feature.Id;
+      return !isOther || replaces != Replaces.OtherFeatures && !leaving.Contains(one.Holder);
+    }
+
+    // a server-evaluated feature changes its value with the context, and not its version
+    private void Apply(FeatureStateBaseHolder holder, FeatureState feature, Changes changes)
+    {
       var held = holder.State;
-
-      var newer = held?.VarVersion > feature.VarVersion && replaces != Replaces.Everything &&
-                  !(replaces == Replaces.OtherFeatures && held.Id != null && feature.Id != null &&
-                    held.Id != feature.Id);
-
-      if (newer) return;
-
       var sameFeature = held != null && held.VarVersion == feature.VarVersion && held.Id == feature.Id &&
-                        held.Type == feature.Type && (held.L == true) == (feature.L == true);
+                        held.Type == feature.Type && (held.L == true) == (feature.L == true) &&
+                        SameStrategies(held.Strategies, feature.Strategies);
       var sameValue = held != null && SameValue(held.Value, feature.Value) && held.V == feature.V;
       if (sameFeature && sameValue) return;
 
@@ -674,7 +755,10 @@ namespace FeatureHubSDK
       var held = holder.State;
       holder.State = feature;
 
-      if (!SameValue(held?.Value, feature?.Value) || (held?.L == true) != (feature?.L == true))
+      // strategies can give another value, as can a percentage of them when only the id changes
+      if (!SameValue(held?.Value, feature?.Value) || (held?.L == true) != (feature?.L == true) ||
+          !SameStrategies(held?.Strategies, feature?.Strategies) ||
+          held?.Id != feature?.Id && feature?.Strategies?.Count > 0)
       {
         _events.Enqueue(holder.TriggerUpdate);
       }
@@ -696,33 +780,65 @@ namespace FeatureHubSDK
     private static bool SameValue(object a, object b) => Equals(a, b) ||
       JsConvert.IsNumber(a) && JsConvert.IsNumber(b) && Equals(JsConvert.StrictNumber(a), JsConvert.StrictNumber(b));
 
+    private static bool SameList<T>(IReadOnlyList<T> a, IReadOnlyList<T> b, Func<T, T, bool> same)
+    {
+      var count = a?.Count ?? 0;
+      if (count != (b?.Count ?? 0)) return false;
+      for (var i = 0; i < count; i++)
+      {
+        if (!same(a[i], b[i])) return false;
+      }
+
+      return true;
+    }
+
+    private static bool SameStrategies(IReadOnlyList<FeatureRolloutStrategy> a, IReadOnlyList<FeatureRolloutStrategy> b) =>
+      ReferenceEquals(a, b) || SameList(a, b, (x, y) => x.Id == y.Id &&
+        x.Percentage.GetValueOrDefault() == y.Percentage.GetValueOrDefault() && SameValue(x.Value, y.Value) &&
+        SameList(x.PercentageAttributes, y.PercentageAttributes, (p, q) => p == q) &&
+        SameList(x.Attributes, y.Attributes, (p, q) => p.Conditional == q.Conditional && p.Type == q.Type &&
+          p.FieldName == q.FieldName && SameList(p.Values, q.Values, SameValue)));
+
     public void Notify(SSEResultState state, string data) => Notify(state, data, null);
 
-    /// <returns>false if the data could not be used</returns>
+    /// <returns>false if the data could not be used, or was for a context that has since changed</returns>
     internal bool Notify(SSEResultState state, string data, string forContext)
     {
       switch (state)
       {
         case SSEResultState.Failure:
-          Change(() =>
-          {
-            if (_connectionFailed) return;
-            _connectionFailed = true;
-
-            if (!_hasFeatures) SetReadyness(Readyness.Failed);
-            else if (_readyness == Readyness.Ready) SetReadyness(Readyness.Stale);
-
-            Broadcast(ConnectionEvent.ConnectionFailed);
-          });
-          return true;
+          return Fail(forContext, null);
         case SSEResultState.Features:
         case SSEResultState.Feature:
         case SSEResultState.DeleteFeature:
           return data == null || NotifyFeatures(state, data, forContext);
         default:
           // bye: the connection is being made again, and the features held are still the latest
-          return true;
+          lock (_lock) return IsNotSuperseded(forContext);
       }
+    }
+
+    /// <summary>
+    /// The connection has permanently failed, unless it was for a context that has since changed.
+    /// </summary>
+    /// <param name="stopping">called if it has, before anyone is told, and before the context can change</param>
+    /// <returns>false if it was ignored</returns>
+    internal bool Fail(string forContext, Action stopping)
+    {
+      var used = false;
+      Change(() =>
+      {
+        if (!(used = IsNotSuperseded(forContext))) return;
+        stopping?.Invoke();
+        if (_connectionFailed) return;
+        _connectionFailed = true;
+
+        if (!_hasFeatures) SetReadyness(Readyness.Failed);
+        else if (_readyness == Readyness.Ready) SetReadyness(Readyness.Stale);
+
+        Broadcast(ConnectionEvent.ConnectionFailed);
+      });
+      return used;
     }
 
     private bool NotifyFeatures(SSEResultState state, string data, string forContext)
@@ -734,17 +850,12 @@ namespace FeatureHubSDK
         {
           case SSEResultState.Features:
             if (!(json is JArray features)) throw new FormatException("the features are not a list");
-            UpdateFeatures(FeatureStateJson.ReadValid(features), FeatureSources.Edge, forContext);
-            break;
+            return UpdateFeatures(FeatureStateJson.ReadValid(features), FeatureSources.Edge, forContext);
           case SSEResultState.Feature:
-            UpdateFeature(FeatureStateJson.Read(json), FeatureSources.Edge, forContext);
-            break;
+            return UpdateFeature(FeatureStateJson.Read(json), FeatureSources.Edge, forContext);
           default:
-            DeleteFeature(FeatureStateJson.ReadDeleted(json), FeatureSources.Edge, forContext);
-            break;
+            return DeleteFeature(FeatureStateJson.ReadDeleted(json), FeatureSources.Edge, forContext);
         }
-
-        return true;
       }
       catch (Exception e) when (e is JsonException || e is FormatException)
       {
@@ -756,10 +867,17 @@ namespace FeatureHubSDK
     /// <summary>
     /// The source says this environment will never change again, after its last features.
     /// </summary>
-    public void MarkEnvironmentStale()
+    public void MarkEnvironmentStale() => MarkEnvironmentStale(null, null);
+
+    /// <param name="stopping">as for Fail</param>
+    /// <returns>false if it was ignored, as it was for a context that has since changed</returns>
+    internal bool MarkEnvironmentStale(string forContext, Action stopping)
     {
+      var used = false;
       Change(() =>
       {
+        if (!(used = IsNotSuperseded(forContext))) return;
+        stopping?.Invoke();
         if (_environmentStale) return;
         _environmentStale = true;
         _events.Enqueue(() => Log.Warn(this,
@@ -768,6 +886,7 @@ namespace FeatureHubSDK
         if (_readyness == Readyness.Ready) SetReadyness(Readyness.Stale);
         Broadcast(ConnectionEvent.EnvironmentStale);
       });
+      return used;
     }
 
     #endregion

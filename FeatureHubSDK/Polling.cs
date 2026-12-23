@@ -222,6 +222,7 @@ namespace FeatureHubSDK
     /// </summary>
     public Task ContextChange(string header)
     {
+      if (SendsContext) (_repository as FeatureHubRepository)?.ContextChanging(header);
       var change = Change(header);
       return change.IsCompleted ? change : UntilNewest(change);
     }
@@ -367,9 +368,14 @@ namespace FeatureHubSDK
           }
           else if (IsRejection(status))
           {
-            Log.Error(this, $"featurehub: the server answered {status}: there is a problem with the API key or configuration, and it will not be asked again");
-            lock (_lock) _dead = true;
-            _repository.Notify(SSEResultState.Failure, null);
+            // for an earlier context it means nothing: the new one's request finds out for itself
+            if (Receiver(header).Fail(() =>
+            {
+              lock (_lock) _dead = true;
+            }))
+            {
+              Log.Error(this, $"featurehub: the server answered {status}: there is a problem with the API key or configuration, and it will not be asked again");
+            }
           }
           else
           {
@@ -388,19 +394,20 @@ namespace FeatureHubSDK
         _etag = response.Headers.TryGetValues("ETag", out var etags) ? etags.First() : body.Etag;
         _etagRequest = url;
         _interval = body.Interval ?? _configuredInterval;
-        _stale = _stale || stale;
       }
 
-      if (_repository is FeatureHubRepository repository)
+      var receiver = Receiver(header);
+      receiver.UpdateFeatures(body.Features);
+      if (stale)
       {
-        repository.UpdateFeatures(body.Features, FeatureSources.Edge, SendsContext ? header : null);
-        if (stale) repository.MarkEnvironmentStale();
-      }
-      else
-      {
-        _repository.UpdateFeatures(body.Features);
+        receiver.MarkEnvironmentStale(() =>
+        {
+          lock (_lock) _stale = true;
+        });
       }
     }
+
+    private FeatureReceiver Receiver(string header) => new FeatureReceiver(_repository, SendsContext ? header : null);
 
     public void Close()
     {
@@ -453,6 +460,7 @@ namespace FeatureHubSDK
     {
       _config = config;
       _host = EdgeHost.Of(config);
+      Options.CheckHttpClient();
       repositoryContext.ServerSideEvaluation = config.ServerEvaluation;
     }
 

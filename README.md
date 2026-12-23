@@ -161,6 +161,12 @@ config.Options = new ConnectionOptions
 ```
 
 Set these before you connect. An `HttpClient` used for streaming needs a `Timeout` longer than `StreamConnectTimeout`.
+Do not give your `HttpClient` default headers called `x-featurehub`, `If-None-Match` or `Last-Event-ID`. They are the SDK's own, and
+`HttpClient` would send yours whenever the SDK has none to send, which can stop features arriving.
+
+If you write your own connection (`IEdgeService`) and use a server-evaluated key, give what you receive to
+`repository.ForContext(header)`, with the header that `ContextChange` was given, rather than to the repository itself. Features that
+arrive after the context has changed again are then ignored, not taken for the new user's.
 
 ## Rollout strategies
 FeatureHub supports rollout strategies that are applied to individual feature values in a specific environment. This includes support of preset rules, e.g. per **_user key_**, **_country_**, **_device type_**, **_platform type_** as well as **_percentage splits_** rules and custom rules that you can create according to your application needs.
@@ -391,6 +397,8 @@ Check these:
 - The first wait to reconnect a stream is 3 seconds, not 10. `FEATUREHUB_BACKOFF_RESET_THRESHOLD` is no longer used: the
  wait is reset once FeatureHub has sent something.
 - A feature that is missing from a full set of features is removed.
+- A feature that is renamed moves to its new key, and has no value under the old one.
+- `FeatureUpdateHandler` is also called when only a feature's rollout strategies change.
 - Some rollout strategies match differently, to agree with FeatureHub and its other SDKs. The most likely to matter: a number can
  only be compared with the number conditions (not `STARTS_WITH`, `EXCLUDES` and so on), a value that is not valid for the
  rule's type never matches, and dates without a time zone are UTC.

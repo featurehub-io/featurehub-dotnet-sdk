@@ -15,7 +15,8 @@ namespace FeatureHubSDK
   {
     /// <summary>
     /// The features are now wanted for this context (its x-featurehub header, empty for none). Completes once they
-    /// have arrived, or never will.
+    /// have arrived, or never will. In a connection of your own, give the features to repository.ForContext(header), so
+    /// that any which arrive after the context has changed again are not taken for the new one's.
     /// </summary>
     Task ContextChange(string header);
     bool ClientEvaluation { get; }
@@ -111,6 +112,7 @@ namespace FeatureHubSDK
       }
 
       _http = _options.HttpClient ?? SdkHttp.Streaming;
+      _options.CheckHttpClient();
 
       // tell the repository about how evaluation works
       // this means features don't need to know about the IEdgeService
@@ -158,6 +160,7 @@ namespace FeatureHubSDK
     /// </summary>
     public Task ContextChange(string newHeader)
     {
+      if (_config.ServerEvaluation) (_repository as FeatureHubRepository)?.ContextChanging(newHeader);
       lock (_lock)
       {
         var change = Change(newHeader ?? "");
@@ -181,7 +184,6 @@ namespace FeatureHubSDK
 
     private Task Change(string newHeader)
     {
-
       lock (_lock)
       {
         if (_config.ServerEvaluation && newHeader != _header && !_closed && !_stopped)
@@ -233,6 +235,7 @@ namespace FeatureHubSDK
       private readonly string _header;
       private readonly TaskCompletionSource<bool> _arrived;
       private readonly CancellationToken _cancel;
+      private readonly FeatureReceiver _receiver;
 
       private string _lastEventId;
       private bool _missedAnEvent;
@@ -247,9 +250,8 @@ namespace FeatureHubSDK
         _header = header;
         _arrived = arrived;
         _cancel = cancel;
+        _receiver = new FeatureReceiver(owner._repository, owner._config.ServerEvaluation ? header : null);
       }
-
-      private string ForContext => _owner._config.ServerEvaluation ? _header : null;
 
       public async Task Run()
       {
@@ -262,19 +264,22 @@ namespace FeatureHubSDK
 
             if (end == End.Stale)
             {
-              Stop(() => (_owner._repository as FeatureHubRepository)?.MarkEnvironmentStale());
+              Stop(_receiver.MarkEnvironmentStale);
               return;
             }
 
             _failures = end == End.Clean ? 0 : _failures + 1;
             if (end == End.Permanent || _failures > _owner._policy.MaxAttempts)
             {
-              Log.Error(this, "featurehub: the stream has permanently failed, and will not be reconnected");
-              Stop(() => _owner._repository.Notify(SSEResultState.Failure, null));
+              if (Stop(_receiver.Fail))
+              {
+                Log.Error(this, "featurehub: the stream has permanently failed, and will not be reconnected");
+              }
+
               return;
             }
 
-            _owner._repository.Notify(SSEResultState.Bye, null);
+            _receiver.Notify(SSEResultState.Bye, null);
             var delay = _owner._policy.Delay(_failures, end == End.ServerError, _serverRetry);
             Log.Trace(this, $"featurehub: reconnecting in {delay.TotalMilliseconds}ms");
             await Task.Delay(delay, _cancel).ConfigureAwait(false);
@@ -287,20 +292,25 @@ namespace FeatureHubSDK
         catch (Exception e)
         {
           Log.Exception(this, "featurehub: the stream failed unexpectedly", e);
-          Stop(() => _owner._repository.Notify(SSEResultState.Failure, null));
+          Stop(_receiver.Fail);
         }
       }
 
-      private void Stop(Action notify)
+      /// <summary>
+      /// Nothing will connect again, unless the context has changed: the new one's stream finds out for itself.
+      /// </summary>
+      /// <returns>false if it has, or this is closed</returns>
+      private bool Stop(Func<Action, bool> notify)
       {
-        lock (_owner._lock)
-        {
-          if (_cancel.IsCancellationRequested) return;
-          _owner._stopped = true;
-        }
+        if (_cancel.IsCancellationRequested) return false;
 
-        notify();
+        if (!notify(() =>
+        {
+          lock (_owner._lock) _owner._stopped = true;
+        })) return false;
+
         _arrived.TrySetResult(true);
+        return true;
       }
 
       /// <summary>
@@ -476,15 +486,7 @@ namespace FeatureHubSDK
           valid = data != "";
           if (valid)
           {
-            if (_owner._repository is FeatureHubRepository repository)
-            {
-              valid = repository.Notify(state, data, ForContext);
-            }
-            else
-            {
-              _owner._repository.Notify(state, data);
-            }
-
+            valid = _receiver.Notify(state, data);
             if (state == SSEResultState.Features && valid) _arrived.TrySetResult(true);
           }
         }

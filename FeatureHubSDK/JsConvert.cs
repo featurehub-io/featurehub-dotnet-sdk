@@ -232,6 +232,7 @@ namespace FeatureHubSDK
     internal static string Translate(string pattern)
     {
       var result = new StringBuilder(pattern.Length + 16);
+      var hasNames = HasNamedGroups(pattern);
 
       for (var i = 0; i < pattern.Length; i++)
       {
@@ -239,7 +240,11 @@ namespace FeatureHubSDK
 
         if (c == '\\' && i + 1 < pattern.Length)
         {
-          Escape(result, pattern[++i]);
+          var escaped = pattern[++i];
+          if (escaped != 'k') Escape(result, escaped);
+          else if (!hasNames) result.Append('k'); // it only means something where a group has a name
+          else if (i + 2 < pattern.Length && pattern[i + 1] == '<' && IsNameStart(pattern[i + 2])) result.Append("\\k");
+          else throw new ArgumentException("a reference to a group has no name");
         }
         else if (c == '[')
         {
@@ -279,13 +284,30 @@ namespace FeatureHubSDK
       return result.ToString();
     }
 
+    private static bool HasNamedGroups(string pattern)
+    {
+      var inClass = false;
+      for (var i = 0; i < pattern.Length; i++)
+      {
+        var c = pattern[i];
+        if (c == '\\') i++;
+        else if (inClass) inClass = c != ']';
+        else if (c == '[') inClass = true;
+        else if (string.CompareOrdinal(pattern, i, "(?<", 0, 3) == 0 && i + 3 < pattern.Length && IsNameStart(pattern[i + 3])) return true;
+      }
+
+      return false;
+    }
+
+    private static bool IsNameStart(char c) => c == '_' || char.IsLetter(c);
+
     private static bool IsJsGroup(string pattern, int at)
     {
       if (at >= pattern.Length) return false;
       if (":=!".IndexOf(pattern[at]) >= 0) return true;
       // (?<=, (?<! and (?<name>, but not .NET's balancing groups or numbered names
       return pattern[at] == '<' && at + 1 < pattern.Length &&
-             (pattern[at + 1] == '=' || pattern[at + 1] == '!' || pattern[at + 1] == '_' || char.IsLetter(pattern[at + 1]));
+             (pattern[at + 1] == '=' || pattern[at + 1] == '!' || IsNameStart(pattern[at + 1]));
     }
 
     /// <summary>
@@ -416,7 +438,7 @@ namespace FeatureHubSDK
           // a letter with no meaning in JavaScript is itself, where .NET gives some a meaning (\A, \z, \G) or fails, as
           // it does for _ and other languages' letters
           var literal = (escaped >= 'a' && escaped <= 'z' || escaped >= 'A' && escaped <= 'Z') &&
-                        "bfnrtvxuck".IndexOf(escaped) < 0 || escaped == '_' || escaped > 127;
+                        "bfnrtvxuc".IndexOf(escaped) < 0 || escaped == '_' || escaped > 127;
           if (!literal) result.Append('\\');
           result.Append(escaped);
           break;
