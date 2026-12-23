@@ -506,6 +506,35 @@ namespace FeatureHubTest
       await store.Close();
     }
 
+    // redis-refresh-keeps-renames and memcache-refresh-keeps-renames
+    [Test]
+    public async Task ARefreshKeepsARename([Values] bool isCache, [Values] bool alone)
+    {
+      string Keys(IEnumerable<FeatureState> features) =>
+        string.Join(" ", features.Select(f => $"{f.Key}:{f.VarVersion}").OrderBy(f => f, StringComparer.Ordinal));
+
+      FeatureState[] Set(string key, int other) =>
+        new[] {SpecVectorsTest.State("ling", 1, key, "tofu"), SpecVectorsTest.State("orm", other)};
+
+      _server.Set(FeatureSetJson.Write(Set("old", 1)));
+      var store = new Store(_server, isCache);
+      await Attach(store);
+      _repository.UpdateFeatures(Set(alone ? "old" : "new", 1));
+      if (alone) _repository.UpdateFeature(Set("new", 1)[0]);
+      await Refreshed(store);
+
+      _server.Set(FeatureSetJson.Write(Set("old", 2)));
+      await Refreshed(store);
+      Assert.That(Keys(_repository.HeldFeatures()), Is.EqualTo("new:1 orm:2"));
+
+      // the server loses everything, and is given back what FeatureHub sent
+      _server.Set(null);
+      _repository.UpdateFeature(SpecVectorsTest.State("orm", 3));
+      await ServerTest.Eventually(() => _server.Item != null);
+      Assert.That(Keys(FeatureSetJson.Read(_server.Item)), Is.EqualTo("new:1 orm:3"));
+      await store.Close();
+    }
+
     [Test]
     public async Task NewerStoredFeaturesArriveWhenFeatureHubAnswersFirstWithOlder([Values] bool isCache)
     {

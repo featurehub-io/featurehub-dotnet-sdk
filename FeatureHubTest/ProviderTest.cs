@@ -417,7 +417,8 @@ namespace FeatureHubTest
       void Arrive(string user)
       {
         repository.ContextChanging("userkey=" + user);
-        repository.Notify(SSEResultState.Features, $"[{Feature(value: $"\"userkey={user}\"")}]", "userkey=" + user);
+        repository.ForContext("userkey=" + user)
+          .Notify(SSEResultState.Features, $"[{Feature(value: $"\"userkey={user}\"")}]");
       }
 
       Arrive("ling");

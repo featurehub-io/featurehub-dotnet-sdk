@@ -239,9 +239,13 @@ namespace FeatureHubSDK
     private bool _hasFeatures;
     private bool _connectionFailed;
     private bool _environmentStale;
-    private string _contextHeader;
-    private string _featuresHeader;
+    // The context features are wanted for. It is only decided once ContextChanging, or features, say so: until then it is
+    // what the first connection asked for.
+    private volatile ContextOf _context;
+    private bool _contextDecided;
+    private ContextOf _featuresContext; // whose features are held
     private long _featureHubUpdates;
+    private bool _featureHubHasSentAll;
     private TaskCompletionSource<bool> _stateChanged = NewSignal();
 
     public override event EventHandler<Readyness> ReadynessHandler;
@@ -429,7 +433,7 @@ namespace FeatureHubSDK
 
     private void Publish(FeatureUpdateKind kind, IReadOnlyList<FeatureState> features, string source)
     {
-      if ((source ?? FeatureSources.Edge) == FeatureSources.Edge) _featureHubUpdates++;
+      if (IsFeatureHub(source)) _featureHubUpdates++;
 
       var update = new FeatureUpdate(kind, features, source ?? FeatureSources.Edge);
       foreach (var listener in _updateListeners.ToArray())
@@ -468,12 +472,14 @@ namespace FeatureHubSDK
     public void UpdateFeatures(IEnumerable<FeatureState> features, string source) =>
       UpdateFeatures(features, source, null);
 
-    /// <param name="forContext">the context header the features were fetched for, if the source sends one: features
-    /// for a context that has since changed are ignored</param>
+    /// <param name="forContext">the context the features were fetched for, if the source is sent it: features for one
+    /// that has since changed are ignored</param>
     /// <returns>false if they were ignored</returns>
-    internal bool UpdateFeatures(IEnumerable<FeatureState> features, string source, string forContext) =>
+    internal bool UpdateFeatures(IEnumerable<FeatureState> features, string source, ContextOf forContext) =>
       Replace(features, source, () => IsCurrent(forContext),
-        (source ?? FeatureSources.Edge) == FeatureSources.Edge ? Replaces.OtherFeatures : Replaces.OlderVersions);
+        IsFeatureHub(source) ? Replaces.OtherFeatures : Replaces.OlderVersions);
+
+    private static bool IsFeatureHub(string source) => (source ?? FeatureSources.Edge) == FeatureSources.Edge;
 
     /// <summary>
     /// Replaces all the features held with these, whatever their versions, as nothing else is a source of them.
@@ -519,6 +525,8 @@ namespace FeatureHubSDK
         if (!(used = isCurrent())) return;
 
         var changes = new Changes();
+        // Those held are the last user's: whatever their versions, the first set for a new one replaces them all
+        var isNewContext = _hasFeatures && _featuresContext != ContextWanted;
         // Several environments can have the same key: the highest version is used, then the last. A store is for one,
         // and adds to the end, so its last is the one made again.
         var byKey = new Dictionary<string, FeatureState>();
@@ -531,7 +539,7 @@ namespace FeatureHubSDK
           }
         }
 
-        var ignored = Apply(byKey.Values, changes, replaces);
+        var ignored = Apply(byKey.Values, changes, isNewContext ? Replaces.Everything : replaces, source);
 
         foreach (var held in _features)
         {
@@ -544,7 +552,8 @@ namespace FeatureHubSDK
 
         var first = !_hasFeatures;
         _hasFeatures = true;
-        _featuresHeader = _contextHeader;
+        _featureHubHasSentAll |= IsFeatureHub(source);
+        _featuresContext = ContextWanted;
 
         // Failed is final, and nothing brings the features up to date once the connection has stopped
         if (_readyness != Readyness.Failed)
@@ -573,7 +582,7 @@ namespace FeatureHubSDK
       UpdateFeature(feature, source, null);
 
     /// <returns>false if it was ignored</returns>
-    internal bool UpdateFeature(FeatureState feature, string source, string forContext)
+    internal bool UpdateFeature(FeatureState feature, string source, ContextOf forContext)
     {
       if (feature?.Key == null || feature.Type == 0)
       {
@@ -587,7 +596,7 @@ namespace FeatureHubSDK
         if (!(used = IsCurrent(forContext))) return;
 
         var changes = new Changes();
-        Apply(new[] {feature}, changes, Replaces.OlderVersions);
+        Apply(new[] {feature}, changes, Replaces.OlderVersions, source);
         Tell(changes, !_hasFeatures);
         Publish(FeatureUpdateKind.FeatureReceived, new[] {feature}, source);
       });
@@ -601,7 +610,7 @@ namespace FeatureHubSDK
       DeleteFeature(feature, source, null);
 
     /// <returns>false if it was ignored</returns>
-    internal bool DeleteFeature(FeatureState feature, string source, string forContext)
+    internal bool DeleteFeature(FeatureState feature, string source, ContextOf forContext)
     {
       if (feature == null) return false;
 
@@ -636,18 +645,43 @@ namespace FeatureHubSDK
       public readonly HashSet<string> Keys = new HashSet<string>();
     }
 
-    private bool IsCurrent(string forContext)
+    /// <summary>
+    /// A change of context. Each counts on its own, so after a change and back again there are two for the same header:
+    /// compare the objects to tell if what arrives is still wanted.
+    /// </summary>
+    internal sealed class ContextOf
     {
-      if (forContext == null) return true;
-      if (_contextHeader == null) _contextHeader = forContext;
-      return _contextHeader == forContext;
+      public readonly string Header;
+      public ContextOf(string header) => Header = header;
+    }
+
+    /// <summary>
+    /// What a request that is about to be made with this header is for. It takes no lock.
+    /// </summary>
+    internal ContextOf ContextFor(string header)
+    {
+      var asked = new ContextOf(header);
+      var current = Interlocked.CompareExchange(ref _context, asked, null) ?? asked;
+      return current.Header == header ? current : asked; // which is never the current one
+    }
+
+    private ContextOf ContextWanted => _contextDecided ? _context : null;
+
+    private bool IsCurrent(ContextOf forContext)
+    {
+      if (!IsNotSuperseded(forContext)) return false;
+      if (forContext == null || _contextDecided) return true;
+
+      _contextDecided = true;
+      if (_hasFeatures) _featuresContext = _context; // from a store, so the first context's
+      return true;
     }
 
     /// <summary>
     /// As IsCurrent, for what does not bring features, so does not decide whose they are.
     /// </summary>
-    private bool IsNotSuperseded(string forContext) =>
-      forContext == null || _contextHeader == null || _contextHeader == forContext;
+    private bool IsNotSuperseded(ContextOf forContext) =>
+      forContext == null || _context == forContext;
 
     private sealed class Incoming
     {
@@ -665,8 +699,12 @@ namespace FeatureHubSDK
     /// renamed, and moves.
     /// </summary>
     /// <returns>the ids of those that are older than what is held, so are not used</returns>
-    private HashSet<string> Apply(IEnumerable<FeatureState> features, Changes changes, Replaces replaces)
+    private HashSet<string> Apply(IEnumerable<FeatureState> features, Changes changes, Replaces replaces, string source)
     {
+      // FeatureHub renames a feature, or changes its type, without a new version. A store can still have it as it was.
+      var isStoresCopy = _featureHubHasSentAll && replaces == Replaces.OlderVersions && !IsFeatureHub(source);
+      var kept = new HashSet<FeatureStateBaseHolder>();
+
       var held = new Dictionary<string, FeatureStateBaseHolder>();
       foreach (var holder in _features.Values)
       {
@@ -681,13 +719,19 @@ namespace FeatureHubSDK
         return new Incoming {Feature = feature, Holder = holder, From = from};
       }).ToList();
 
+      if (isStoresCopy)
+      {
+        kept.UnionWith(incoming.Where(IsOutOfDate).Select(i => i.From ?? i.Holder));
+      }
+
       // one that stays where it is can be what another cannot replace
       var ignored = new HashSet<string>();
       List<Incoming> older;
       do
       {
         var leaving = new HashSet<FeatureStateBaseHolder>(incoming.Where(i => i.From != null).Select(i => i.From));
-        older = incoming.Where(i => IsOlder(i, leaving, replaces)).ToList();
+        older = incoming.Where(i => kept.Contains(i.From ?? i.Holder) || kept.Contains(i.Holder) ||
+                                    IsOlder(i, leaving, replaces)).ToList();
         foreach (var one in older)
         {
           incoming.Remove(one);
@@ -707,6 +751,16 @@ namespace FeatureHubSDK
       }
 
       return ignored;
+    }
+
+    /// <summary>
+    /// Is this the version held, with another key or type?
+    /// </summary>
+    private static bool IsOutOfDate(Incoming one)
+    {
+      var held = (one.From ?? one.Holder).State;
+      return held != null && !string.IsNullOrEmpty(held.Id) && held.Id == one.Feature.Id &&
+             held.VarVersion == one.Feature.VarVersion && (one.From != null || held.Type != one.Feature.Type);
     }
 
     private static bool IsOlder(Incoming one, ICollection<FeatureStateBaseHolder> leaving, Replaces replaces)
@@ -739,7 +793,7 @@ namespace FeatureHubSDK
 
       changes.Any = true;
       // until a new context's features have all arrived, a different value is only that context's
-      if (!sameFeature || _featuresHeader == _contextHeader) changes.Keys.Add(feature.Key);
+      if (!sameFeature || _featuresContext?.Header == ContextWanted?.Header) changes.Keys.Add(feature.Key);
       Replace(holder, feature);
     }
 
@@ -802,7 +856,7 @@ namespace FeatureHubSDK
     public void Notify(SSEResultState state, string data) => Notify(state, data, null);
 
     /// <returns>false if the data could not be used, or was for a context that has since changed</returns>
-    internal bool Notify(SSEResultState state, string data, string forContext)
+    internal bool Notify(SSEResultState state, string data, ContextOf forContext)
     {
       switch (state)
       {
@@ -823,7 +877,7 @@ namespace FeatureHubSDK
     /// </summary>
     /// <param name="stopping">called if it has, before anyone is told, and before the context can change</param>
     /// <returns>false if it was ignored</returns>
-    internal bool Fail(string forContext, Action stopping)
+    internal bool Fail(ContextOf forContext, Action stopping)
     {
       var used = false;
       Change(() =>
@@ -841,7 +895,7 @@ namespace FeatureHubSDK
       return used;
     }
 
-    private bool NotifyFeatures(SSEResultState state, string data, string forContext)
+    private bool NotifyFeatures(SSEResultState state, string data, ContextOf forContext)
     {
       try
       {
@@ -871,7 +925,7 @@ namespace FeatureHubSDK
 
     /// <param name="stopping">as for Fail</param>
     /// <returns>false if it was ignored, as it was for a context that has since changed</returns>
-    internal bool MarkEnvironmentStale(string forContext, Action stopping)
+    internal bool MarkEnvironmentStale(ContextOf forContext, Action stopping)
     {
       var used = false;
       Change(() =>
@@ -909,17 +963,28 @@ namespace FeatureHubSDK
       header = header ?? "";
       Change(() =>
       {
-        if (_contextHeader == header) return;
-
-        var first = _contextHeader == null;
-        _contextHeader = header;
-
-        if (first && _hasFeatures)
+        var first = !_contextDecided;
+        _contextDecided = true;
+        // the first may already have been asked for
+        if (ContextFor(header) == _context)
         {
-          // these came from a store, and count as the first context's
-          _featuresHeader = header;
+          if (!first) return;
         }
-        else if (_featuresHeader == header && StoppedForGood)
+        else
+        {
+          _context = new ContextOf(header);
+        }
+
+        if (first)
+        {
+          // any features came from a store, and count as the first context's
+          if (_hasFeatures) _featuresContext = _context;
+          return;
+        }
+
+        // FeatureHub has sent nothing for this one
+        _featureHubHasSentAll = false;
+        if (_featuresContext?.Header == header && StoppedForGood)
         {
           // back to the context whose features are held: nothing else will be fetched
         }
@@ -933,11 +998,11 @@ namespace FeatureHubSDK
     /// <summary>
     /// The context features are wanted for, or null if there has not been one.
     /// </summary>
-    internal string ContextWanted
+    internal string HeaderWanted
     {
       get
       {
-        lock (_lock) return _contextHeader;
+        lock (_lock) return ContextWanted?.Header;
       }
     }
 
@@ -959,7 +1024,7 @@ namespace FeatureHubSDK
       FeatureState feature = null;
       await WaitUntil(() =>
       {
-        state = _hasFeatures && _contextHeader == header && _featuresHeader == header &&
+        state = _hasFeatures && ContextWanted?.Header == header && _featuresContext?.Header == header &&
                 (_readyness == Readyness.Ready || StoppedForGood) ? ContextState.Held
           : StoppedForGood ? ContextState.Unavailable
           : ContextState.Waiting;

@@ -96,6 +96,14 @@ namespace FeatureHubTest
     [TestCase("STRING", "REGEX", "['^\\\\(?<a>\\\\k$']", "<a>k", true)]
     [TestCase("STRING", "REGEX", "['^[(?<a>]\\\\k$']", "ak", true)]
     [TestCase("STRING", "REGEX", "['(?<=orm)\\\\k$']", "ormk", true)]
+    // \x and \u without their hex digits
+    [TestCase("STRING", "REGEX", "['^\\\\x$']", "x", true)]
+    [TestCase("STRING", "REGEX", "['^\\\\x4$']", "x4", true)]
+    [TestCase("STRING", "REGEX", "['^\\\\x41$']", "A", true)]
+    [TestCase("STRING", "REGEX", "['^\\\\u$']", "u", true)]
+    [TestCase("STRING", "REGEX", "['^\\\\u12$']", "u12", true)]
+    [TestCase("STRING", "REGEX", "['^\\\\u{2}$']", "uu", true)]
+    [TestCase("STRING", "REGEX", "['^\\\\u0041$']", "A", true)]
     // unicode_vectors
     [TestCase("STRING", "EQUALS", "['\u00e9']", "e\u0301", false)]
     [TestCase("STRING", "NOT_EQUALS", "['\u00e9']", "e\u0301", true)]

@@ -68,6 +68,76 @@ namespace FeatureHubTest
       Assert.That(_told, Is.Empty);
     }
 
+    private void FromStore(bool fullSet, params FeatureState[] features)
+    {
+      if (fullSet) _repository.UpdateFeatures(features, FeatureSources.Redis);
+      else foreach (var feature in features) _repository.UpdateFeature(feature, FeatureSources.Redis);
+    }
+
+    // renamed-feature-store
+    [Test]
+    public void AStoresOldCopyDoesNotUndoARename([Values] bool fullSet)
+    {
+      Hold(State("1", 1, "new"));
+      FromStore(fullSet, State("1", 1, "old"));
+      Assert.That(Held(), Is.EqualTo("new:tofu"));
+      Assert.That(_told, Is.Empty);
+
+      FromStore(fullSet, State("1", 2, "other"));
+      Assert.That(Held(), Is.EqualTo("other:tofu"));
+    }
+
+    [Test]
+    public void AStoresOldCopyDoesNotUndoAChangeOfType([Values] bool fullSet)
+    {
+      Hold(SpecVectorsTest.State("1", 1, "old", 1, FeatureValueType.NUMBER));
+      FromStore(fullSet, State("1", 1, "old"));
+      Assert.That(_repository["old"].Type, Is.EqualTo(FeatureValueType.NUMBER));
+      Assert.That(_told, Is.Empty);
+      FromStore(fullSet, State("1", 2, "old"));
+      Assert.That(_repository["old"].Type, Is.EqualTo(FeatureValueType.STRING));
+    }
+
+    [Test]
+    public void FeatureHubRenamesAStoresFeature([Values] bool fullSet)
+    {
+      FromStore(true, State("1", 1, "new"));
+      FromStore(fullSet, State("1", 1, "old"));
+      Assert.That(Held(), Is.EqualTo("old:tofu"), "FeatureHub has sent nothing yet");
+      _repository.UpdateFeatures(new[] {State("1", 1, "new")});
+      Assert.That(Held(), Is.EqualTo("new:tofu"));
+    }
+
+    // 2 was deleted, and then 1 was given its key
+    [Test]
+    public void AStoresDeletedFeatureDoesNotTakeTheKeyBack([Values(1, 5)] int version, [Values] bool storedFirst)
+    {
+      Hold(State("1", 1, "new"));
+      var stored = new[] {State("1", 1, "old"), State("2", version, "new", "char-siu")};
+      FromStore(true, storedFirst ? stored : stored.Reverse().ToArray());
+      Assert.That(Held(), Is.EqualTo("new:tofu"));
+      Assert.That(_told, Is.Empty);
+    }
+
+    // the key is the same, so 2 may be 1 made again. The last in a store's set is the one that was
+    [TestCase(1, false, "char-siu"), TestCase(5, false, "char-siu"), TestCase(1, true, "1"), TestCase(5, true, "1")]
+    public void AStoresFeatureMadeAgainReplacesOneOfAnotherType(int version, bool madeAgainFirst, string expected)
+    {
+      Hold(SpecVectorsTest.State("1", 1, "new", 1, FeatureValueType.NUMBER));
+      var stored = new[] {State("1", 1, "new"), State("2", version, "new", "char-siu")};
+      FromStore(true, madeAgainFirst ? stored.Reverse().ToArray() : stored);
+      Assert.That(_repository["new"].Value.ToString(), Is.EqualTo(expected));
+      Assert.That(_told.Count, Is.EqualTo(madeAgainFirst ? 0 : 2));
+    }
+
+    [Test]
+    public void AReadOnlyStoreRenamesAtTheSameVersion()
+    {
+      _repository.LoadOnlySource(new[] {State("1", 1, "new")}, FeatureSources.Redis);
+      _repository.LoadOnlySource(new[] {State("1", 1, "old")}, FeatureSources.Redis);
+      Assert.That(Held(), Is.EqualTo("old:tofu"));
+    }
+
     [Test]
     public void AFeatureAlreadyWithTheNewKeyIsReplacedOnlyByANewerOne([Values(1, 5, 9)] int version)
     {
@@ -79,15 +149,32 @@ namespace FeatureHubTest
     [Test]
     public void KeysCanBeSwappedAndPassedOn([Values(FeatureSources.Edge, FeatureSources.Redis)] string source)
     {
+      var newer = source == FeatureSources.Edge ? 0 : 1; // a store's copy at the same version is out of date
       Hold(State("1", 1, "old", "one"), State("2", 1, "new", "two"));
-      _repository.UpdateFeatures(new[] {State("1", 1, "new", "one"), State("2", 1, "old", "two")}, source);
+      _repository.UpdateFeatures(new[] {State("1", 1 + newer, "new", "one"), State("2", 1 + newer, "old", "two")}, source);
       Assert.That(Held(), Is.EqualTo("old:two new:one"));
       Assert.That(_told, Is.EquivalentTo(new[] {"old=two", "new=one", "changed new,old"}));
 
       // 2's version is higher than 1's, but it is leaving
       Hold(State("1", 1, "old", "one"), State("2", 9, "new", "two"));
-      _repository.UpdateFeatures(new[] {State("1", 1, "new", "one"), State("2", 9, "other", "two")}, source);
+      _repository.UpdateFeatures(new[] {State("1", 1 + newer, "new", "one"), State("2", 9 + newer, "other", "two")}, source);
       Assert.That(Held(), Is.EqualTo("new:one other:two"));
+    }
+
+    // renamed_feature.versions and new_key_in_use
+    [Test]
+    public void OnlyFeatureHubsSetRenamesWhateverTheVersions()
+    {
+      Hold(State("1", 5, "old"));
+      _repository.UpdateFeatures(new[] {State("1", 4, "new")});
+      Assert.That(Held(), Is.EqualTo("new:tofu"));
+      _repository.UpdateFeatures(new[] {State("1", 3, "new", "late")});
+      Assert.That(Held(), Is.EqualTo("new:tofu"));
+
+      Hold(State("1", 1, "old", "one"), State("2", 9, "new", "two"));
+      _repository.UpdateFeatures(new[] {State("1", 2, "new", "one")}, FeatureSources.Redis);
+      Assert.That(Held(), Is.EqualTo("old:one new:two"), "a store's set changes neither key");
+      Assert.That(_told, Is.Empty);
     }
 
     // two environments, one of them read from a cache, before and after the rename

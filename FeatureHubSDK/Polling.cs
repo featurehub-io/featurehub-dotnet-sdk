@@ -302,7 +302,7 @@ namespace FeatureHubSDK
                    evenIfClosed ? CancellationToken.None : _closing.Token))
           {
             if (_requestTimeout > TimeSpan.Zero) cancel.CancelAfter(_requestTimeout);
-            await Fetch(header, cancel.Token).ConfigureAwait(false);
+            await Fetch(header, context, cancel.Token).ConfigureAwait(false);
           }
 
           succeeded = true;
@@ -335,8 +335,9 @@ namespace FeatureHubSDK
       }
     }
 
-    private async Task Fetch(string header, CancellationToken cancel)
+    private async Task Fetch(string header, CancellationToken context, CancellationToken cancel)
     {
+      var receiver = new FeatureReceiver(_repository, SendsContext ? header : null);
       var url = Url(header);
       using (var request = SdkHttp.Request(HttpMethod.Get, url))
       {
@@ -364,12 +365,12 @@ namespace FeatureHubSDK
           {
             var body = Decode(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
             cancel.ThrowIfCancellationRequested();
-            Apply(response, body, url, header, IsStale(status));
+            Apply(response, body, url, context, receiver, IsStale(status));
           }
           else if (IsRejection(status))
           {
             // for an earlier context it means nothing: the new one's request finds out for itself
-            if (Receiver(header).Fail(() =>
+            if (receiver.Fail(() =>
             {
               lock (_lock) _dead = true;
             }))
@@ -385,18 +386,18 @@ namespace FeatureHubSDK
       }
     }
 
-    private void Apply(HttpResponseMessage response, Body body, string url, string header, bool stale)
+    private void Apply(HttpResponseMessage response, Body body, string url, CancellationToken context, FeatureReceiver receiver,
+      bool stale)
     {
       lock (_lock)
       {
-        if ((_header ?? "") != header) return;
+        if (context.IsCancellationRequested) return; // it has changed
 
         _etag = response.Headers.TryGetValues("ETag", out var etags) ? etags.First() : body.Etag;
         _etagRequest = url;
         _interval = body.Interval ?? _configuredInterval;
       }
 
-      var receiver = Receiver(header);
       receiver.UpdateFeatures(body.Features);
       if (stale)
       {
@@ -406,8 +407,6 @@ namespace FeatureHubSDK
         });
       }
     }
-
-    private FeatureReceiver Receiver(string header) => new FeatureReceiver(_repository, SendsContext ? header : null);
 
     public void Close()
     {

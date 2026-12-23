@@ -375,7 +375,7 @@ namespace FeatureHubSDK
     private async Task<(FeatureHubRepository.ContextState State, FeatureState Feature)> HoldContext(string key,
       EvaluationAttributes context, CancellationToken cancel)
     {
-      if (_repository.ContextWanted != context.Header)
+      if (_repository.HeaderWanted != context.Header)
       {
         ChangeContext(_config.EdgeService, context);
       }

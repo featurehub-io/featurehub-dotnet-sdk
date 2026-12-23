@@ -110,6 +110,10 @@ namespace FeatureHubSDK
     private readonly Dictionary<string, FeatureState> _unwritten = new Dictionary<string, FeatureState>();
     private readonly Dictionary<string, long> _unremoved = new Dictionary<string, long>();
 
+    // What FeatureHub has sent this process. It does not give a feature a new version when it is renamed, or its type
+    // changes, so the server may still have it as it was.
+    private readonly Dictionary<string, FeatureState> _sent = new Dictionary<string, FeatureState>();
+
     /// <param name="name">the server's, for messages</param>
     /// <param name="source">what updates from this store are marked with</param>
     /// <param name="isCache">true if the server is expected to lose the features. What other processes wrote, found when
@@ -271,7 +275,7 @@ namespace FeatureHubSDK
       {
         _lastSha = stored.Sha;
         _lastFeatures = stored.Features;
-        _knownFeatures = WithUnwritten(stored.Features);
+        _knownFeatures = AsSent(WithUnwritten(stored.Features));
         _skipped = false;
         return;
       }
@@ -303,7 +307,18 @@ namespace FeatureHubSDK
         if (_unwritten.TryGetValue(feature.Id, out var sent) && feature.VarVersion >= sent.VarVersion) _unwritten.Remove(feature.Id);
       }
 
-      if (_isCache) _knownFeatures = WithUnwritten(features);
+      if (_isCache) _knownFeatures = AsSent(WithUnwritten(features));
+    }
+
+    private IReadOnlyList<FeatureState> AsSent(IEnumerable<FeatureState> features) => features.Select(f =>
+      _sent.TryGetValue(f.Id, out var sent) && sent.VarVersion == f.VarVersion ? sent : f).ToList();
+
+    private void RememberSent(IEnumerable<FeatureState> features)
+    {
+      foreach (var feature in features)
+      {
+        if (!_sent.TryGetValue(feature.Id, out var older) || feature.VarVersion >= older.VarVersion) _sent[feature.Id] = feature;
+      }
     }
 
     private IEnumerable<FeatureState> WithoutUnremoved(IEnumerable<FeatureState> stored) =>
@@ -328,7 +343,7 @@ namespace FeatureHubSDK
       foreach (var feature in features)
       {
         _unremoved.Remove(feature.Id);
-        if (!_unwritten.TryGetValue(feature.Id, out var older) || feature.VarVersion > older.VarVersion)
+        if (!_unwritten.TryGetValue(feature.Id, out var older) || feature.VarVersion >= older.VarVersion)
         {
           _unwritten[feature.Id] = feature;
         }
@@ -358,6 +373,8 @@ namespace FeatureHubSDK
           var before = _knownFeatures ?? new FeatureState[0];
           _knownFeatures = update.Features;
           _unwritten.Clear();
+          _sent.Clear();
+          RememberSent(update.Features);
           ToRemove(leftOut);
           ToWrite(update.Features);
           if (!await Save(update.Features, f => removed.Contains(f.Id)).ConfigureAwait(false))
@@ -368,7 +385,8 @@ namespace FeatureHubSDK
 
           break;
         case FeatureUpdateKind.FeatureReceived:
-          if (_knownFeatures != null) _knownFeatures = Merge(update.Features, _knownFeatures);
+          RememberSent(update.Features);
+          if (_knownFeatures != null) _knownFeatures = AsSent(Merge(update.Features, _knownFeatures));
           ToWrite(update.Features);
           await Save(update.Features, f => false).ConfigureAwait(false);
           break;
@@ -377,6 +395,7 @@ namespace FeatureHubSDK
           bool IsDeleted(FeatureState f) => deleted.Id != null ? f.Id == deleted.Id : f.Key == deleted.Key;
           ToRemove((_lastFeatures ?? new FeatureState[0]).Concat(_knownFeatures ?? new FeatureState[0])
             .Concat(_unwritten.Values).Where(IsDeleted).ToList());
+          foreach (var sent in _sent.Values.Where(IsDeleted).ToList()) _sent.Remove(sent.Id);
           _knownFeatures = _knownFeatures?.Where(f => !IsDeleted(f)).ToList();
           await Save(new FeatureState[0], IsDeleted).ConfigureAwait(false);
           break;

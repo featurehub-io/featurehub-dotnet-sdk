@@ -241,7 +241,8 @@ namespace FeatureHubSDK
         if (c == '\\' && i + 1 < pattern.Length)
         {
           var escaped = pattern[++i];
-          if (escaped != 'k') Escape(result, escaped);
+          if (escaped == 'x' && !HasHex(pattern, i + 1, 2) || escaped == 'u' && !HasHex(pattern, i + 1, 4)) result.Append(escaped);
+          else if (escaped != 'k') Escape(result, escaped);
           else if (!hasNames) result.Append('k'); // it only means something where a group has a name
           else if (i + 2 < pattern.Length && pattern[i + 1] == '<' && IsNameStart(pattern[i + 2])) result.Append("\\k");
           else throw new ArgumentException("a reference to a group has no name");
@@ -283,6 +284,9 @@ namespace FeatureHubSDK
 
       return result.ToString();
     }
+
+    private static bool HasHex(string pattern, int at, int digits) =>
+      at + digits <= pattern.Length && pattern.Skip(at).Take(digits).All(Uri.IsHexDigit);
 
     private static bool HasNamedGroups(string pattern)
     {
@@ -376,7 +380,7 @@ namespace FeatureHubSDK
         case 'x':
         case 'u':
           var digits = c == 'x' ? 2 : 4;
-          if (at + digits > pattern.Length || !pattern.Skip(at).Take(digits).All(Uri.IsHexDigit)) return Literal(c);
+          if (!HasHex(pattern, at, digits)) return Literal(c);
           at += digits;
           return "\\" + c + pattern.Substring(at - digits, digits);
         case 'c':

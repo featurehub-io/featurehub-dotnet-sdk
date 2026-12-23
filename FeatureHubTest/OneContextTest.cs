@@ -140,6 +140,106 @@ namespace FeatureHubTest
       Assert.That(repository.ConnectionFailed);
     }
 
+    private static FeatureState For(string user, int version, string key = "pastry", string id = "1") =>
+      SpecVectorsTest.State(id, version, key, user);
+
+    private static FeatureHubRepository Holding(string user, params FeatureState[] features)
+    {
+      var repository = new FeatureHubRepository();
+      repository.ContextChanging("userkey=" + user);
+      repository.ForContext("userkey=" + user).UpdateFeatures(features);
+      return repository;
+    }
+
+    // new-context-older-version
+    [Test]
+    public void ANewContextsFirstSetReplacesTheLastOnesWhateverTheVersions(
+      [Values(FeatureSources.Edge, FeatureSources.Redis)] string source, [Values] bool andBack)
+    {
+      var repository = Holding("ling", For("ling", 5));
+      repository.ContextChanging("userkey=orm");
+      if (andBack) repository.ContextChanging("userkey=ling");
+      repository.UpdateFeatures(new[] {For("orm", 4)}, source);
+      Assert.That(repository["pastry"].StringValue, Is.EqualTo("orm"));
+      repository.UpdateFeatures(new[] {For("late", 3)}, source);
+      Assert.That(repository["pastry"].StringValue, Is.EqualTo("orm"));
+    }
+
+    [Test]
+    public void WhatAStoreGaveFirstIsTheFirstContexts([Values] bool changing)
+    {
+      var repository = new FeatureHubRepository();
+      repository.UpdateFeatures(new[] {For("stored", 5)}, FeatureSources.Redis);
+      if (changing) repository.ContextChanging("userkey=ling");
+      repository.ForContext("userkey=ling").UpdateFeatures(new[] {For("older", 4)});
+      Assert.That(repository["pastry"].StringValue, Is.EqualTo("stored"));
+    }
+
+    // renamed-feature-store, where the source is sent the context
+    [Test]
+    public void AStoresCopyForANewContextIsNotOutOfDate([Values] bool otherType)
+    {
+      var repository = Holding("ling", otherType
+        ? SpecVectorsTest.State("1", 1, "old", 1, FeatureValueType.NUMBER) : For("ling", 1, "new"));
+      repository.ContextChanging("userkey=orm");
+      repository.UpdateFeatures(new[] {For("orm", 1, "old")}, FeatureSources.Redis);
+      Assert.That((repository["old"].StringValue, repository.Exists("new")), Is.EqualTo(("orm", false)));
+
+      // and FeatureHub has still sent nothing for this context
+      repository.UpdateFeature(For("orm", 1, "new"), FeatureSources.Redis);
+      Assert.That((repository["new"].StringValue, repository.Exists("old")), Is.EqualTo(("orm", false)));
+      repository.UpdateFeatures(new[] {For("orm", 1, "new")});
+      repository.UpdateFeatures(new[] {For("orm", 1, "old")}, FeatureSources.Redis);
+      Assert.That((repository["new"].StringValue, repository.Exists("old")), Is.EqualTo(("orm", false)));
+    }
+
+    // transport.context_of_features.changed_back
+    [Test]
+    public void ChangingBackIsAnotherChange()
+    {
+      var repository = Holding("ling", For("ling", 1));
+      var first = repository.ForContext("userkey=ling");
+      repository.ContextChanging("userkey=orm");
+      var early = repository.ForContext("userkey=ling"); // orm's is the current one
+      repository.ContextChanging("userkey=ling");
+      foreach (var late in new[] {first, early})
+      {
+        Assert.That(late.UpdateFeatures(new[] {For("late", 9)}), Is.False);
+        Assert.That(late.Notify(SSEResultState.Failure, null), Is.False);
+        Assert.That(late.MarkEnvironmentStale(), Is.False);
+      }
+
+      Assert.That((repository["pastry"].StringValue, repository.StoppedForGood), Is.EqualTo(("ling", false)));
+      Assert.That(repository.ForContext("userkey=ling").UpdateFeatures(new[] {For("again", 1)}));
+      Assert.That((repository["pastry"].StringValue, repository.Readyness), Is.EqualTo(("again", Readyness.Ready)));
+    }
+
+    [Test]
+    public async Task ChangingBackAsksAgainAndIgnoresTheFirstAnswer([Values] ConnectionMode mode)
+    {
+      var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      Server.Handler = async r =>
+      {
+        if (r.Number == 1)
+        {
+          await release.Task;
+          await r.Answer(403);
+        }
+
+        await Send(r, mode, $"ETag: \"{r.Number}\"");
+      };
+      var config = Connect(mode);
+      var ling = config.NewContext().UserKey("ling").Build();
+      await Eventually(() => Server.Requests.Length == 1);
+      var orm = config.NewContext().UserKey("orm").Build();
+      var again = config.NewContext().UserKey("ling").Build();
+      release.SetResult(true);
+      await Task.WhenAll(ling, orm, again);
+      Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("userkey=ling"));
+      Assert.That((config.Readyness, config.ConnectionFailed), Is.EqualTo((Readyness.Ready, false)));
+      Assert.That(Server.Requests.Select(r => r.Header("If-None-Match")), Is.All.Null);
+    }
+
     [Test]
     public async Task LateFeaturesAreNeverTakenForTheNewContexts()
     {

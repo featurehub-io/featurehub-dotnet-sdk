@@ -199,6 +199,7 @@ namespace FeatureHubTest
         _ => r.Answer(200)
       };
       var config = Track(EdgeFeatureHubConfig.ForFeaturesUrl(Server.Url)).UseActivePolling(TimeSpan.FromMilliseconds(5));
+      config.Options = new ConnectionOptions {Headers = {["if-none-match"] = "\"mine\""}}; // never sent
       await config.Init();
       Assert.That(config.Readyness, Is.EqualTo(Readyness.NotReady));
       await Eventually(() => config.ConnectionFailed);

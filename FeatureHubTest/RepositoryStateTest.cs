@@ -140,8 +140,8 @@ namespace FeatureHubTest
     {
       var changed = new List<string>();
       _repository.FeaturesChangedHandler += (s, keys) => changed.AddRange(keys);
-      void Receive(string context, string ling, int version = 1) => _repository.Notify(SSEResultState.Features,
-        Set(ServerTest.Feature("ling", ling), ServerTest.Feature("orm", version: version)), context);
+      void Receive(string context, string ling, int version = 1) => _repository.ForContext(context)
+        .Notify(SSEResultState.Features, Set(ServerTest.Feature("ling", ling), ServerTest.Feature("orm", version: version)));
 
       _repository.ContextChanging("userkey=ling");
       Receive("userkey=ling", "1");

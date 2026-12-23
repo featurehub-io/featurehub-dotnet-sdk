@@ -222,8 +222,11 @@ namespace FeatureHubSDK
       .Select(a => a.Split('=')).ToDictionary(a => Uri.UnescapeDataString(a[0]),
         a => (IReadOnlyList<string>) Uri.UnescapeDataString(a[1]).Split(','));
 
-    private protected override void Prepare(HttpRequestMessage request, string header) =>
+    private protected override void Prepare(HttpRequestMessage request, string header)
+    {
       Options.AddHeaders(request, false);
+      request.Headers.Remove("If-None-Match"); // a 304 to the first request would leave us with no features
+    }
 
     // a server of your own may limit how often it is asked
     private protected override bool IsRejection(int status) => status >= 400 && status < 500 && status != 429;
