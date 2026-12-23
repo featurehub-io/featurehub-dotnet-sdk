@@ -259,12 +259,10 @@ namespace FeatureHubTest
     [Test]
     public async Task AContextWhoseRequestFailedIsAskedForAgain()
     {
-      var up = true;
-      Server.Handler = r => up ? Echo(r) : r.Answer(503);
+      var asked = 0;
+      Server.Handler = r => r.Header("x-featurehub") == "userkey=orm" && Interlocked.Increment(ref asked) == 1 ? r.Answer(503) : Echo(r);
       await Provide(Polling(ServerKey, 100), 50);
-      up = false;
       Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x", Context("orm"))), Is.EqualTo("x ERROR - ProviderNotReady"));
-      up = true;
       await Task.Delay(120);
       await Eventually(() => _client.GetStringValueAsync("pastry", "x", Context("orm")).Result == "userkey=orm");
       Assert.That(Server.Requests.Count(r => r.Header("x-featurehub") == "userkey=orm"), Is.EqualTo(2));

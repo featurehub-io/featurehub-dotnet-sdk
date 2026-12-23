@@ -13,7 +13,9 @@ Find and copy your API Key from the FeatureHub Admin Console on the API Keys pag
 - use a **client-evaluated** key (it has a `*` in it) in a server, batch or any other application with many users. The
  SDK holds the rollout strategies and evaluates them for each user.
 - use a **server-evaluated** key in an application with a single user, such as a desktop one. FeatureHub evaluates the
- features for that user, and the SDK never sees the strategies.
+ features for that user, and the SDK never sees the strategies. It is for one user, one configuration (or OpenFeature
+ provider) and one context: never, ever use more. When another user signs in, close the configuration or provider and
+ create a new one.
 
 There are two ways to use the SDK: through [OpenFeature](https://openfeature.dev), or directly.
 
@@ -56,8 +58,9 @@ if (await client.GetBooleanValueAsync("new-checkout", false, context)) {
 
 There is an example ASP.NET server in the [`ToDoWebApiOpenFeature`](https://github.com/featurehub-io/featurehub-dotnet-sdk/tree/master/ToDoWebApiOpenFeature) folder.
 
-With a server-evaluated key only one context's features are held at a time. Each evaluation with a different
-context fetches its features and waits for them, so use a client-evaluated key if you have more than one user.
+With a server-evaluated key only one context's features are held at a time. When that user's
+context changes, the next evaluation fetches its features and waits for them. If you have more than one user you must use
+a client-evaluated key.
 
 ### Directly
 
@@ -210,10 +213,16 @@ or if you are using multiple rules, you can combine attributes as follows:
 For *Server Evaluated keys*, the  `Build()` method will trigger the regeneration of a 
 special header (`x-featurehub`), get the features for the new context, and wait for them.
 
-> **Warning:** until the new context's features arrive, reading a feature gives the value for the _previous_ context. That
-> is so while `Build()` is running, and also after it returns if the request failed, as `Build()` does not throw. If the
-> contexts are different users, wait for `Build()` and then check that `config.Readyness` is `Ready` before using a value.
-> The OpenFeature provider does not do this: it gives your default until the right features arrive.
+> **Warning:** a server-evaluated key is for **one user, one configuration (or OpenFeature provider) and one context**.
+> Never, ever use more. A server that handles many users needs a **client-evaluated** key.
+>
+> When you change that context's attributes, reading a feature gives its _previous_ value until the new features arrive.
+> That is so while `Build()` is running, and also after it returns if the features did not arrive, as `Build()` does not
+> throw: a poll can fail, and `Build()` waits no longer than 10 seconds. Features that arrive later are
+> still used. The values from before are the same user's own. They can only be another user's if you break the rule above.
+>
+> To know that the values are for the new attributes, wait for `Build()` and then check that `config.Readyness` is
+> `Ready`. The OpenFeature provider gives your default until the right features arrive.
 
 For *Client Evaluated API keys*, the `Build()` method does nothing, as all
 the necessary decision making information is already available.
@@ -375,7 +384,9 @@ Check these:
  had features has failed. `Failed` now only means there never were any features, and FeatureHub closing a stream to
  reconnect no longer makes it `NotReady`.
 - Contexts from one config share one connection. With a server-evaluated key they therefore share one set of features: those of the
- last context built.
+ last context built. Use such a key with one user, one configuration and one context only.
+- `Build()` with a server-evaluated key waits at most 10 seconds for the features, and if the context changes again
+ meanwhile it waits for the newest one's.
 - Polling intervals must be at least 5 seconds, or 0, which now means only once.
 - The first wait to reconnect a stream is 3 seconds, not 10. `FEATUREHUB_BACKOFF_RESET_THRESHOLD` is no longer used: the
  wait is reset once FeatureHub has sent something.

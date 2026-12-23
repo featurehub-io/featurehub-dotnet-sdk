@@ -217,9 +217,26 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// Fetches the features for a new context. Once closed this makes one request, and no more.
+    /// Fetches the features for a new context. Once closed this makes one request, and no more. If another context
+    /// replaces it meanwhile, waits for that one's request, as this one's features are not kept.
     /// </summary>
     public Task ContextChange(string header)
+    {
+      var change = Change(header);
+      return change.IsCompleted ? change : UntilNewest(change);
+    }
+
+    private async Task UntilNewest(Task change)
+    {
+      while (true)
+      {
+        await change.ConfigureAwait(false);
+        lock (_lock) change = _contextRequest;
+        if (change.IsCompleted) return;
+      }
+    }
+
+    private Task Change(string header)
     {
       header = header ?? "";
 

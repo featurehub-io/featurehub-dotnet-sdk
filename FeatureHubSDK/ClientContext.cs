@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.Serialization;
+using System.Threading;
 using System.Threading.Tasks;
 using IO.FeatureHub.SSE.Model;
 
@@ -196,6 +197,9 @@ namespace FeatureHubSDK
 
   public class ServerEvalFeatureContext : BaseClientContext
   {
+    // a stream, or a server that does not answer, could otherwise be waited for without end
+    internal static TimeSpan BuildLimit = TimeSpan.FromSeconds(10);
+
     private readonly EdgeServiceSource _edgeServiceSource;
     private readonly object _connecting = new object();
     private IEdgeService _currentEdgeService;
@@ -247,9 +251,33 @@ namespace FeatureHubSDK
       }
 
       (edgeService as PollingEdgeService)?.SetContext(((IAttributeSource) this).Attributes);
-      await edgeService.ContextChange(newHeader);
+      await WaitFor(edgeService.ContextChange(newHeader));
 
       return this;
+    }
+
+    /// <summary>
+    /// Waits for the new features, but only for so long.
+    /// </summary>
+    private async Task WaitFor(Task features)
+    {
+      if (!features.IsCompleted)
+      {
+        using (var stop = new CancellationTokenSource())
+        {
+          var limit = Task.Delay(BuildLimit, stop.Token);
+          if (await Task.WhenAny(features, limit).ConfigureAwait(false) == limit)
+          {
+            Log.Warn(this,
+              "featurehub: the features for the new context have not arrived in time. They will be used when they do.");
+            return;
+          }
+
+          stop.Cancel();
+        }
+      }
+
+      await features.ConfigureAwait(false);
     }
 
     public override IEdgeService EdgeService => _currentEdgeService;

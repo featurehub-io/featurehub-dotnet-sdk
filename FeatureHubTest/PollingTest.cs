@@ -441,6 +441,154 @@ namespace FeatureHubTest
       Assert.That(asked.Count(h => h.EndsWith("-9")), Is.EqualTo(5));
     }
 
+    // direct-context-change
+    [Test]
+    public async Task BuildingAContextWaitsForItsFeatures([Values] ConnectionMode mode)
+    {
+      var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      Server.Handler = async r =>
+      {
+        var features = Feature(value: $"\"{r.Header("x-featurehub")}\"");
+        if (mode == ConnectionMode.Streaming)
+        {
+          await r.OpenStream();
+          await r.Event("ack", "{}");
+        }
+
+        if (r.Header("x-featurehub") == "userkey=orm") await release.Task;
+        if (mode != ConnectionMode.Streaming)
+        {
+          await r.Answer(200, Environment(features));
+          return;
+        }
+
+        await r.Event("features", $"[{features}]");
+        await r.Hold();
+      };
+      var config = Mode(Config(ServerKey), mode, Ms(60000));
+      var context = await config.NewContext().UserKey("ling").Build();
+      Assert.That(context["pastry"].StringValue, Is.EqualTo("userkey=ling"));
+
+      var building = context.UserKey("orm").Build();
+      await Eventually(() => Server.Requests.Length == 2);
+      await Task.Delay(100);
+      Assert.That((building.IsCompleted, context["pastry"].StringValue, config.Readyness),
+        Is.EqualTo((false, "userkey=ling", Readyness.Stale)));
+      release.SetResult(true);
+      await building;
+      Assert.That((context["pastry"].StringValue, config.Readyness), Is.EqualTo(("userkey=orm", Readyness.Ready)));
+    }
+
+    [Test]
+    public async Task BuildingAContextWaitsOnlySoLong([Values] ConnectionMode mode, [Values] bool refused)
+    {
+      var up = false;
+      Server.Handler = async r =>
+      {
+        if (refused && !up)
+        {
+          await r.Answer(503);
+          return;
+        }
+
+        while (!up) await Task.Delay(5, r.Closed);
+        await AnswerWithTheContext(r, mode);
+      };
+      var usual = ServerEvalFeatureContext.BuildLimit;
+      ServerEvalFeatureContext.BuildLimit = Ms(200);
+      try
+      {
+        var policy = new ReconnectPolicy {InitialDelay = Ms(20), ServerErrorDelay = Ms(20), MaxDelay = Ms(100)};
+        var config = Mode(Config(ServerKey, new ConnectionOptions {ReconnectPolicy = policy}), mode, Ms(100));
+        var context = config.NewContext().UserKey("ling");
+        var building = context.Build();
+        await Task.Delay(100);
+        // a poll that fails is not waited for any longer
+        if (!refused || mode == ConnectionMode.Streaming) Assert.That(building.IsCompleted, Is.False);
+        await building.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.That(config.Readyness, Is.EqualTo(Readyness.NotReady));
+
+        up = true;
+        await Eventually(() => context["pastry"].StringValue == "userkey=ling");
+      }
+      finally
+      {
+        up = true;
+        ServerEvalFeatureContext.BuildLimit = usual;
+      }
+
+      Assert.That(usual, Is.EqualTo(TimeSpan.FromSeconds(10)));
+    }
+
+    [Test]
+    public async Task ClosingEndsTheWaitForAContext([Values] ConnectionMode mode)
+    {
+      Server.Handler = r => r.Hold();
+      var config = Mode(Config(ServerKey), mode, Ms(100));
+      var building = config.NewContext().UserKey("ling").Build();
+      await Eventually(() => Server.Requests.Length == 1);
+      Assert.That(building.IsCompleted, Is.False);
+      await config.Close();
+      await building.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    [Test]
+    public async Task AContextOvertakenByAnotherWaitsForTheNewest([Values] ConnectionMode mode,
+      [Values("ling", null)] string first, [Values] bool failed)
+    {
+      var releaseFirst = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      var releaseOrm = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      Server.Handler = async r =>
+      {
+        var orm = r.Header("x-featurehub") == "userkey=orm";
+        if (failed && !orm)
+        {
+          await r.Answer(503);
+          return;
+        }
+
+        await (orm ? releaseOrm : releaseFirst).Task;
+        await AnswerWithTheContext(r, mode);
+      };
+      // the first is not retried during the test
+      var policy = new ReconnectPolicy {InitialDelay = Ms(60000), ServerErrorDelay = Ms(60000), MaxDelay = Ms(60000)};
+      var config = Mode(Config(ServerKey, new ConnectionOptions {ReconnectPolicy = policy}), mode, Ms(60000));
+      var context = config.NewContext();
+      if (first != null) context.UserKey(first);
+
+      var overtaken = context.Build();
+      await Eventually(() => Server.Requests.Length == 1);
+      if (failed) await Task.Delay(100);
+      // a poll that fails is not waited for, so that call had finished before the change
+      var finished = failed && mode != ConnectionMode.Streaming;
+      Assert.That(overtaken.IsCompleted, Is.EqualTo(finished));
+
+      var newest = context.UserKey("orm").Build();
+      await Eventually(() => Server.Requests.Length == 2);
+      releaseFirst.SetResult(true);
+      await Task.Delay(100);
+      Assert.That((overtaken.IsCompleted, newest.IsCompleted), Is.EqualTo((finished, false)));
+
+      releaseOrm.SetResult(true);
+      await (finished ? newest : overtaken).WaitAsync(TimeSpan.FromSeconds(3));
+      Assert.That((context["pastry"].StringValue, config.Readyness), Is.EqualTo(("userkey=orm", Readyness.Ready)));
+      await newest.WaitAsync(TimeSpan.FromSeconds(3));
+    }
+
+    private static async Task AnswerWithTheContext(FakeRequest request, ConnectionMode mode)
+    {
+      var features = Feature(value: $"\"{request.Header("x-featurehub")}\"");
+      if (mode != ConnectionMode.Streaming)
+      {
+        await request.Answer(200, Environment(features));
+        return;
+      }
+
+      await request.OpenStream();
+      await request.Event("features", $"[{features}]");
+      await request.Hold();
+    }
+
     // the README warns of this
     [Test]
     public async Task UntilANewContextsFeaturesArriveTheLastOnesAreReadAndAreStale()

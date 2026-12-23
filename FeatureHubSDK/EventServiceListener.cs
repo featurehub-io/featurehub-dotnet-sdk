@@ -152,16 +152,42 @@ namespace FeatureHubSDK
       }
     }
 
+    /// <summary>
+    /// Connects for this context, and waits for its features. If another context replaces it meanwhile, waits for that
+    /// one's, as this one's will not come.
+    /// </summary>
     public Task ContextChange(string newHeader)
     {
-      newHeader = newHeader ?? "";
+      lock (_lock)
+      {
+        var change = Change(newHeader ?? "");
+        return change.IsCompleted ? change : UntilNewest(change, _arrived);
+      }
+    }
+
+    private async Task UntilNewest(Task change, TaskCompletionSource<bool> arrived)
+    {
+      while (true)
+      {
+        await change.ConfigureAwait(false);
+        lock (_lock)
+        {
+          if (_arrived == arrived) return;
+          arrived = _arrived;
+          change = arrived.Task;
+        }
+      }
+    }
+
+    private Task Change(string newHeader)
+    {
 
       lock (_lock)
       {
         if (_config.ServerEvaluation && newHeader != _header && !_closed && !_stopped)
         {
           _header = newHeader;
-          _arrived.TrySetResult(true); // nothing more will arrive for the last context
+          _arrived.TrySetResult(true); // nothing more will arrive for the last context: see UntilNewest
           _arrived = NewSignal();
           _connection?.Cancel();
           Connect();
