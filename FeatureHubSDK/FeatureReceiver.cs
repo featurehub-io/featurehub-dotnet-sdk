@@ -19,7 +19,7 @@ namespace FeatureHubSDK
 
   /// <summary>
   /// Takes what a connection receives for one context. Once the context has changed, everything is ignored, so features
-  /// that arrive late are never taken for another user's. Each method returns false if it was ignored, or could not be
+  /// that arrive late are never taken for the new context's. Each method returns false if it was ignored, or could not be
   /// used.
   /// </summary>
   public sealed class FeatureReceiver

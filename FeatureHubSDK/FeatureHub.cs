@@ -525,8 +525,8 @@ namespace FeatureHubSDK
         if (!(used = isCurrent())) return;
 
         var changes = new Changes();
-        // Those held are the last user's: whatever their versions, the first set for a new one replaces them all
-        var isNewContext = _hasFeatures && _featuresContext != ContextWanted;
+        // whatever the versions, the first set for a new context replaces all of the last one's
+        var isNewContext = HoldsLastContexts;
         // Several environments can have the same key: the highest version is used, then the last. A store is for one,
         // and adds to the end, so its last is the one made again.
         var byKey = new Dictionary<string, FeatureState>();
@@ -596,7 +596,8 @@ namespace FeatureHubSDK
         if (!(used = IsCurrent(forContext))) return;
 
         var changes = new Changes();
-        Apply(new[] {feature}, changes, Replaces.OlderVersions, source);
+        if (HoldsLastContexts) used = false;
+        else Apply(new[] {feature}, changes, Replaces.OlderVersions, source);
         Tell(changes, !_hasFeatures);
         Publish(FeatureUpdateKind.FeatureReceived, new[] {feature}, source);
       });
@@ -632,7 +633,8 @@ namespace FeatureHubSDK
         }
 
         var changes = new Changes();
-        foreach (var holder in holders) Remove(holder, changes);
+        if (HoldsLastContexts) used = false;
+        else foreach (var holder in holders) Remove(holder, changes);
         Tell(changes, !_hasFeatures);
         Publish(FeatureUpdateKind.FeatureDeleted, new[] {feature}, source);
       });
@@ -666,6 +668,12 @@ namespace FeatureHubSDK
     }
 
     private ContextOf ContextWanted => _contextDecided ? _context : null;
+
+    /// <summary>
+    /// Are the features held the last context's, as the full set for the new one has not arrived? They are still read,
+    /// so nothing of the new context's goes among them.
+    /// </summary>
+    private bool HoldsLastContexts => _hasFeatures && _featuresContext != ContextWanted;
 
     private bool IsCurrent(ContextOf forContext)
     {

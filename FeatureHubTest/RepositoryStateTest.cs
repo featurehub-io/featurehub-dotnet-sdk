@@ -36,7 +36,7 @@ namespace FeatureHubTest
       _repository.Notify(SSEResultState.Features, Set(ServerTest.Feature(version: 2, value: "\"char-siu\"")));
       _repository.Notify(SSEResultState.Bye, null);
       _repository.ContextChanging("");
-      _repository.ContextChanging("userkey=ling");
+      _repository.ContextChanging("plan=uni");
       _repository.Notify(SSEResultState.Bye, null);
       _repository.Notify(SSEResultState.Features, Set(ServerTest.Feature(version: 2, value: "\"mango\"")));
 
@@ -143,19 +143,19 @@ namespace FeatureHubTest
       void Receive(string context, string ling, int version = 1) => _repository.ForContext(context)
         .Notify(SSEResultState.Features, Set(ServerTest.Feature("ling", ling), ServerTest.Feature("orm", version: version)));
 
-      _repository.ContextChanging("userkey=ling");
-      Receive("userkey=ling", "1");
-      _repository.ContextChanging("userkey=orm");
-      Receive("userkey=orm", "2");
+      _repository.ContextChanging("plan=uni");
+      Receive("plan=uni", "1");
+      _repository.ContextChanging("plan=fwend");
+      Receive("plan=fwend", "2");
       Assert.That(_repository["ling"].StringValue, Is.EqualTo("2"));
       Assert.That(changed, Is.Empty);
 
-      Receive("userkey=orm", "3");
+      Receive("plan=fwend", "3");
       Assert.That(changed, Is.EqualTo(new[] {"ling"}));
 
       changed.Clear();
-      _repository.ContextChanging("userkey=ling");
-      Receive("userkey=ling", "1", 2);
+      _repository.ContextChanging("plan=uni");
+      Receive("plan=uni", "1", 2);
       Assert.That(changed, Is.EqualTo(new[] {"orm"}), "it has a new version");
     }
 
@@ -163,8 +163,8 @@ namespace FeatureHubTest
     public void AFailedContextChangeKeepsTheOldFeatures()
     {
       _repository.Notify(SSEResultState.Features, Set(ServerTest.Feature()));
-      _repository.ContextChanging("userkey=orm");
-      _repository.ContextChanging("userkey=ling");
+      _repository.ContextChanging("plan=fwend");
+      _repository.ContextChanging("plan=uni");
       _repository.Notify(SSEResultState.Failure, null);
       Assert.That(_repository.ConnectionFailed);
       Assert.That(_repository.Readyness, Is.EqualTo(Readyness.Stale));

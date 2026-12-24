@@ -246,6 +246,8 @@ namespace FeatureHubSDK
     /// </summary>
     public bool ServerEvaluation { get; }
 
+    internal OneUser User { get; } = new OneUser();
+
     #region how to connect
 
     public IFeatureHubConfig UsePolling(int timeout = 360) => UsePassivePolling(TimeSpan.FromSeconds(timeout));
@@ -311,7 +313,7 @@ namespace FeatureHubSDK
 
       var active = mode == ConnectionMode.ActivePolling;
       return _featuresUrl != null
-        ? (IEdgeService) new FeatureSnapshotClient(repository, _featuresUrl, ServerEvaluation, active, interval, Options)
+        ? (IEdgeService) new FeatureSnapshotClient(repository, _featuresUrl, ServerEvaluation, active, interval, Options) {User = User}
         : new EdgeClientPoll(repository, this, active, interval);
     }
 

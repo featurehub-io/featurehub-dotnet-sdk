@@ -71,6 +71,9 @@ namespace FeatureHubTest
       return context.Build();
     }
 
+    // a server evaluated key is for one user, always, so only their own attributes change
+    private static EvaluationContext OnPlan(string plan) => EvaluationContext.Builder().Set("plan", plan).Build();
+
     private static string Summary<T>(FlagEvaluationDetails<T> d) =>
       $"{d.Value} {d.Reason} {d.Variant ?? "-"}{(d.ErrorType == ErrorType.None ? "" : " " + d.ErrorType)}";
 
@@ -260,12 +263,12 @@ namespace FeatureHubTest
     public async Task AContextWhoseRequestFailedIsAskedForAgain()
     {
       var asked = 0;
-      Server.Handler = r => r.Header("x-featurehub") == "userkey=orm" && Interlocked.Increment(ref asked) == 1 ? r.Answer(503) : Echo(r);
+      Server.Handler = r => r.Header("x-featurehub") == "plan=fwend" && Interlocked.Increment(ref asked) == 1 ? r.Answer(503) : Echo(r);
       await Provide(Polling(ServerKey, 100), 50);
-      Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x", Context("orm"))), Is.EqualTo("x ERROR - ProviderNotReady"));
+      Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x", OnPlan("fwend"))), Is.EqualTo("x ERROR - ProviderNotReady"));
       await Task.Delay(120);
-      await Eventually(() => _client.GetStringValueAsync("pastry", "x", Context("orm")).Result == "userkey=orm");
-      Assert.That(Server.Requests.Count(r => r.Header("x-featurehub") == "userkey=orm"), Is.EqualTo(2));
+      await Eventually(() => _client.GetStringValueAsync("pastry", "x", OnPlan("fwend")).Result == "plan=fwend");
+      Assert.That(Server.Requests.Count(r => r.Header("x-featurehub") == "plan=fwend"), Is.EqualTo(2));
     }
 
     [Test]
@@ -274,8 +277,8 @@ namespace FeatureHubTest
       var value = "tofu";
       Server.Handler = r => r.Answer(200, Environment(Feature(value: $"\"{value} {r.Header("x-featurehub")}\"")));
       await Provide(Config(ServerKey).UseActivePolling(TimeSpan.FromMilliseconds(50)));
-      Assert.That(await _client.GetStringValueAsync("pastry", "x", Context("ling")), Is.EqualTo("tofu userkey=ling"));
-      Assert.That(await _client.GetStringValueAsync("pastry", "x", Context("orm")), Is.EqualTo("tofu userkey=orm"));
+      Assert.That(await _client.GetStringValueAsync("pastry", "x", OnPlan("uni")), Is.EqualTo("tofu plan=uni"));
+      Assert.That(await _client.GetStringValueAsync("pastry", "x", OnPlan("fwend")), Is.EqualTo("tofu plan=fwend"));
       await Task.Delay(200);
       Assert.That(_events, Is.EqualTo(new[] {"Ready"}));
 
@@ -355,9 +358,9 @@ namespace FeatureHubTest
         await Echo(r);
       };
       await Provide(Polling(ServerKey));
-      var users = Enumerable.Range(0, 30).Select(i => i % 3 == 0 ? "ling" : i % 3 == 1 ? "orm" : "chago").ToList();
-      var values = await Task.WhenAll(users.Select(u => _client.GetStringValueAsync("pastry", "x", Context(u))));
-      Assert.That(values, Is.EqualTo(users.Select(u => "userkey=" + u)));
+      var plans = Enumerable.Range(0, 30).Select(i => i % 3 == 0 ? "uni" : i % 3 == 1 ? "fwend" : "chago").ToList();
+      var values = await Task.WhenAll(plans.Select(u => _client.GetStringValueAsync("pastry", "x", OnPlan(u))));
+      Assert.That(values, Is.EqualTo(plans.Select(u => "plan=" + u)));
       Assert.That(_events, Has.None.EqualTo("Stale"));
     }
 
@@ -386,20 +389,20 @@ namespace FeatureHubTest
 
       var readers = Enumerable.Range(0, 16).Select(i => Task.Run(async () =>
       {
-        var user = i % 2 == 0 ? "ling" : "orm";
+        var plan = i % 2 == 0 ? "uni" : "fwend";
         while (Running())
         {
-          var value = await _client.GetStringValueAsync("pastry", "x", Context(user));
-          if (value == "userkey=" + user) Interlocked.Increment(ref right);
-          else if (value != "x") wrong.Enqueue($"{user} read {value}");
+          var value = await _client.GetStringValueAsync("pastry", "x", OnPlan(plan));
+          if (value == "plan=" + plan) Interlocked.Increment(ref right);
+          else if (value != "x") wrong.Enqueue($"{plan} read {value}");
           else await Task.Delay(1); // or an answer at once leaves no thread for the features to arrive on
         }
       })).ToList();
       if (applicationChangesItToo)
       {
-        readers.AddRange(new[] {"ling", "orm", "chago"}.Select(user => Task.Run(async () =>
+        readers.AddRange(new[] {"uni", "fwend", "chago"}.Select(plan => Task.Run(async () =>
         {
-          while (Running()) await config.NewContext().UserKey(user).Build();
+          while (Running()) await config.NewContext().Attr("plan", plan).Build();
         })));
       }
 
@@ -414,32 +417,32 @@ namespace FeatureHubTest
       var config = Config(ServerKey);
       config.EdgeService = new Unreliable();
       var repository = (FeatureHubRepository) config.Repository;
-      void Arrive(string user)
+      void Arrive(string plan)
       {
-        repository.ContextChanging("userkey=" + user);
-        repository.ForContext("userkey=" + user)
-          .Notify(SSEResultState.Features, $"[{Feature(value: $"\"userkey={user}\"")}]");
+        repository.ContextChanging("plan=" + plan);
+        repository.ForContext("plan=" + plan)
+          .Notify(SSEResultState.Features, $"[{Feature(value: $"\"plan={plan}\"")}]");
       }
 
-      Arrive("ling");
+      Arrive("uni");
       var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(20)});
       _providers.Add(provider);
-      await provider.InitializeAsync(Context("ling"));
+      await provider.InitializeAsync(OnPlan("uni"));
 
       var clock = Stopwatch.StartNew();
       var changing = Task.Run(() =>
       {
         while (clock.ElapsedMilliseconds < 2000)
         {
-          Arrive("orm");
-          Arrive("ling");
+          Arrive("fwend");
+          Arrive("uni");
         }
       });
       int right = 0, wrong = 0;
       while (!changing.IsCompleted)
       {
-        var read = (await provider.ResolveStringValueAsync("pastry", "x", Context("ling"))).Value;
-        if (read == "userkey=ling") right++;
+        var read = (await provider.ResolveStringValueAsync("pastry", "x", OnPlan("uni"))).Value;
+        if (read == "plan=uni") right++;
         else if (read != "x") wrong++;
       }
 
@@ -454,7 +457,7 @@ namespace FeatureHubTest
       var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
       Server.Handler = async r =>
       {
-        if (r.Header("x-featurehub") == "userkey=orm")
+        if (r.Header("x-featurehub") == "plan=fwend")
         {
           if (!fails) await release.Task;
           else
@@ -478,17 +481,17 @@ namespace FeatureHubTest
       var config = Config(ServerKey);
       if (mode == ConnectionMode.ActivePolling) config.UseActivePolling(interval);
       if (mode == ConnectionMode.PassivePolling) config.UsePassivePolling(interval);
-      await config.NewContext().UserKey("ling").Build();
-      await Eventually(() => config.Repository["pastry"].StringValue == "userkey=ling");
+      await config.NewContext().Attr("plan", "uni").Build();
+      await Eventually(() => config.Repository["pastry"].StringValue == "plan=uni");
 
       var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(100)});
       async Task<string> Read()
       {
-        var read = await provider.ResolveStringValueAsync("pastry", "x", Context("orm"));
+        var read = await provider.ResolveStringValueAsync("pastry", "x", OnPlan("fwend"));
         return $"{read.Value} {read.ErrorType}";
       }
 
-      var starting = provider.InitializeAsync(Context("orm"));
+      var starting = provider.InitializeAsync(OnPlan("fwend"));
       Assert.That(await Read(), Is.EqualTo("x ProviderNotReady"));
       Assert.ThrowsAsync<GeneralException>(() => starting);
       Assert.That(await Read(), Is.EqualTo("x ProviderNotReady"));
@@ -496,7 +499,7 @@ namespace FeatureHubTest
 
       var reading = Read();
       release.SetResult(true);
-      Assert.That(await reading, Is.EqualTo("userkey=orm None"));
+      Assert.That(await reading, Is.EqualTo("plan=fwend None"));
     }
 
     [Test]
@@ -505,28 +508,28 @@ namespace FeatureHubTest
       var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
       Server.Handler = async r =>
       {
-        if (r.Header("x-featurehub") == "userkey=orm") await release.Task;
+        if (r.Header("x-featurehub") == "plan=fwend") await release.Task;
         await Echo(r);
       };
       await Provide(Polling(ServerKey), 1000);
-      Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x", Context("orm"))), Is.EqualTo("x ERROR - ProviderNotReady"));
+      Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x", OnPlan("fwend"))), Is.EqualTo("x ERROR - ProviderNotReady"));
       release.SetResult(true);
-      Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x", Context("orm"))), Is.EqualTo("userkey=orm STATIC -"));
-      Assert.That(Server.Requests.Count(r => r.Header("x-featurehub") == "userkey=orm"), Is.EqualTo(1));
+      Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x", OnPlan("fwend"))), Is.EqualTo("plan=fwend STATIC -"));
+      Assert.That(Server.Requests.Count(r => r.Header("x-featurehub") == "plan=fwend"), Is.EqualTo(1));
     }
 
     [Test]
     public async Task OnceStoppedOnlyTheHeldContextResolves()
     {
-      Server.Handler = r => r.Header("x-featurehub") == "userkey=orm" ? r.Answer(401) : Echo(r);
+      Server.Handler = r => r.Header("x-featurehub") == "plan=fwend" ? r.Answer(401) : Echo(r);
       await Provide(Polling(ServerKey));
-      Assert.That(await _client.GetStringValueAsync("pastry", "x", Context("ling")), Is.EqualTo("userkey=ling"));
-      foreach (var user in new[] {"orm", "chago"})
+      Assert.That(await _client.GetStringValueAsync("pastry", "x", OnPlan("uni")), Is.EqualTo("plan=uni"));
+      foreach (var plan in new[] {"fwend", "chago"})
       {
-        Assert.That((await _client.GetStringDetailsAsync("pastry", "x", Context(user))).ErrorType, Is.EqualTo(ErrorType.ProviderNotReady));
+        Assert.That((await _client.GetStringDetailsAsync("pastry", "x", OnPlan(plan))).ErrorType, Is.EqualTo(ErrorType.ProviderNotReady));
       }
 
-      Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x", Context("ling"))), Is.EqualTo("userkey=ling STATIC -"));
+      Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x", OnPlan("uni"))), Is.EqualTo("plan=uni STATIC -"));
       Assert.That(Server.Requests.Length, Is.EqualTo(3));
       await Eventually(() => _events.Count(e => e == "Stale") == 1);
     }
@@ -548,7 +551,7 @@ namespace FeatureHubTest
       config.AddUsagePlugin(broken.Object).AddUsagePlugin(recorder);
       new FeatureHubProvider(config).Track("too early");
       var provider = await Provide(config);
-      await _client.GetStringValueAsync("pastry", "x", Context("chago"));
+      await _client.GetStringValueAsync("pastry", "x", Context("lingling"));
       var requests = Server.Requests.Length;
 
       _client.Track("checkout-complete", Context("lingling", "NZ"), TrackingEventDetails.Builder().SetValue(99.95).Set("currency", "NZD").Build());
@@ -559,8 +562,8 @@ namespace FeatureHubTest
       var checkout = recorder.Events[0];
       Assert.That(checkout.ContextAttributes.Single().Key, Is.EqualTo("country"));
       Assert.That((checkout.AdditionalParams["value"], checkout.AdditionalParams["currency"]), Is.EqualTo((99.95, "NZD")));
-      Assert.That(checkout.FeatureValues["pastry"], Is.EqualTo("userkey=chago"));
-      Assert.That(await _client.GetStringValueAsync("pastry", "x", Context("chago")), Is.EqualTo("userkey=chago"));
+      Assert.That(checkout.FeatureValues["pastry"], Is.EqualTo("userkey=lingling"));
+      Assert.That(await _client.GetStringValueAsync("pastry", "x", Context("lingling")), Is.EqualTo("userkey=lingling"));
       Assert.That(Server.Requests.Length, Is.EqualTo(requests));
 
       await provider.ShutdownAsync();

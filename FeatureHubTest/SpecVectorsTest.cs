@@ -104,6 +104,8 @@ namespace FeatureHubTest
     [TestCase("STRING", "REGEX", "['^\\\\u12$']", "u12", true)]
     [TestCase("STRING", "REGEX", "['^\\\\u{2}$']", "uu", true)]
     [TestCase("STRING", "REGEX", "['^\\\\u0041$']", "A", true)]
+    [TestCase("STRING", "REGEX", "['^[\\\\u{2}]$']", "2", true)]
+    [TestCase("STRING", "REGEX", "['^\\\\\\\\u{2}$']", "\\uu", true)]
     // unicode_vectors
     [TestCase("STRING", "EQUALS", "['\u00e9']", "e\u0301", false)]
     [TestCase("STRING", "NOT_EQUALS", "['\u00e9']", "e\u0301", true)]

@@ -66,6 +66,7 @@ namespace FeatureHubSDK
 
     private protected ConnectionOptions Options { get; }
     private protected abstract bool SendsContext { get; }
+    internal OneUser User { get; set; } = new OneUser();
 
     /// <summary>
     /// The attributes behind the header the next ContextChange is given.
@@ -222,7 +223,20 @@ namespace FeatureHubSDK
     /// </summary>
     public Task ContextChange(string header)
     {
-      if (SendsContext) (_repository as FeatureHubRepository)?.ContextChanging(header);
+      if (SendsContext)
+      {
+        try
+        {
+          User.Check(header);
+        }
+        catch (AnotherUserException e)
+        {
+          return Task.FromException(e);
+        }
+
+        (_repository as FeatureHubRepository)?.ContextChanging(header);
+      }
+
       var change = Change(header);
       return change.IsCompleted ? change : UntilNewest(change);
     }
@@ -459,6 +473,7 @@ namespace FeatureHubSDK
     {
       _config = config;
       _host = EdgeHost.Of(config);
+      User = ServerEvalFeatureContext.OneUserOf(config);
       Options.CheckHttpClient();
       repositoryContext.ServerSideEvaluation = config.ServerEvaluation;
     }

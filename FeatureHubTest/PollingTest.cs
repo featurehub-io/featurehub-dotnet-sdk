@@ -122,11 +122,11 @@ namespace FeatureHubTest
       Server.Handler = r => r.Number == 2 ? r.Answer(503) : r.Number == 1 ? r.Answer(200, Environment(more: ",\"pollInterval\":30")) : r.Answer(200, Environment());
       var config = Config(ServerKey).UsePassivePolling(TimeSpan.FromSeconds(60));
       var poll = (EdgeClientPoll) config.EdgeService;
-      await poll.ContextChange("userkey=ling");
+      await poll.ContextChange("plan=uni");
       Assert.That(poll.TimeoutSeconds, Is.EqualTo(30));
-      await poll.ContextChange("userkey=orm");
+      await poll.ContextChange("plan=fwend");
       Assert.That(poll.TimeoutSeconds, Is.EqualTo(30));
-      await poll.ContextChange("userkey=chago");
+      await poll.ContextChange("plan=chago");
       Assert.That(poll.TimeoutSeconds, Is.EqualTo(60));
     }
 
@@ -196,10 +196,10 @@ namespace FeatureHubTest
     {
       Server.Handler = r => r.Answer(200, Environment(), $"ETag: \"{r.Number}\"");
       var poll = Config(ServerKey).UsePassivePolling(Ms(1)).EdgeService;
-      await poll.ContextChange("userkey=ling");
+      await poll.ContextChange("plan=uni");
       await Task.Delay(5);
       await poll.Poll();
-      await poll.ContextChange("userkey=orm");
+      await poll.ContextChange("plan=fwend");
       Assert.That(Server.Requests.Select(r => r.Header("If-None-Match")), Is.EqualTo(new[] {null, "\"1\"", null}));
     }
 
@@ -213,27 +213,27 @@ namespace FeatureHubTest
         await r.Answer(200, Environment(Feature(value: $"\"{r.Header("x-featurehub")}\"")), $"ETag: \"{r.Number}\"");
       };
       var config = Config(ServerKey).UsePassivePolling(Ms(60000));
-      var first = config.NewContext().UserKey("ling").Build();
+      var first = config.NewContext().Attr("plan", "uni").Build();
       await Eventually(() => Server.Requests.Length == 1);
-      var second = config.NewContext().UserKey("orm").Build();
+      var second = config.NewContext().Attr("plan", "fwend").Build();
       release.SetResult(true);
       await Task.WhenAll(first, second);
 
-      Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("userkey=orm"));
+      Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("plan=fwend"));
       Assert.That(((EdgeClientPoll) config.EdgeService).Etag, Is.EqualTo("\"2\""));
     }
 
     [Test]
     public async Task GoingBackToAContextFetchesItAgain()
     {
-      Server.Handler = r => r.Header("x-featurehub") == "userkey=orm" ? r.Answer(503)
+      Server.Handler = r => r.Header("x-featurehub") == "plan=fwend" ? r.Answer(503)
         : r.Header("If-None-Match") != null ? r.Answer(304)
-        : r.Answer(200, Environment(), "ETag: \"ling\"");
+        : r.Answer(200, Environment(), "ETag: \"uni\"");
       var config = Config(ServerKey).UsePassivePolling(Ms(60000));
-      var context = await config.NewContext().UserKey("ling").Build();
-      await context.UserKey("orm").Build();
+      var context = await config.NewContext().Attr("plan", "uni").Build();
+      await context.Attr("plan", "fwend").Build();
       Assert.That(config.Readyness, Is.EqualTo(Readyness.Stale));
-      await context.UserKey("ling").Build();
+      await context.Attr("plan", "uni").Build();
 
       Assert.That(config.Readyness, Is.EqualTo(Readyness.Ready));
       Assert.That(Server.Requests.Select(r => r.Header("If-None-Match")), Is.All.Null);
@@ -249,26 +249,26 @@ namespace FeatureHubTest
         await r.Answer(200, Environment(Feature(value: $"\"{r.Header("x-featurehub")}\"")));
       };
       var config = Config(ServerKey).UsePassivePolling(Ms(60000));
-      await config.NewContext().UserKey("ling").Build();
-      var first = config.NewContext().UserKey("orm").Build();
-      var second = config.NewContext().UserKey("orm").Build();
+      await config.NewContext().Attr("plan", "uni").Build();
+      var first = config.NewContext().Attr("plan", "fwend").Build();
+      var second = config.NewContext().Attr("plan", "fwend").Build();
       await Eventually(() => Server.Requests.Length == 2);
       await Task.Delay(50);
       Assert.That(second.IsCompleted, Is.False);
 
       release.SetResult(true);
-      Assert.That((await second)["pastry"].StringValue, Is.EqualTo("userkey=orm"));
+      Assert.That((await second)["pastry"].StringValue, Is.EqualTo("plan=fwend"));
       await first;
       Assert.That(Server.Requests.Length, Is.EqualTo(2));
     }
 
     [Test]
-    public async Task AskingAgainAfterAFailureTriesAgain([Values(0, 60000)] int interval, [Values("ling", null)] string user)
+    public async Task AskingAgainAfterAFailureTriesAgain([Values(0, 60000)] int interval, [Values("uni", null)] string plan)
     {
       Server.Handler = r => r.Number == 1 ? r.Answer(503)
         : r.Answer(200, Environment(Feature(value: $"\"{r.Header("x-featurehub")}\"")));
       var config = Config(ServerKey).UsePassivePolling(Ms(interval));
-      IClientContext Context() => user == null ? config.NewContext() : config.NewContext().UserKey(user);
+      IClientContext Context() => plan == null ? config.NewContext() : config.NewContext().Attr("plan", plan);
       var context = await Context().Build();
       Assert.That(config.Readyness, Is.EqualTo(Readyness.NotReady));
       _ = context["pastry"].StringValue;
@@ -302,7 +302,7 @@ namespace FeatureHubTest
       var other = config.NewContext(new FeatureHubRepository());
       foreach (var context in new[] {one, other})
       {
-        await context.UserKey("ling").Build();
+        await context.Attr("plan", "uni").Build();
         _ = context["pastry"].StringValue;
       }
 
@@ -335,15 +335,15 @@ namespace FeatureHubTest
     {
       Server.Handler = r => r.Answer(200, Environment(Feature(value: $"\"{r.Header("x-featurehub")}\"")));
       var config = Config(ServerKey).UseActivePolling(Ms(30));
-      var context = await config.NewContext().UserKey("ling").Build();
+      var context = await config.NewContext().Attr("plan", "uni").Build();
       config.EdgeService.Close();
       await Task.Delay(100);
       var before = Server.Requests.Length;
-      await context.UserKey("orm").Build();
+      await context.Attr("plan", "fwend").Build();
       await Task.Delay(100);
 
       Assert.That(Server.Requests.Length, Is.EqualTo(before + 1));
-      Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("userkey=orm"));
+      Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("plan=fwend"));
     }
 
     // one-connection
@@ -363,7 +363,7 @@ namespace FeatureHubTest
         await r.Hold();
       };
       var config = Mode(Config(ServerKey), mode, Ms(60000));
-      var context = config.NewContext(ownRepository ? new FeatureHubRepository() : null).UserKey("ling");
+      var context = config.NewContext(ownRepository ? new FeatureHubRepository() : null).Attr("plan", "uni");
       using (var together = new Barrier(20))
       {
         await Task.WhenAll(Enumerable.Range(0, 20).Select(_ => Task.Factory.StartNew(() =>
@@ -386,7 +386,7 @@ namespace FeatureHubTest
     {
       Server.Handler = r => r.Answer(status, Environment());
       var config = Mode(Config(ServerKey), active ? ConnectionMode.ActivePolling : ConnectionMode.PassivePolling, Ms(interval));
-      await config.NewContext().UserKey("ling").Build();
+      await config.NewContext().Attr("plan", "uni").Build();
       await config.Init();
       await Task.Delay(50);
       Assert.That(Server.Requests.Length, Is.EqualTo(1));
@@ -401,7 +401,7 @@ namespace FeatureHubTest
       {
         var config = Mode(Config(ServerKey), active ? ConnectionMode.ActivePolling : ConnectionMode.PassivePolling, Ms(interval));
         var connecting = config.Init();
-        await config.NewContext().UserKey($"ling{i}").Build();
+        await config.NewContext().Attr("plan", $"uni{i}").Build();
         await connecting;
       }
 
@@ -430,9 +430,9 @@ namespace FeatureHubTest
       {
         var config = Mode(Config(ServerKey), mode, Ms(interval));
         if (started && status == 200) await config.Init();
-        var building = Enumerable.Range(0, 10).Select(n => config.NewContext().UserKey($"ling{i}-{n}").Build()).ToArray();
+        var building = Enumerable.Range(0, 10).Select(n => config.NewContext().Attr("plan", $"uni{i}-{n}").Build()).ToArray();
         if (status == 200 || mode != ConnectionMode.Streaming) await Task.WhenAll(building);
-        if (status == 200) Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo($"userkey=ling{i}-9"));
+        if (status == 200) Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo($"plan=uni{i}-9"));
       }
 
       await Task.Delay(50);
@@ -455,7 +455,7 @@ namespace FeatureHubTest
           await r.Event("ack", "{}");
         }
 
-        if (r.Header("x-featurehub") == "userkey=orm") await release.Task;
+        if (r.Header("x-featurehub") == "plan=fwend") await release.Task;
         if (mode != ConnectionMode.Streaming)
         {
           await r.Answer(200, Environment(features));
@@ -466,17 +466,17 @@ namespace FeatureHubTest
         await r.Hold();
       };
       var config = Mode(Config(ServerKey), mode, Ms(60000));
-      var context = await config.NewContext().UserKey("ling").Build();
-      Assert.That(context["pastry"].StringValue, Is.EqualTo("userkey=ling"));
+      var context = await config.NewContext().Attr("plan", "uni").Build();
+      Assert.That(context["pastry"].StringValue, Is.EqualTo("plan=uni"));
 
-      var building = context.UserKey("orm").Build();
+      var building = context.Attr("plan", "fwend").Build();
       await Eventually(() => Server.Requests.Length == 2);
       await Task.Delay(100);
       Assert.That((building.IsCompleted, context["pastry"].StringValue, config.Readyness),
-        Is.EqualTo((false, "userkey=ling", Readyness.Stale)));
+        Is.EqualTo((false, "plan=uni", Readyness.Stale)));
       release.SetResult(true);
       await building;
-      Assert.That((context["pastry"].StringValue, config.Readyness), Is.EqualTo(("userkey=orm", Readyness.Ready)));
+      Assert.That((context["pastry"].StringValue, config.Readyness), Is.EqualTo(("plan=fwend", Readyness.Ready)));
     }
 
     [Test]
@@ -500,7 +500,7 @@ namespace FeatureHubTest
       {
         var policy = new ReconnectPolicy {InitialDelay = Ms(20), ServerErrorDelay = Ms(20), MaxDelay = Ms(100)};
         var config = Mode(Config(ServerKey, new ConnectionOptions {ReconnectPolicy = policy}), mode, Ms(100));
-        var context = config.NewContext().UserKey("ling");
+        var context = config.NewContext().Attr("plan", "uni");
         var building = context.Build();
         await Task.Delay(100);
         // a poll that fails is not waited for any longer
@@ -509,7 +509,7 @@ namespace FeatureHubTest
         Assert.That(config.Readyness, Is.EqualTo(Readyness.NotReady));
 
         up = true;
-        await Eventually(() => context["pastry"].StringValue == "userkey=ling");
+        await Eventually(() => context["pastry"].StringValue == "plan=uni");
       }
       finally
       {
@@ -525,7 +525,7 @@ namespace FeatureHubTest
     {
       Server.Handler = r => r.Hold();
       var config = Mode(Config(ServerKey), mode, Ms(100));
-      var building = config.NewContext().UserKey("ling").Build();
+      var building = config.NewContext().Attr("plan", "uni").Build();
       await Eventually(() => Server.Requests.Length == 1);
       Assert.That(building.IsCompleted, Is.False);
       await config.Close();
@@ -534,27 +534,27 @@ namespace FeatureHubTest
 
     [Test]
     public async Task AContextOvertakenByAnotherWaitsForTheNewest([Values] ConnectionMode mode,
-      [Values("ling", null)] string first, [Values] bool failed)
+      [Values("uni", null)] string first, [Values] bool failed)
     {
       var releaseFirst = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-      var releaseOrm = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      var releaseFwend = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
       Server.Handler = async r =>
       {
-        var orm = r.Header("x-featurehub") == "userkey=orm";
-        if (failed && !orm)
+        var fwend = r.Header("x-featurehub") == "plan=fwend";
+        if (failed && !fwend)
         {
           await r.Answer(503);
           return;
         }
 
-        await (orm ? releaseOrm : releaseFirst).Task;
+        await (fwend ? releaseFwend : releaseFirst).Task;
         await AnswerWithTheContext(r, mode);
       };
       // the first is not retried during the test
       var policy = new ReconnectPolicy {InitialDelay = Ms(60000), ServerErrorDelay = Ms(60000), MaxDelay = Ms(60000)};
       var config = Mode(Config(ServerKey, new ConnectionOptions {ReconnectPolicy = policy}), mode, Ms(60000));
       var context = config.NewContext();
-      if (first != null) context.UserKey(first);
+      if (first != null) context.Attr("plan", first);
 
       var overtaken = context.Build();
       await Eventually(() => Server.Requests.Length == 1);
@@ -563,15 +563,15 @@ namespace FeatureHubTest
       var finished = failed && mode != ConnectionMode.Streaming;
       Assert.That(overtaken.IsCompleted, Is.EqualTo(finished));
 
-      var newest = context.UserKey("orm").Build();
+      var newest = context.Attr("plan", "fwend").Build();
       await Eventually(() => Server.Requests.Length == 2);
       releaseFirst.SetResult(true);
       await Task.Delay(100);
       Assert.That((overtaken.IsCompleted, newest.IsCompleted), Is.EqualTo((finished, false)));
 
-      releaseOrm.SetResult(true);
+      releaseFwend.SetResult(true);
       await (finished ? newest : overtaken).WaitAsync(TimeSpan.FromSeconds(3));
-      Assert.That((context["pastry"].StringValue, config.Readyness), Is.EqualTo(("userkey=orm", Readyness.Ready)));
+      Assert.That((context["pastry"].StringValue, config.Readyness), Is.EqualTo(("plan=fwend", Readyness.Ready)));
       await newest.WaitAsync(TimeSpan.FromSeconds(3));
     }
 
@@ -600,14 +600,14 @@ namespace FeatureHubTest
         await r.Answer(r.Number == 2 ? 503 : 200, Environment(Feature(value: $"\"{r.Header("x-featurehub")}\"")));
       };
       var config = Config(ServerKey).UsePassivePolling(Ms(60000));
-      var context = await config.NewContext().UserKey("ling").Build();
-      var building = context.UserKey("orm").Build();
-      Assert.That((context["pastry"].StringValue, config.Readyness), Is.EqualTo(("userkey=ling", Readyness.Stale)));
+      var context = await config.NewContext().Attr("plan", "uni").Build();
+      var building = context.Attr("plan", "fwend").Build();
+      Assert.That((context["pastry"].StringValue, config.Readyness), Is.EqualTo(("plan=uni", Readyness.Stale)));
       release.SetResult(true);
       await building;
-      Assert.That((context["pastry"].StringValue, config.Readyness), Is.EqualTo(("userkey=ling", Readyness.Stale)));
+      Assert.That((context["pastry"].StringValue, config.Readyness), Is.EqualTo(("plan=uni", Readyness.Stale)));
       await context.Build();
-      Assert.That((context["pastry"].StringValue, config.Readyness), Is.EqualTo(("userkey=orm", Readyness.Ready)));
+      Assert.That((context["pastry"].StringValue, config.Readyness), Is.EqualTo(("plan=fwend", Readyness.Ready)));
     }
 
     [Test]
@@ -620,7 +620,7 @@ namespace FeatureHubTest
         await r.Answer(503);
       };
       var config = Mode(Config(ServerKey), active ? ConnectionMode.ActivePolling : ConnectionMode.PassivePolling, Ms(60000));
-      var all = Enumerable.Range(0, 20).Select(_ => config.NewContext().UserKey("orm").Build()).ToArray();
+      var all = Enumerable.Range(0, 20).Select(_ => config.NewContext().Attr("plan", "fwend").Build()).ToArray();
       await Eventually(() => Server.Requests.Length == 1);
       release.SetResult(true);
       await Task.WhenAll(all);
@@ -643,7 +643,7 @@ namespace FeatureHubTest
       var context = New();
       if (started)
       {
-        _ = context.UserKey("ling").Build();
+        _ = context.Attr("plan", "uni").Build();
         _ = context["pastry"].StringValue;
         await Eventually(() => Server.Requests.Length > 1 || mode == ConnectionMode.PassivePolling && Server.Requests.Length == 1);
       }
@@ -654,7 +654,7 @@ namespace FeatureHubTest
 
       foreach (var built in new[] {context, New()})
       {
-        await built.UserKey("orm").Build();
+        await built.Attr("plan", "fwend").Build();
         Assert.That(built["pastry"].StringValue, Is.Null);
       }
 
@@ -669,10 +669,10 @@ namespace FeatureHubTest
       Server.Handler = r => r.Hold();
       var config = Config(ServerKey).UsePassivePolling(Ms(10));
       var context = config.NewContext();
-      var ling = context.UserKey("ling").Build();
+      var uni = context.Attr("plan", "uni").Build();
       await Eventually(() => Server.Requests.Length == 1);
       await config.Close();
-      Assert.That(await Task.WhenAny(ling, Task.Delay(5000)), Is.SameAs(ling));
+      Assert.That(await Task.WhenAny(uni, Task.Delay(5000)), Is.SameAs(uni));
       await Eventually(() => Server.Requests[0].Closed.IsCancellationRequested);
     }
 
@@ -683,11 +683,11 @@ namespace FeatureHubTest
     {
       var up = !first;
       Server.Handler = r => up ? r.Answer(200, Environment(Feature(value: $"\"{r.Header("x-featurehub")}\""))) : r.Answer(503);
-      var context = await Config(ServerKey).UsePassivePolling(Ms(100)).NewContext().UserKey("ling").Build();
+      var context = await Config(ServerKey).UsePassivePolling(Ms(100)).NewContext().Attr("plan", "uni").Build();
       if (!first)
       {
         up = false;
-        await context.UserKey("orm").Build();
+        await context.Attr("plan", "fwend").Build();
       }
 
       var before = Server.Requests.Length;
@@ -698,7 +698,7 @@ namespace FeatureHubTest
       up = true;
       await Task.Delay(120);
       for (var i = 0; i < 20; i++) _ = context[key].StringValue;
-      await Eventually(() => context.Repository["pastry"].StringValue == (first ? "userkey=ling" : "userkey=orm"));
+      await Eventually(() => context.Repository["pastry"].StringValue == (first ? "plan=uni" : "plan=fwend"));
       Assert.That(Server.Requests.Length, Is.EqualTo(before + 1));
     }
 

@@ -152,7 +152,18 @@ namespace FeatureHubSDK
         Log.Warn(this, $"featurehub: the initial context is not used: {e.Message}");
       }
 
-      ChangeContext(edge, attributes);
+      var used = false;
+      try
+      {
+        used = _config.User.Start(attributes.Header);
+      }
+      catch (AnotherUserException e)
+      {
+        Log.Warn(this, $"featurehub: the initial context is not used: {e.Message}");
+      }
+
+      if (used) ChangeContext(edge, attributes);
+      else Observe(edge.Poll()); // the application has already used the configuration
     }
 
     private void ChangeContext(IEdgeService edge, EvaluationAttributes context)
@@ -300,6 +311,13 @@ namespace FeatureHubSDK
           return Error(ErrorType.ProviderFatal, "FeatureHub rejected the connection.");
         }
 
+        EvaluationAttributes attributes = null;
+        if (_config.ServerEvaluation)
+        {
+          attributes = Map(context);
+          _config.User.Claim(attributes.Header);
+        }
+
         if (!_repository.HasFeatures)
         {
           // when polling passively, nothing else asks for them again
@@ -307,7 +325,7 @@ namespace FeatureHubSDK
           return Error(ErrorType.ProviderNotReady, "There are no features yet.");
         }
 
-        var attributes = Map(context);
+        attributes = attributes ?? Map(context);
         FeatureEvaluation evaluation;
         if (_config.ServerEvaluation)
         {

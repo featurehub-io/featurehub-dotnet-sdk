@@ -85,6 +85,7 @@ namespace FeatureHubSDK
     private readonly TimeSpan _connectTimeout;
     private readonly EdgeHost _host;
     private readonly HttpClient _http;
+    private readonly OneUser _user;
 
     private readonly object _lock = new object();
     private CancellationTokenSource _connection; // null until started
@@ -98,6 +99,7 @@ namespace FeatureHubSDK
       _repository = repository;
       _config = config;
       _host = EdgeHost.Of(config);
+      _user = ServerEvalFeatureContext.OneUserOf(config);
       _options = EdgeFeatureHubConfig.OptionsOf(config);
       _policy = _options.ReconnectPolicy ?? EnvironmentSettings.ReconnectPolicy();
       _policy.Validate();
@@ -160,7 +162,20 @@ namespace FeatureHubSDK
     /// </summary>
     public Task ContextChange(string newHeader)
     {
-      if (_config.ServerEvaluation) (_repository as FeatureHubRepository)?.ContextChanging(newHeader);
+      if (_config.ServerEvaluation)
+      {
+        try
+        {
+          _user.Check(newHeader);
+        }
+        catch (AnotherUserException e)
+        {
+          return Task.FromException(e);
+        }
+
+        (_repository as FeatureHubRepository)?.ContextChanging(newHeader);
+      }
+
       lock (_lock)
       {
         var change = Change(newHeader ?? "");
@@ -251,6 +266,8 @@ namespace FeatureHubSDK
         _arrived = arrived;
         _cancel = cancel;
         _receiver = new FeatureReceiver(owner._repository, owner._config.ServerEvaluation ? header : null);
+        // until this context's features arrive we have none of its events, and an id would say that we do
+        _missedAnEvent = owner._config.ServerEvaluation;
       }
 
       public async Task Run()

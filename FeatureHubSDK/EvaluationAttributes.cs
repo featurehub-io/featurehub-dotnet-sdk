@@ -6,12 +6,16 @@ using System.Linq;
 namespace FeatureHubSDK
 {
   /// <summary>
-  /// A context has a value FeatureHub cannot use: an object, or a list holding one.
+  /// A context cannot be used: it has a value that is an object, or a list holding one, or see AnotherUserException.
   /// </summary>
   public class InvalidContextException : Exception
   {
     public InvalidContextException(string key) : base(
       $"Context attribute '{key}' must be a string, number, boolean or date-time, or a list of those.")
+    {
+    }
+
+    private protected InvalidContextException(string message, Exception cause) : base(message, cause)
     {
     }
   }

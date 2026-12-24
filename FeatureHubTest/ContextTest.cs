@@ -72,8 +72,8 @@ namespace FeatureHubTest
       ClassicAssert.NotNull(ctx["fred"]);
       ClassicAssert.AreEqual(edgeStub, ctx.EdgeService);
 
-      await ctx.Clear().Build();
-      ClassicAssert.AreEqual("", edgeStub.header);
+      await ctx.Clear().UserKey("tv-show").Build();
+      ClassicAssert.AreEqual("userkey=tv-show", edgeStub.header);
     }
 
     [Test]

@@ -60,7 +60,10 @@ There is an example ASP.NET server in the [`ToDoWebApiOpenFeature`](https://gith
 
 With a server-evaluated key only one context's features are held at a time. When that user's
 context changes, the next evaluation fetches its features and waits for them. If you have more than one user you must use
-a client-evaluated key.
+a client-evaluated key: the first evaluation (or the context you initialise with, if it has a targeting key) says who the user
+is, and any with another targeting key, or without one, gives your default and an `INVALID_CONTEXT` error. So give the targeting
+key with every evaluation, or in OpenFeature's global context: if the first has none then the user is anonymous, and your real
+user is refused.
 
 ### Directly
 
@@ -166,7 +169,7 @@ Do not give your `HttpClient` default headers called `x-featurehub`, `If-None-Ma
 
 If you write your own connection (`IEdgeService`) and use a server-evaluated key, give what you receive to
 `repository.ForContext(header)`, with the header that `ContextChange` was given, rather than to the repository itself. Features that
-arrive after the context has changed again are then ignored, not taken for the new user's.
+arrive after the context has changed again are then ignored, not taken for the new context's.
 
 ## Rollout strategies
 FeatureHub supports rollout strategies that are applied to individual feature values in a specific environment. This includes support of preset rules, e.g. per **_user key_**, **_country_**, **_device type_**, **_platform type_** as well as **_percentage splits_** rules and custom rules that you can create according to your application needs.
@@ -222,10 +225,15 @@ special header (`x-featurehub`), get the features for the new context, and wait 
 > **Warning:** a server-evaluated key is for **one user, one configuration (or OpenFeature provider) and one context**.
 > Never, ever use more. A server that handles many users needs a **client-evaluated** key.
 >
+> The SDK enforces this. The first context you build says who the user is, and `Build()` with another user key then throws an
+> `AnotherUserException`: nothing is fetched, and the context goes back to what it was. Having no user key counts as a user of
+> its own, so signing in and signing out are refused too. Close the configuration and create a new one for the new user. The
+> user's other attributes, such as their country, can change.
+>
 > When you change that context's attributes, reading a feature gives its _previous_ value until the new features arrive.
 > That is so while `Build()` is running, and also after it returns if the features did not arrive, as `Build()` does not
 > throw: a poll can fail, and `Build()` waits no longer than 10 seconds. Features that arrive later are
-> still used. The values from before are the same user's own. They can only be another user's if you break the rule above.
+> still used. The values from before are the same user's own.
 >
 > To know that the values are for the new attributes, wait for `Build()` and then check that `config.Readyness` is
 > `Ready`. The OpenFeature provider gives your default until the right features arrive.
@@ -391,6 +399,8 @@ Check these:
  reconnect no longer makes it `NotReady`.
 - Contexts from one config share one connection. With a server-evaluated key they therefore share one set of features: those of the
  last context built. Use such a key with one user, one configuration and one context only.
+- A server-evaluated key now refuses a second user: `Build()` throws an `AnotherUserException` if the user key is not the first
+ one. An application where users sign in and out must close the configuration and create a new one each time.
 - `Build()` with a server-evaluated key waits at most 10 seconds for the features, and if the context changes again
  meanwhile it waits for the newest one's.
 - Polling intervals must be at least 5 seconds, or 0, which now means only once.

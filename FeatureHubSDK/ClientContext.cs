@@ -204,11 +204,16 @@ namespace FeatureHubSDK
     private readonly object _connecting = new object();
     private IEdgeService _currentEdgeService;
     private string _xHeader;
+    private readonly OneUser _user;
+    private Dictionary<string, List<string>> _built = new Dictionary<string, List<string>>();
 
     public ServerEvalFeatureContext(IFeatureRepositoryContext repository, IFeatureHubConfig config, EdgeServiceSource edgeServiceSource) : base(repository, config)
     {
       _edgeServiceSource = edgeServiceSource;
+      _user = OneUserOf(config);
     }
+
+    internal static OneUser OneUserOf(IFeatureHubConfig config) => (config as EdgeFeatureHubConfig)?.User ?? new OneUser();
 
     public override IFeature this[string name]
     {
@@ -221,9 +226,27 @@ namespace FeatureHubSDK
       }
     }
 
+    /// <summary>
+    /// Gets the features for this context, and waits for them.
+    /// </summary>
+    /// <exception cref="AnotherUserException">the user key is not the one this configuration was first used with. The
+    /// context goes back to what it was when it was last built</exception>
     public override async Task<IClientContext> Build()
     {
       var newHeader = ContextHeader.XFeatureHubHeader(_attributes);
+      try
+      {
+        _user.Claim(newHeader);
+      }
+      catch (AnotherUserException)
+      {
+        var built = _built;
+        _attributes.Clear();
+        foreach (var attribute in built) _attributes[attribute.Key] = attribute.Value;
+        throw;
+      }
+
+      _built = new Dictionary<string, List<string>>(_attributes);
 
       if (_repository is FeatureHubRepository repository)
       {

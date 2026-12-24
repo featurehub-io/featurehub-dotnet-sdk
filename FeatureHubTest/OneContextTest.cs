@@ -11,7 +11,8 @@ using NUnit.Framework;
 namespace FeatureHubTest
 {
   /// <summary>
-  /// featurehub-protocol.yaml providers.context_change.requests: what a request says, and what it brings, is for one context
+  /// featurehub-protocol.yaml providers.context_change.requests: what a request says, and what it brings, is for one context.
+  /// A server evaluated key is for one user, always: here their plan changes, from uni to fwend.
   /// </summary>
   class OneContextTest : ServerTest
   {
@@ -46,11 +47,11 @@ namespace FeatureHubTest
       var context = config.NewContext();
       for (var wait = 0; wait <= 30; wait++)
       {
-        var ling = context.UserKey("ling" + wait).Build();
+        var uni = context.Attr("plan", "uni" + wait).Build();
         if (wait > 0) await Task.Delay(wait);
-        await context.UserKey("orm" + wait).Build();
-        await ling;
-        Assert.That(context["pastry"].StringValue, Is.EqualTo("userkey=orm" + wait));
+        await context.Attr("plan", "fwend" + wait).Build();
+        await uni;
+        Assert.That(context["pastry"].StringValue, Is.EqualTo("plan=fwend" + wait));
       }
 
       Assert.That(Server.Requests.Length, Is.GreaterThanOrEqualTo(31));
@@ -68,9 +69,9 @@ namespace FeatureHubTest
       var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
       Server.Handler = async r =>
       {
-        var ling = r.Header("x-featurehub") == "userkey=ling";
-        if (ling) await release.Task;
-        if (!ling && !rejectedToo) await Send(r, mode, "X-Shop: kwong");
+        var uni = r.Header("x-featurehub") == "plan=uni";
+        if (uni) await release.Task;
+        if (!uni && !rejectedToo) await Send(r, mode, "X-Shop: kwong");
         else if (!stale) await r.Answer(403);
         else if (mode != ConnectionMode.Streaming) await r.Answer(236, Environment());
         else
@@ -85,17 +86,17 @@ namespace FeatureHubTest
       var repository = (FeatureHubRepository) config.Repository;
       var events = new ConcurrentQueue<ConnectionEvent>();
       config.AddConnectionEventListener(events.Enqueue);
-      _ = config.NewContext().UserKey("ling").Build();
+      _ = config.NewContext().Attr("plan", "uni").Build();
       await Eventually(() => Server.Requests.Length == 1);
 
       // the first thing that Build() does
-      repository.ContextChanging("userkey=orm");
+      repository.ContextChanging("plan=fwend");
       release.SetResult(true);
       await Task.Delay(100);
       Assert.That((config.ConnectionFailed, config.EnvironmentStale, repository.HasFeatures), Is.EqualTo((false, false, false)));
 
-      var orm = await config.NewContext().UserKey("orm").Build();
-      Assert.That(Server.Requests.Last().Header("x-featurehub"), Is.EqualTo("userkey=orm"));
+      var fwend = await config.NewContext().Attr("plan", "fwend").Build();
+      Assert.That(Server.Requests.Last().Header("x-featurehub"), Is.EqualTo("plan=fwend"));
       if (rejectedToo)
       {
         await Eventually(() => events.Count == 1);
@@ -103,7 +104,7 @@ namespace FeatureHubTest
         return;
       }
 
-      Assert.That(orm["pastry"].StringValue, Is.EqualTo("userkey=orm"));
+      Assert.That(fwend["pastry"].StringValue, Is.EqualTo("plan=fwend"));
       Assert.That(config.Readyness, Is.EqualTo(Readyness.Ready));
       Assert.That(events, Is.Empty);
     }
@@ -116,38 +117,38 @@ namespace FeatureHubTest
       IFeatureRepositoryContext given = repository;
       FeatureState State(string value, string key = "pastry") => SpecVectorsTest.State("id-" + key, 1, key, value);
 
-      repository.ContextChanging("userkey=ling");
-      var ling = given.ForContext("userkey=ling");
-      Assert.That(ling.UpdateFeatures(new[] {State("tofu")}));
-      repository.ContextChanging("userkey=orm");
+      repository.ContextChanging("plan=uni");
+      var uni = given.ForContext("plan=uni");
+      Assert.That(uni.UpdateFeatures(new[] {State("tofu")}));
+      repository.ContextChanging("plan=fwend");
 
-      Assert.That(ling.UpdateFeatures(new[] {State("late")}), Is.False);
-      Assert.That(ling.UpdateFeature(State("late")), Is.False);
-      Assert.That(ling.DeleteFeature(State("late")), Is.False);
-      Assert.That(ling.Notify(SSEResultState.Features, $"[{Feature(value: "\"late\"")}]"), Is.False);
-      Assert.That(ling.Notify(SSEResultState.Feature, Feature(value: "\"late\"")), Is.False);
-      Assert.That(ling.Notify(SSEResultState.DeleteFeature, "{\"key\":\"pastry\"}"), Is.False);
-      Assert.That(ling.Notify(SSEResultState.Bye, null), Is.False);
-      Assert.That(ling.Notify(SSEResultState.Failure, null), Is.False);
-      Assert.That(ling.MarkEnvironmentStale(), Is.False);
+      Assert.That(uni.UpdateFeatures(new[] {State("late")}), Is.False);
+      Assert.That(uni.UpdateFeature(State("late")), Is.False);
+      Assert.That(uni.DeleteFeature(State("late")), Is.False);
+      Assert.That(uni.Notify(SSEResultState.Features, $"[{Feature(value: "\"late\"")}]"), Is.False);
+      Assert.That(uni.Notify(SSEResultState.Feature, Feature(value: "\"late\"")), Is.False);
+      Assert.That(uni.Notify(SSEResultState.DeleteFeature, "{\"key\":\"pastry\"}"), Is.False);
+      Assert.That(uni.Notify(SSEResultState.Bye, null), Is.False);
+      Assert.That(uni.Notify(SSEResultState.Failure, null), Is.False);
+      Assert.That(uni.MarkEnvironmentStale(), Is.False);
       Assert.That((repository["pastry"].StringValue, repository.Readyness, repository.StoppedForGood),
         Is.EqualTo(("tofu", Readyness.Stale, false)));
 
-      var orm = given.ForContext("userkey=orm");
-      Assert.That(orm.UpdateFeatures(new[] {State("char-siu")}));
+      var fwend = given.ForContext("plan=fwend");
+      Assert.That(fwend.UpdateFeatures(new[] {State("char-siu")}));
       Assert.That((repository["pastry"].StringValue, repository.Readyness), Is.EqualTo(("char-siu", Readyness.Ready)));
-      Assert.That(orm.Notify(SSEResultState.Failure, null));
+      Assert.That(fwend.Notify(SSEResultState.Failure, null));
       Assert.That(repository.ConnectionFailed);
     }
 
-    private static FeatureState For(string user, int version, string key = "pastry", string id = "1") =>
-      SpecVectorsTest.State(id, version, key, user);
+    private static FeatureState For(string plan, int version, string key = "pastry", string id = "1") =>
+      SpecVectorsTest.State(id, version, key, plan);
 
-    private static FeatureHubRepository Holding(string user, params FeatureState[] features)
+    private static FeatureHubRepository Holding(string plan, params FeatureState[] features)
     {
       var repository = new FeatureHubRepository();
-      repository.ContextChanging("userkey=" + user);
-      repository.ForContext("userkey=" + user).UpdateFeatures(features);
+      repository.ContextChanging("plan=" + plan);
+      repository.ForContext("plan=" + plan).UpdateFeatures(features);
       return repository;
     }
 
@@ -156,13 +157,103 @@ namespace FeatureHubTest
     public void ANewContextsFirstSetReplacesTheLastOnesWhateverTheVersions(
       [Values(FeatureSources.Edge, FeatureSources.Redis)] string source, [Values] bool andBack)
     {
-      var repository = Holding("ling", For("ling", 5));
-      repository.ContextChanging("userkey=orm");
-      if (andBack) repository.ContextChanging("userkey=ling");
-      repository.UpdateFeatures(new[] {For("orm", 4)}, source);
-      Assert.That(repository["pastry"].StringValue, Is.EqualTo("orm"));
+      var repository = Holding("uni", For("uni", 5));
+      repository.ContextChanging("plan=fwend");
+      if (andBack) repository.ContextChanging("plan=uni");
+      repository.UpdateFeatures(new[] {For("fwend", 4)}, source);
+      Assert.That(repository["pastry"].StringValue, Is.EqualTo("fwend"));
       repository.UpdateFeatures(new[] {For("late", 3)}, source);
-      Assert.That(repository["pastry"].StringValue, Is.EqualTo("orm"));
+      Assert.That(repository["pastry"].StringValue, Is.EqualTo("fwend"));
+    }
+
+    // new-context-single-update
+    [Test]
+    public async Task ASingleUpdateDoesNotGoAmongTheLastContextsFeatures(
+      [Values(FeatureSources.Edge, FeatureSources.Redis)] string source, [Values] bool stops, [Values] bool raw)
+    {
+      var repository = Holding("uni", For("uni", 1), For("uni", 1, "tofu", "2"));
+      var told = new ConcurrentQueue<string>();
+      repository["pastry"].FeatureUpdateHandler += (s, f) => told.Enqueue("pastry");
+      repository["tofu"].FeatureUpdateHandler += (s, f) => told.Enqueue("tofu");
+      repository["chago"].FeatureUpdateHandler += (s, f) => told.Enqueue("chago");
+      repository.NewFeatureHandler += (s, r) => told.Enqueue("new");
+      repository.FeaturesChangedHandler += (s, keys) => told.Enqueue("changed");
+      var updates = new ConcurrentQueue<FeatureUpdateKind>();
+      repository.AddFeatureUpdateListener(u => updates.Enqueue(u.Kind));
+      string Held() => string.Join(" ", new[] {"pastry", "tofu", "chago"}.Select(k => repository[k].StringValue ?? "-"));
+
+      repository.ContextChanging("plan=fwend");
+      var fwend = repository.ForContext("plan=fwend");
+      void Update(FeatureState feature)
+      {
+        if (source != FeatureSources.Edge) repository.UpdateFeature(feature, source);
+        else if (raw) fwend.Notify(SSEResultState.Feature, FeatureStateJson.Write(feature).ToString());
+        else fwend.UpdateFeature(feature);
+      }
+
+      void Delete(FeatureState feature)
+      {
+        if (source != FeatureSources.Edge) repository.DeleteFeature(feature, source);
+        else if (raw) fwend.Notify(SSEResultState.DeleteFeature, FeatureStateJson.Write(feature).ToString());
+        else fwend.DeleteFeature(feature);
+      }
+
+      Update(For("fwend", 2));
+      Update(For("fwend", 1, "chago", "3"));
+      Delete(For("fwend", 1, "tofu", "2"));
+      Assert.That(Held(), Is.EqualTo("uni uni -"));
+      Assert.That(told, Is.Empty);
+      await Eventually(() => updates.Count == 3, "a store is still told");
+
+      if (stops)
+      {
+        fwend.Notify(SSEResultState.Failure, null);
+        repository.ContextChanging("plan=uni");
+        var (state, feature) = await repository.WaitForContext("plan=uni", "pastry", TimeSpan.FromSeconds(1), default);
+        Assert.That((state, feature?.Value), Is.EqualTo((FeatureHubRepository.ContextState.Held, (object) "uni")));
+        return;
+      }
+
+      fwend.UpdateFeatures(new[] {For("fwend", 1), For("fwend", 1, "tofu", "2")});
+      Assert.That(Held(), Is.EqualTo("fwend fwend -"));
+      Update(For("newer", 2));
+      Delete(For("fwend", 1, "tofu", "2"));
+      Assert.That(Held(), Is.EqualTo("newer - -"));
+    }
+
+    [Test]
+    public void ASingleUpdateDoesNotGoIntoTheLastContextsEmptySet()
+    {
+      var repository = Holding("uni");
+      repository.ContextChanging("plan=fwend");
+      var fwend = repository.ForContext("plan=fwend");
+      Assert.That(fwend.UpdateFeature(For("fwend", 1)), Is.False);
+      Assert.That(repository.Exists("pastry"), Is.False);
+      fwend.UpdateFeatures(new FeatureState[0]);
+      Assert.That(fwend.UpdateFeature(For("fwend", 1)));
+      Assert.That(repository["pastry"].StringValue, Is.EqualTo("fwend"));
+    }
+
+    // FeatureHub would take it that we have everything up to that event
+    [TestCase("feature"), TestCase("delete_feature"), TestCase("ack")]
+    public async Task NoEventIdIsSentUntilTheNewContextsFeaturesArrive(string type)
+    {
+      Server.Handler = async r =>
+      {
+        var changed = r.Header("x-featurehub") == "plan=fwend";
+        if (!changed || r.Number > 2)
+        {
+          await Send(r, ConnectionMode.Streaming);
+          return;
+        }
+
+        await r.OpenStream();
+        await r.Event(type, type == "ack" ? "{}" : Feature(value: "\"early\"", version: 2), "2");
+      };
+      var context = await Connect(ConnectionMode.Streaming).NewContext().Attr("plan", "uni").Build();
+      await context.Attr("plan", "fwend").Build();
+      Assert.That(context["pastry"].StringValue, Is.EqualTo("plan=fwend"));
+      Assert.That(Server.Requests.Select(r => r.Header("Last-Event-ID")), Is.EqualTo(new string[] {null, null, null}));
     }
 
     [Test]
@@ -170,8 +261,8 @@ namespace FeatureHubTest
     {
       var repository = new FeatureHubRepository();
       repository.UpdateFeatures(new[] {For("stored", 5)}, FeatureSources.Redis);
-      if (changing) repository.ContextChanging("userkey=ling");
-      repository.ForContext("userkey=ling").UpdateFeatures(new[] {For("older", 4)});
+      if (changing) repository.ContextChanging("plan=uni");
+      repository.ForContext("plan=uni").UpdateFeatures(new[] {For("older", 4)});
       Assert.That(repository["pastry"].StringValue, Is.EqualTo("stored"));
     }
 
@@ -179,29 +270,29 @@ namespace FeatureHubTest
     [Test]
     public void AStoresCopyForANewContextIsNotOutOfDate([Values] bool otherType)
     {
-      var repository = Holding("ling", otherType
-        ? SpecVectorsTest.State("1", 1, "old", 1, FeatureValueType.NUMBER) : For("ling", 1, "new"));
-      repository.ContextChanging("userkey=orm");
-      repository.UpdateFeatures(new[] {For("orm", 1, "old")}, FeatureSources.Redis);
-      Assert.That((repository["old"].StringValue, repository.Exists("new")), Is.EqualTo(("orm", false)));
+      var repository = Holding("uni", otherType
+        ? SpecVectorsTest.State("1", 1, "old", 1, FeatureValueType.NUMBER) : For("uni", 1, "new"));
+      repository.ContextChanging("plan=fwend");
+      repository.UpdateFeatures(new[] {For("fwend", 1, "old")}, FeatureSources.Redis);
+      Assert.That((repository["old"].StringValue, repository.Exists("new")), Is.EqualTo(("fwend", false)));
 
       // and FeatureHub has still sent nothing for this context
-      repository.UpdateFeature(For("orm", 1, "new"), FeatureSources.Redis);
-      Assert.That((repository["new"].StringValue, repository.Exists("old")), Is.EqualTo(("orm", false)));
-      repository.UpdateFeatures(new[] {For("orm", 1, "new")});
-      repository.UpdateFeatures(new[] {For("orm", 1, "old")}, FeatureSources.Redis);
-      Assert.That((repository["new"].StringValue, repository.Exists("old")), Is.EqualTo(("orm", false)));
+      repository.UpdateFeature(For("fwend", 1, "new"), FeatureSources.Redis);
+      Assert.That((repository["new"].StringValue, repository.Exists("old")), Is.EqualTo(("fwend", false)));
+      repository.UpdateFeatures(new[] {For("fwend", 1, "new")});
+      repository.UpdateFeatures(new[] {For("fwend", 1, "old")}, FeatureSources.Redis);
+      Assert.That((repository["new"].StringValue, repository.Exists("old")), Is.EqualTo(("fwend", false)));
     }
 
     // transport.context_of_features.changed_back
     [Test]
     public void ChangingBackIsAnotherChange()
     {
-      var repository = Holding("ling", For("ling", 1));
-      var first = repository.ForContext("userkey=ling");
-      repository.ContextChanging("userkey=orm");
-      var early = repository.ForContext("userkey=ling"); // orm's is the current one
-      repository.ContextChanging("userkey=ling");
+      var repository = Holding("uni", For("uni", 1));
+      var first = repository.ForContext("plan=uni");
+      repository.ContextChanging("plan=fwend");
+      var early = repository.ForContext("plan=uni"); // fwend's is the current one
+      repository.ContextChanging("plan=uni");
       foreach (var late in new[] {first, early})
       {
         Assert.That(late.UpdateFeatures(new[] {For("late", 9)}), Is.False);
@@ -209,8 +300,8 @@ namespace FeatureHubTest
         Assert.That(late.MarkEnvironmentStale(), Is.False);
       }
 
-      Assert.That((repository["pastry"].StringValue, repository.StoppedForGood), Is.EqualTo(("ling", false)));
-      Assert.That(repository.ForContext("userkey=ling").UpdateFeatures(new[] {For("again", 1)}));
+      Assert.That((repository["pastry"].StringValue, repository.StoppedForGood), Is.EqualTo(("uni", false)));
+      Assert.That(repository.ForContext("plan=uni").UpdateFeatures(new[] {For("again", 1)}));
       Assert.That((repository["pastry"].StringValue, repository.Readyness), Is.EqualTo(("again", Readyness.Ready)));
     }
 
@@ -229,13 +320,13 @@ namespace FeatureHubTest
         await Send(r, mode, $"ETag: \"{r.Number}\"");
       };
       var config = Connect(mode);
-      var ling = config.NewContext().UserKey("ling").Build();
+      var uni = config.NewContext().Attr("plan", "uni").Build();
       await Eventually(() => Server.Requests.Length == 1);
-      var orm = config.NewContext().UserKey("orm").Build();
-      var again = config.NewContext().UserKey("ling").Build();
+      var fwend = config.NewContext().Attr("plan", "fwend").Build();
+      var again = config.NewContext().Attr("plan", "uni").Build();
       release.SetResult(true);
-      await Task.WhenAll(ling, orm, again);
-      Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("userkey=ling"));
+      await Task.WhenAll(uni, fwend, again);
+      Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("plan=uni"));
       Assert.That((config.Readyness, config.ConnectionFailed), Is.EqualTo((Readyness.Ready, false)));
       Assert.That(Server.Requests.Select(r => r.Header("If-None-Match")), Is.All.Null);
     }
@@ -278,32 +369,32 @@ namespace FeatureHubTest
       {
         if (mode != ConnectionMode.Streaming)
         {
-          await r.Answer(r.Number == 1 ? 200 : 304, r.Number == 1 ? Environment() : "", "ETag: \"orm\"");
+          await r.Answer(r.Number == 1 ? 200 : 304, r.Number == 1 ? Environment() : "", "ETag: \"fwend\"");
           return;
         }
 
         await r.OpenStream();
-        await r.Event("features", $"[{Feature()}]", "orm");
+        await r.Event("features", $"[{Feature()}]", "fwend");
         if (r.Number > 1) await r.Hold();
         await r.Event("bye", "{}");
       };
       using var http = new HttpClient();
-      http.DefaultRequestHeaders.Add("X-FeatureHub", "userkey=ling");
-      http.DefaultRequestHeaders.Add("If-None-Match", "\"ling\"");
-      http.DefaultRequestHeaders.Add("Last-Event-ID", "ling");
+      http.DefaultRequestHeaders.Add("X-FeatureHub", "plan=uni");
+      http.DefaultRequestHeaders.Add("If-None-Match", "\"uni\"");
+      http.DefaultRequestHeaders.Add("Last-Event-ID", "uni");
       var config = Config(ServerKey, new ConnectionOptions {ReconnectPolicy = Quickly(), HttpClient = http});
       if (mode == ConnectionMode.ActivePolling) config.UseActivePolling(TimeSpan.FromMilliseconds(20));
       if (mode == ConnectionMode.PassivePolling) config.UsePassivePolling(TimeSpan.FromMilliseconds(1));
-      var context = await config.NewContext().UserKey("orm").Build();
+      var context = await config.NewContext().Attr("plan", "fwend").Build();
       await Eventually(() =>
       {
         _ = context["pastry"].StringValue;
         return Server.Requests.Length >= 2;
       });
 
-      Assert.That(Server.Requests.Select(r => r.Header("x-featurehub")), Is.All.EqualTo("userkey=orm"));
-      if (mode == ConnectionMode.Streaming) Assert.That(Server.Requests[1].Header("Last-Event-ID"), Is.EqualTo("orm"));
-      else Assert.That(Server.Requests[1].Header("If-None-Match"), Is.EqualTo("\"orm\""));
+      Assert.That(Server.Requests.Select(r => r.Header("x-featurehub")), Is.All.EqualTo("plan=fwend"));
+      if (mode == ConnectionMode.Streaming) Assert.That(Server.Requests[1].Header("Last-Event-ID"), Is.EqualTo("fwend"));
+      else Assert.That(Server.Requests[1].Header("If-None-Match"), Is.EqualTo("\"fwend\""));
       Assert.That(Warnings.Count(w => w.Contains("default headers")), Is.EqualTo(1));
     }
   }
