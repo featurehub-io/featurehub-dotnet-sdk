@@ -109,6 +109,54 @@ namespace FeatureHubTest
       Assert.That(events, Is.Empty);
     }
 
+    public enum Told
+    {
+      Readyness,
+      NewFeatures,
+      Feature
+    }
+
+    // the listener is told while uni's full set is being taken in
+    [Test]
+    public async Task AListenerThatChangesTheContextIsNotGivenTheLastOnesFeaturesAsTheNewOnes([Values] ConnectionMode mode,
+      [Values] Told told)
+    {
+      var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      Server.Handler = async r =>
+      {
+        if (r.Header("x-featurehub") == "plan=fwend") await release.Task;
+        await Send(r, mode, "X-Shop: kwong");
+      };
+      var config = Connect(mode);
+      var repository = (FeatureHubRepository) config.Repository;
+      var context = config.NewContext();
+      Task changed = null;
+      void Change()
+      {
+        if (changed == null) changed = context.Attr("plan", "fwend").Build();
+      }
+
+      if (told == Told.Readyness) repository.ReadynessHandler += (sender, readyness) => Change();
+      if (told == Told.NewFeatures) repository.NewFeatureHandler += (sender, r) => Change();
+      if (told == Told.Feature) repository.FeatureState("pastry").FeatureUpdateHandler += (sender, feature) => Change();
+
+      var uni = context.Attr("plan", "uni").Build();
+      await Eventually(() => changed != null && Server.Requests.Length == 2);
+      await Task.Delay(50);
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.Stale));
+      Assert.That(changed.IsCompleted, Is.False);
+      Assert.That(uni.IsCompleted, Is.False);
+      Assert.That((await repository.WaitForContext("plan=fwend", "pastry", TimeSpan.Zero, CancellationToken.None)).State,
+        Is.EqualTo(FeatureHubRepository.ContextState.Waiting));
+
+      release.SetResult(true);
+      await changed;
+      await uni;
+      Assert.That(context["pastry"].StringValue, Is.EqualTo("plan=fwend"));
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.Ready));
+      Assert.That(Server.Requests.Length, Is.EqualTo(2));
+    }
+
     // transport-late-features
     [Test]
     public void AConnectionOfYourOwnCanSayWhichContextItsFeaturesAreFor()

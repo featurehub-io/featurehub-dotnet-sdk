@@ -205,6 +205,34 @@ namespace FeatureHubTest
       await Holds("ling:1");
     }
 
+    // store-nothing-valid
+    [Test]
+    public async Task ARepairedSetIsLoadedThoughItsShaIsTheSame([Values] bool readOnly, [Values("[{}]", "{char-siu")] string unreadable)
+    {
+      var (writer, _) = await Process();
+      writer.UpdateFeatures(new[] {F("ling", 1)});
+      await Holds("ling:1");
+
+      var repository = new FeatureHubRepository();
+      var store = new RedisFeatureStore(Address,
+        new RedisFeatureStoreOptions {Prefix = "kwong", RefreshInterval = TimeSpan.FromMilliseconds(20)});
+      _stores.Add(store);
+      await store.Attach(new FeatureStoreTarget(repository, readOnly ? null : "http://localhost", $"{_environment}/ling*orm", readOnly: readOnly));
+      Assert.That(repository["ling"].StringValue, Is.EqualTo("ling1"));
+
+      async Task Set(string features) => await _database.StringSetAsync(new[]
+      {
+        new KeyValuePair<RedisKey, RedisValue>(Key, features),
+        new KeyValuePair<RedisKey, RedisValue>(Key + "_sha", ContextHeader.Sha256Hex("ling:2"))
+      });
+
+      await Set(unreadable);
+      await Task.Delay(100);
+      Assert.That(repository["ling"].StringValue, Is.EqualTo("ling1"));
+      await Set(FeatureSetJson.Write(new[] {F("ling", 2)}));
+      await ServerTest.Eventually(() => repository["ling"].StringValue == "ling2");
+    }
+
     [Test]
     public async Task FeaturesThatRedisLostAreWrittenWholeByTheNextUpdate()
     {

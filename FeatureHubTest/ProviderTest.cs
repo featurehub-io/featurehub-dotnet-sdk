@@ -584,5 +584,22 @@ namespace FeatureHubTest
       await provider.ShutdownAsync();
       await Eventually(() => Server.Requests[0].Closed.IsCancellationRequested);
     }
+
+    // the provider's listener has yet to be told when it is shut down
+    [Test]
+    public async Task AStaleFromBeforeAShutdownNeverArrivesAfterwards([Values] bool closesConfig)
+    {
+      var config = Polling();
+      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {CloseConfigOnShutdown = closesConfig});
+      _providers.Add(provider);
+      config.AddConnectionEventListener(_ => provider.ShutdownAsync().Wait());
+      await provider.InitializeAsync(EvaluationContext.Empty);
+      await Task.Delay(150);
+      ((FeatureHubRepository) config.Repository).MarkEnvironmentStale();
+
+      await provider.InitializeAsync(EvaluationContext.Empty);
+      await Task.Delay(300);
+      Assert.That(provider.GetEventChannel().Reader.TryRead(out var _), Is.False);
+    }
   }
 }

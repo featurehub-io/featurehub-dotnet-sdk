@@ -199,6 +199,37 @@ namespace FeatureHubTest
       await store.Close();
     }
 
+    // store-nothing-valid
+    [Test]
+    public async Task NothingValidIsUnreadableAndIsLoadedOnceRepaired([Values] bool isCache, [Values] bool readOnly,
+      [Values("[{}]", "[null]", "[{\"key\":\"ling\"}, 1]")] string nothingValid)
+    {
+      _server.Set(Json("ling:1"));
+      var store = new Store(_server, isCache, Every(10));
+      await (readOnly ? AttachReadOnly(store) : Attach(store));
+
+      _server.Set(nothingValid);
+      var reads = store.Reads;
+      await ServerTest.Eventually(() => store.Reads > reads + 3);
+      Assert.That(Text(_repository.HeldFeatures()), Is.EqualTo("ling:1"));
+
+      _server.Set(Json("ling:2 orm:1"));
+      await ServerTest.Eventually(() => Text(_repository.HeldFeatures()) == "ling:2 orm:1");
+      await store.Close();
+    }
+
+    // store-set-with-nothing-valid
+    [Test]
+    public async Task WhatIsNotValidIsSkippedBesideWhatIs([Values] bool readOnly,
+      [Values("{}", "null", "1", "\"tofu\"", "[]")] string notValid)
+    {
+      _server.Set($"[{notValid},{Json("ling:1 orm:1").Substring(1)}");
+      var store = new Store(_server, false);
+      await (readOnly ? AttachReadOnly(store) : Attach(store));
+      Assert.That(Text(_repository.HeldFeatures()), Is.EqualTo("ling:1 orm:1"));
+      await store.Close();
+    }
+
     [Test]
     public async Task AReadOnlyProviderBecomesReadyLate([Values] bool isCache, [Values] bool outOfReach)
     {

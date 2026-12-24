@@ -240,6 +240,20 @@ namespace FeatureHubTest
       await Holds("ling:1");
     }
 
+    // store-nothing-valid
+    [Test]
+    public async Task NothingValidIsIgnoredUntilRepaired()
+    {
+      NeedsMemcache();
+      Set(FeatureSetJson.Write(new[] {F("ling", 1)}));
+      var repository = await Process(20);
+      Set("[{}]");
+      await Task.Delay(100);
+      Assert.That(repository["ling"].StringValue, Is.EqualTo("ling1"));
+      Set(FeatureSetJson.Write(new[] {F("ling", 2)}));
+      await ServerTest.Eventually(() => repository["ling"].StringValue == "ling2");
+    }
+
     [Test]
     public async Task TooManyFeaturesAreTriedOnce()
     {

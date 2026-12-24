@@ -212,12 +212,12 @@ namespace FeatureHubSDK
     /// <summary>
     /// Reads a set of features, skipping any that is not valid.
     /// </summary>
-    /// <returns>the features, or null if the JSON is not a list of objects, or none of them is a feature</returns>
+    /// <returns>the features, or null if the JSON is not a list, or has entries and none of them is a feature</returns>
     public static List<FeatureState> Read(string json)
     {
       try
       {
-        if (json == null || !(FeatureStateJson.Parse(json) is JArray list) || list.Any(f => !(f is JObject))) return null;
+        if (json == null || !(FeatureStateJson.Parse(json) is JArray list)) return null;
 
         var features = FeatureStateJson.ReadValid(list);
         return features.Count == 0 && list.Count > 0 ? null : features;
