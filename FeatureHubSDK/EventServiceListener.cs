@@ -57,22 +57,12 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// Closes, as the configuration has been, so that nothing connects again.
+    /// Closes, as the configuration has been or another connection is used from now on, so that nothing connects again.
     /// </summary>
     public static void CloseForGood(this IEdgeService edge)
     {
       if (edge is PollingEdgeService polling) polling.CloseForGood();
       else edge.Close();
-    }
-
-    /// <summary>
-    /// Closes, as another connection is used from now on: what is still being fetched is no longer wanted. A context that
-    /// was built with this one can still change, and fetch its features.
-    /// </summary>
-    public static void CloseReplaced(this IEdgeService edge)
-    {
-      edge.Close();
-      (edge as PollingEdgeService)?.AbandonRequests();
     }
 
     private static void Failed(IEdgeService edge, Exception e) =>
@@ -100,7 +90,7 @@ namespace FeatureHubSDK
     private readonly object _lock = new object();
     private CancellationTokenSource _connection; // null until started
     private TaskCompletionSource<bool> _arrived = NewSignal();
-    private string _header = "";
+    private string _header; // null until there is one
     private bool _closed;
     private bool _stopped;
 
@@ -148,7 +138,11 @@ namespace FeatureHubSDK
     {
       lock (_lock)
       {
-        if (!_closed && !_stopped && _connection == null) Connect();
+        if (_closed || _stopped || _connection != null) return;
+
+        // a flag can be read before we are told of the context, and so can one with a connection that we replaced
+        if (_config.ServerEvaluation && _header == null) _header = (_repository as FeatureHubRepository)?.HeaderToAskFor;
+        Connect();
       }
     }
 
@@ -211,7 +205,7 @@ namespace FeatureHubSDK
     {
       lock (_lock)
       {
-        if (_config.ServerEvaluation && newHeader != _header && !_closed && !_stopped)
+        if (_config.ServerEvaluation && newHeader != (_header ?? "") && !_closed && !_stopped)
         {
           _header = newHeader;
           _arrived.TrySetResult(true); // nothing more will arrive for the last context: see UntilNewest
@@ -238,7 +232,7 @@ namespace FeatureHubSDK
     private void Connect()
     {
       _connection = new CancellationTokenSource();
-      var stream = new Stream(this, _header, _arrived, _connection.Token);
+      var stream = new Stream(this, _header ?? "", _arrived, _connection.Token);
       Task.Run(stream.Run);
     }
 
@@ -275,7 +269,7 @@ namespace FeatureHubSDK
         _header = header;
         _arrived = arrived;
         _cancel = cancel;
-        _receiver = new FeatureReceiver(owner._repository, owner._config.ServerEvaluation ? header : null);
+        _receiver = new FeatureReceiver(owner._repository, owner._config.ServerEvaluation ? header : null, cancel);
         // until this context's features arrive we have none of its events, and an id would say that we do
         _missedAnEvent = owner._config.ServerEvaluation;
       }

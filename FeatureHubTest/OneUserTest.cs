@@ -44,18 +44,19 @@ namespace FeatureHubTest
       var refused = Assert.ThrowsAsync<AnotherUserException>(() => change());
       Assert.That(refused, Is.InstanceOf<InvalidContextException>());
       Assert.That(refused.Message, Does.Contain("close").IgnoreCase.And.Contain("new one"));
-      Assert.That(refused.Message, Does.Not.Contain("ling").And.Not.Contain("orm"));
+      Assert.That(refused.Message, Does.Not.Contain("ling").And.Not.Contain("orm").And.Not.Contain("caf"));
     }
 
     [Test]
     public async Task AnotherUserIsRefused([Values] ConnectionMode mode, [Values] bool newContext, [Values] bool ownRepository)
     {
-      foreach (var (first, second) in new[] {("ling", "orm"), ("ling", null), (null, "orm"), ("ling", "Ling"), ("ling", ""), ("", "orm")})
+      foreach (var (first, second) in new[] {("ling", "orm"), ("ling", null), (null, "orm"), ("ling", "Ling"), ("ling", ""), ("", "orm"),
+        ("caf\u00e9", "cafe\u0301")})
       {
         var before = Server.Requests.Length;
         var config = Connect(mode);
         var context = await As(config.NewContext(), first).Attr("plan", "uni").Build();
-        var header = first == null ? "plan=uni" : "plan=uni,userkey=" + first; // an empty key is sent, but is no key
+        var header = first == null ? "plan=uni" : "plan=uni,userkey=" + Uri.EscapeDataString(first); // an empty key is sent, but is no key
         Assert.That(context["pastry"].StringValue, Is.EqualTo(header));
 
         var other = newContext ? config.NewContext(ownRepository ? new FeatureHubRepository() : null) : context;
@@ -153,14 +154,14 @@ namespace FeatureHubTest
     }
 
     [TestCase("ling", "ling", "orm"), TestCase("ling", "ling", null), TestCase(null, "ling", "orm")]
-    [TestCase(null, "ling", null), TestCase(null, null, "ling")]
+    [TestCase(null, "ling", null), TestCase(null, null, "ling"), TestCase("caf\u00e9", "caf\u00e9", "cafe\u0301")]
     public async Task AProviderRefusesAnotherUsersResolutions(string initial, string first, string second)
     {
       foreach (ConnectionMode mode in Enum.GetValues(typeof(ConnectionMode)))
       {
         var provider = new FeatureHubProvider(Connect(mode));
         await provider.InitializeAsync(User(initial));
-        var held = first == null ? "" : "userkey=" + first;
+        var held = first == null ? "" : "userkey=" + Uri.EscapeDataString(first);
         Assert.That(await Read(provider, first), Is.EqualTo(held));
         var before = Server.Requests.Length;
 

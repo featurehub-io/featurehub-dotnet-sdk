@@ -102,7 +102,11 @@ namespace FeatureHubSDK
     private long _handled;
     private bool _skipped;
     private bool _hasRead;
-    private bool _owed; // the first write after that has not succeeded yet
+
+    // The write that the first read makes, or the one for what FeatureHub sent while connecting, has not succeeded yet.
+    // Until it does nothing is loaded, as it may have what that removes.
+    private bool _owed;
+
     private string _lastSha;
     private IReadOnlyList<FeatureState> _lastFeatures;
     private IReadOnlyList<FeatureState> _knownFeatures;
@@ -264,14 +268,17 @@ namespace FeatureHubSDK
       if (_closed) return;
 
       var stored = await Read().ConfigureAwait(false);
-      if (_owed || !_hasRead && (_knownFeatures != null || _unwritten.Count > 0))
+      if (_owed && !MoreIsWaiting || !_hasRead && (_knownFeatures != null || _unwritten.Count > 0))
       {
         // The server was out of reach when these arrived, and FeatureHub may not send any more for a long time. It can
         // also answer before it can be written to.
         await Save(new FeatureState[0], f => false).ConfigureAwait(false);
+        // with no full set from anywhere, what is stored is better than nothing
+        if (!_hasRead || _owed && _repository.HasFeatures) return;
         stored = await Read().ConfigureAwait(false);
       }
 
+      if (!_hasRead && !_readOnly) _owed = MoreIsWaiting;
       _hasRead = true;
       if (stored.Features == null)
       {
@@ -309,6 +316,11 @@ namespace FeatureHubSDK
         RefreshSoon();
       }
     }
+
+    /// <summary>
+    /// Has FeatureHub sent something that this has yet to write?
+    /// </summary>
+    private bool MoreIsWaiting => _repository.FeatureHubUpdates != _handled;
 
     /// <summary>
     /// Remembers what the server has after a write. If that is not what the repository has, such as something another
@@ -448,7 +460,7 @@ namespace FeatureHubSDK
             var known = _knownFeatures ?? (_isCache ? null : _lastFeatures);
             if (known == null)
             {
-              _owed = false;
+              _owed &= MoreIsWaiting;
               return;
             }
 
@@ -463,14 +475,14 @@ namespace FeatureHubSDK
           if (result == WriteResult.Written)
           {
             RememberWritten(features, sha);
-            _owed = false;
+            _owed &= MoreIsWaiting;
             return;
           }
 
           if (result == WriteResult.TooLarge)
           {
             Log.Error(this, $"featurehub: the features are not written to {_name}, as there are too many for it to hold");
-            _owed = false;
+            _owed &= MoreIsWaiting;
             return;
           }
         }

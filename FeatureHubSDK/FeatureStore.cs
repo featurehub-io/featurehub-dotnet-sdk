@@ -132,11 +132,15 @@ namespace FeatureHubSDK
       catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is YamlException ||
                                 e is ArgumentException || e is NotSupportedException)
       {
-        Log.Error(typeof(LocalYaml), $"featurehub: {fileName} cannot be read: {e.Message}");
+        Log.Error(typeof(LocalYaml), $"featurehub: {fileName} cannot be read: {Describe(e)}");
       }
 
       return new Dictionary<string, JToken>();
     }
+
+    // What the parser says can quote the file. For an alias it does not know, it gives no position.
+    private static string Describe(Exception error) => SdkHttp.Describe(error) +
+      (error is YamlException yaml && !yaml.Start.Equals(Mark.Empty) ? $" at line {yaml.Start.Line}" : "");
 
     private static JToken Convert(YamlNode node)
     {

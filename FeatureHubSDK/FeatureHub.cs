@@ -316,6 +316,17 @@ namespace FeatureHubSDK
       }
     }
 
+    /// <summary>
+    /// How many updates FeatureHub has sent.
+    /// </summary>
+    internal long FeatureHubUpdates
+    {
+      get
+      {
+        lock (_lock) return _featureHubUpdates;
+      }
+    }
+
     #region listeners
 
     /// <summary>
@@ -474,11 +485,11 @@ namespace FeatureHubSDK
     public void UpdateFeatures(IEnumerable<FeatureState> features, string source) =>
       UpdateFeatures(features, source, null);
 
-    /// <param name="forContext">the context the features were fetched for, if the source is sent it: features for one
-    /// that has since changed are ignored</param>
+    /// <param name="from">what sent the features, if it can be replaced or is sent the context: features for one that has
+    /// since changed are ignored</param>
     /// <returns>false if they were ignored</returns>
-    internal bool UpdateFeatures(IEnumerable<FeatureState> features, string source, ContextOf forContext) =>
-      Replace(features, source, () => IsCurrent(forContext),
+    internal bool UpdateFeatures(IEnumerable<FeatureState> features, string source, Sender from) =>
+      Replace(features, source, () => IsCurrent(from),
         IsFeatureHub(source) ? Replaces.OtherFeatures : Replaces.OlderVersions);
 
     private static bool IsFeatureHub(string source) => (source ?? FeatureSources.Edge) == FeatureSources.Edge;
@@ -592,7 +603,7 @@ namespace FeatureHubSDK
       UpdateFeature(feature, source, null);
 
     /// <returns>false if it was ignored</returns>
-    internal bool UpdateFeature(FeatureState feature, string source, ContextOf forContext)
+    internal bool UpdateFeature(FeatureState feature, string source, Sender from)
     {
       if (feature?.Key == null || feature.Type == 0)
       {
@@ -603,7 +614,7 @@ namespace FeatureHubSDK
       var used = false;
       Change(() =>
       {
-        if (!(used = IsCurrent(forContext))) return;
+        if (!(used = IsCurrent(from))) return;
 
         var changes = new Changes();
         if (HoldsLastContexts) used = false;
@@ -621,14 +632,14 @@ namespace FeatureHubSDK
       DeleteFeature(feature, source, null);
 
     /// <returns>false if it was ignored</returns>
-    internal bool DeleteFeature(FeatureState feature, string source, ContextOf forContext)
+    internal bool DeleteFeature(FeatureState feature, string source, Sender from)
     {
       if (feature == null) return false;
 
       var used = false;
       Change(() =>
       {
-        if (!(used = IsCurrent(forContext))) return;
+        if (!(used = IsCurrent(from))) return;
 
         // whatever its key is now, as it may have been renamed
         var holders = string.IsNullOrEmpty(feature.Id)
@@ -668,6 +679,28 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
+    /// A request or stream of a connection.
+    /// </summary>
+    internal sealed class Sender
+    {
+      /// <summary>
+      /// What it is for. Null if the context is not sent.
+      /// </summary>
+      public readonly ContextOf Context;
+
+      /// <summary>
+      /// Cancelled once nothing it brings is wanted, as its connection has been replaced or closed.
+      /// </summary>
+      public readonly CancellationToken Replaced;
+
+      public Sender(ContextOf context, CancellationToken replaced)
+      {
+        Context = context;
+        Replaced = replaced;
+      }
+    }
+
+    /// <summary>
     /// What a request that is about to be made with this header is for. It takes no lock.
     /// </summary>
     internal ContextOf ContextFor(string header)
@@ -685,10 +718,10 @@ namespace FeatureHubSDK
     /// </summary>
     private bool HoldsLastContexts => _hasFeatures && _featuresContext != ContextWanted;
 
-    private bool IsCurrent(ContextOf forContext)
+    private bool IsCurrent(Sender from)
     {
-      if (!IsNotSuperseded(forContext)) return false;
-      if (forContext == null || _contextDecided) return true;
+      if (!IsNotSuperseded(from)) return false;
+      if (from?.Context == null || _contextDecided) return true;
 
       _contextDecided = true;
       if (_hasFeatures) _featuresContext = _context; // from a store, so the first context's
@@ -698,8 +731,8 @@ namespace FeatureHubSDK
     /// <summary>
     /// As IsCurrent, for what does not bring features, so does not decide whose they are.
     /// </summary>
-    private bool IsNotSuperseded(ContextOf forContext) =>
-      forContext == null || _context == forContext;
+    private bool IsNotSuperseded(Sender from) => from == null ||
+      !from.Replaced.IsCancellationRequested && (from.Context == null || _context == from.Context);
 
     private sealed class Incoming
     {
@@ -874,19 +907,19 @@ namespace FeatureHubSDK
     public void Notify(SSEResultState state, string data) => Notify(state, data, null);
 
     /// <returns>false if the data could not be used, or was for a context that has since changed</returns>
-    internal bool Notify(SSEResultState state, string data, ContextOf forContext)
+    internal bool Notify(SSEResultState state, string data, Sender from)
     {
       switch (state)
       {
         case SSEResultState.Failure:
-          return Fail(forContext, null);
+          return Fail(from, null);
         case SSEResultState.Features:
         case SSEResultState.Feature:
         case SSEResultState.DeleteFeature:
-          return data == null || NotifyFeatures(state, data, forContext);
+          return data == null || NotifyFeatures(state, data, from);
         default:
           // bye: the connection is being made again, and the features held are still the latest
-          lock (_lock) return IsNotSuperseded(forContext);
+          lock (_lock) return IsNotSuperseded(from);
       }
     }
 
@@ -895,12 +928,12 @@ namespace FeatureHubSDK
     /// </summary>
     /// <param name="stopping">called if it has, before anyone is told, and before the context can change</param>
     /// <returns>false if it was ignored</returns>
-    internal bool Fail(ContextOf forContext, Action stopping)
+    internal bool Fail(Sender from, Action stopping)
     {
       var used = false;
       Change(() =>
       {
-        if (!(used = IsNotSuperseded(forContext))) return;
+        if (!(used = IsNotSuperseded(from))) return;
         stopping?.Invoke();
         if (_connectionFailed) return;
         _connectionFailed = true;
@@ -913,7 +946,7 @@ namespace FeatureHubSDK
       return used;
     }
 
-    private bool NotifyFeatures(SSEResultState state, string data, ContextOf forContext)
+    private bool NotifyFeatures(SSEResultState state, string data, Sender from)
     {
       try
       {
@@ -922,11 +955,11 @@ namespace FeatureHubSDK
         {
           case SSEResultState.Features:
             if (!(json is JArray features)) throw new FormatException("the features are not a list");
-            return UpdateFeatures(FeatureStateJson.ReadValid(features), FeatureSources.Edge, forContext);
+            return UpdateFeatures(FeatureStateJson.ReadValid(features), FeatureSources.Edge, from);
           case SSEResultState.Feature:
-            return UpdateFeature(FeatureStateJson.Read(json), FeatureSources.Edge, forContext);
+            return UpdateFeature(FeatureStateJson.Read(json), FeatureSources.Edge, from);
           default:
-            return DeleteFeature(FeatureStateJson.ReadDeleted(json), FeatureSources.Edge, forContext);
+            return DeleteFeature(FeatureStateJson.ReadDeleted(json), FeatureSources.Edge, from);
         }
       }
       catch (Exception e) when (e is JsonException || e is FormatException)
@@ -943,12 +976,12 @@ namespace FeatureHubSDK
 
     /// <param name="stopping">as for Fail</param>
     /// <returns>false if it was ignored, as it was for a context that has since changed</returns>
-    internal bool MarkEnvironmentStale(ContextOf forContext, Action stopping)
+    internal bool MarkEnvironmentStale(Sender from, Action stopping)
     {
       var used = false;
       Change(() =>
       {
-        if (!(used = IsNotSuperseded(forContext))) return;
+        if (!(used = IsNotSuperseded(from))) return;
         stopping?.Invoke();
         if (_environmentStale) return;
         _environmentStale = true;
@@ -1023,6 +1056,12 @@ namespace FeatureHubSDK
         lock (_lock) return ContextWanted?.Header;
       }
     }
+
+    /// <summary>
+    /// What a connection that has not been given a context is to ask for: empty for none. It takes no lock, as this one can
+    /// be held when a connection's is taken.
+    /// </summary>
+    internal string HeaderToAskFor => _context?.Header ?? "";
 
     internal enum ContextState
     {

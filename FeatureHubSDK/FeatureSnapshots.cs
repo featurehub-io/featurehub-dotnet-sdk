@@ -197,6 +197,7 @@ namespace FeatureHubSDK
     private protected override bool SendsContext { get; }
 
     internal override void SetContext(EvaluationAttributes context) => _context = context;
+    internal override EvaluationAttributes Context => _context;
 
     /// <summary>
     /// The server's URL, with the context added to its query, sorted by name so that every SDK sends the same one. An

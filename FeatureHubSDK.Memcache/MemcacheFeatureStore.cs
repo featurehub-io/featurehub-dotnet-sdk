@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading.Tasks;
 using Enyim.Caching;
@@ -82,7 +84,7 @@ namespace FeatureHubSDK.Memcache
       var key = name + "_features";
       return key.Length <= 250 && key.All(c => c > ' ' && c <= '~')
         ? null
-        : $"Memcache does not allow the key \"{key}\", which must be 1 to 250 printable ASCII characters without spaces";
+        : "Memcache does not allow its key, which starts with the prefix and must be 1 to 250 printable ASCII characters without spaces";
     }
 
     protected override Task Open(string name)
@@ -143,7 +145,16 @@ namespace FeatureHubSDK.Memcache
       try
       {
         var node = _client.Servers.Locate(_key) ?? throw new MemcacheException("Memcache cannot be reached.");
-        var result = await node.ExecuteAsync(operation).ConfigureAwait(false);
+        IOperationResult result;
+        try
+        {
+          result = await node.ExecuteAsync(operation).ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+          throw new MemcacheException($"Memcache cannot be reached: {Kinds(e)}");
+        }
+
         answered = result.Success || operation.StatusCode > 0;
         return result;
       }
@@ -168,8 +179,21 @@ namespace FeatureHubSDK.Memcache
         return new MemcacheException($"The features could not be {what}: Memcache answered with status {operation.StatusCode}");
       }
 
-      while (result.InnerResult != null && string.IsNullOrEmpty(result.Message)) result = result.InnerResult;
-      return new MemcacheException($"The features could not be {what}: {result.Message}", result.Exception);
+      while (result.InnerResult != null && result.Exception == null) result = result.InnerResult;
+      return new MemcacheException($"The features could not be {what}: Memcache did not answer" +
+                                   (result.Exception == null ? "" : ", " + Kinds(result.Exception)));
+    }
+
+    // the client's own messages can have the server's address, or the item's key
+    private static string Kinds(Exception error)
+    {
+      var kinds = new List<string>();
+      for (var e = error; e != null; e = e.InnerException)
+      {
+        kinds.Add(e is SocketException socket ? $"{e.GetType().Name} {socket.SocketErrorCode}" : e.GetType().Name);
+      }
+
+      return string.Join(", ", kinds);
     }
 
     protected override Task CloseConnection()
@@ -194,7 +218,7 @@ namespace FeatureHubSDK.Memcache
 
   public class MemcacheException : Exception
   {
-    internal MemcacheException(string message, Exception cause = null) : base(message, cause)
+    internal MemcacheException(string message) : base(message)
     {
     }
   }

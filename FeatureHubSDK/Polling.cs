@@ -75,6 +75,11 @@ namespace FeatureHubSDK
     {
     }
 
+    /// <summary>
+    /// What SetContext was given, if it is used.
+    /// </summary>
+    internal virtual EvaluationAttributes Context => null;
+
     private protected abstract string Url(string header);
     private protected abstract void Prepare(HttpRequestMessage request, string header);
 
@@ -170,6 +175,8 @@ namespace FeatureHubSDK
 
         if (_start == null)
         {
+          // a flag can be read before we are told of the context, and so can one with a connection that we replaced
+          if (SendsContext && _header == null) _header = (_repository as FeatureHubRepository)?.HeaderToAskFor;
           _firstRequest = Task.Run(() => Request(true));
           _start = Start(_firstRequest);
           return _start;
@@ -362,7 +369,7 @@ namespace FeatureHubSDK
 
     private async Task Fetch(string header, CancellationToken context, CancellationToken cancel)
     {
-      var receiver = new FeatureReceiver(_repository, SendsContext ? header : null);
+      var receiver = new FeatureReceiver(_repository, SendsContext ? header : null, context);
       var url = Url(header);
       using (var request = SdkHttp.Request(HttpMethod.Get, url))
       {
@@ -444,20 +451,20 @@ namespace FeatureHubSDK
       _closing.Cancel();
     }
 
-    internal void AbandonRequests()
-    {
-      CancellationTokenSource context;
-      lock (_lock) context = _context;
-      context.Cancel();
-    }
-
     /// <summary>
-    /// Closes, as the configuration has been: not even a new context's features are fetched after this.
+    /// Closes, as the configuration has been or another connection is used from now on: not even a new context's features
+    /// are fetched after this, and what is still being fetched is not used.
     /// </summary>
     internal void CloseForGood()
     {
-      lock (_lock) _closedForGood = true;
-      AbandonRequests();
+      CancellationTokenSource context;
+      lock (_lock)
+      {
+        _closedForGood = true;
+        context = _context;
+      }
+
+      context.Cancel();
       Close();
     }
   }

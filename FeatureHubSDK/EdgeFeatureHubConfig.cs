@@ -84,6 +84,7 @@ namespace FeatureHubSDK
     private TimeSpan? _interval;
     private IEdgeService _edgeService;
     private bool _edgeServiceGiven;
+    private EvaluationAttributes _replacedContext; // the last one, for a connection that is not given it again
     private readonly HashSet<IEdgeService> _contextEdgeServices = new HashSet<IEdgeService>();
     private IFeatureRepositoryContext _repository;
     private Task _storesAttached;
@@ -288,11 +289,12 @@ namespace FeatureHubSDK
         _mode = mode;
         _interval = interval;
         replaced = _edgeService;
+        _replacedContext = (replaced as PollingEdgeService)?.Context ?? _replacedContext;
         _edgeService = null;
         _edgeServiceGiven = false;
       }
 
-      replaced?.CloseReplaced();
+      replaced?.CloseForGood();
       return this;
     }
 
@@ -400,7 +402,7 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// The connection, made when it is first needed. Every context shares it.
+    /// The connection, made when it is first needed. Every context shares it, and uses the new one if it is replaced.
     /// </summary>
     public IEdgeService EdgeService
     {
@@ -411,6 +413,7 @@ namespace FeatureHubSDK
           if (_edgeService == null)
           {
             _edgeService = CreateEdgeService(Repository);
+            if (_replacedContext != null) (_edgeService as PollingEdgeService)?.SetContext(_replacedContext);
             if (_closed) _edgeService.CloseForGood();
           }
 
@@ -460,6 +463,7 @@ namespace FeatureHubSDK
     public IClientContext NewContext(IFeatureRepositoryContext repository = null, EdgeServiceSource edgeServiceSource = null)
     {
       Action<IEdgeService> close = null;
+      var shares = false;
       if (edgeServiceSource == null)
       {
         lock (_lock)
@@ -467,6 +471,7 @@ namespace FeatureHubSDK
           if (repository == null || repository == Repository || _edgeServiceGiven)
           {
             edgeServiceSource = (repo, config) => EdgeService;
+            shares = true;
           }
           else
           {
@@ -483,10 +488,10 @@ namespace FeatureHubSDK
 
       if (ServerEvaluation)
       {
-        return new ServerEvalFeatureContext(repository, this, edgeServiceSource) {CloseEdgeService = close};
+        return new ServerEvalFeatureContext(repository, this, edgeServiceSource) {CloseEdgeService = close, SharesConnection = shares};
       }
 
-      return new ClientEvalFeatureContext(repository, this, edgeServiceSource) {CloseEdgeService = close};
+      return new ClientEvalFeatureContext(repository, this, edgeServiceSource) {CloseEdgeService = close, SharesConnection = shares};
     }
 
     private IEdgeService ContextEdgeService(IFeatureRepositoryContext repository)

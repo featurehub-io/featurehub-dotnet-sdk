@@ -1154,6 +1154,62 @@ namespace FeatureHubTest
       await store.Close();
     }
 
+    // store-first-write-given-up
+    [Test]
+    public async Task ARefreshLoadsNothingUntilTheFirstWriteSucceeds([Values] bool isCache, [Values] bool whileConnecting,
+      [Values("ling:1 tofu:1", null)] string stored)
+    {
+      _server.Set(Json(stored));
+      Store store;
+      if (whileConnecting)
+      {
+        var connected = new TaskCompletionSource<bool>();
+        store = new Store(_server, isCache) {BeforeOpen = () => connected.Task};
+        var attached = Attach(store);
+        _repository.UpdateFeatures(Features("ling:2 orm:1"));
+        store.BeforeWrite = () => throw new InvalidOperationException("always wonder");
+        connected.SetResult(true);
+        await attached;
+        await ServerTest.Eventually(() => _errors.Count(e => e.Contains("gave up")) == 1);
+      }
+      else
+      {
+        store = await StartsOutOfReach(isCache, () => _repository.UpdateFeatures(Features("ling:2 orm:1")));
+        store.BeforeWrite = () => throw new InvalidOperationException("always wonder");
+      }
+
+      var givenUp = _errors.Count(e => e.Contains("gave up"));
+      for (var i = 1; i <= 2; i++)
+      {
+        store.Refresh();
+        await ServerTest.Eventually(() => _errors.Count(e => e.Contains("gave up")) == givenUp + i, "tried again");
+        await Task.Delay(20);
+        Assert.That(Stored, Is.EqualTo(stored));
+        Assert.That(Held, Is.EqualTo("ling:2 orm:1"));
+      }
+
+      // another process adds one, which is only loaded once ours are written
+      _server.Set(Json(stored == null ? "fiona:1 ling:1" : "fiona:1 ling:1 tofu:1"));
+      store.Refresh();
+      await ServerTest.Eventually(() => _errors.Count(e => e.Contains("gave up")) == givenUp + 3);
+      await Task.Delay(20);
+      Assert.That(Held, Is.EqualTo("ling:2 orm:1"));
+
+      if (stored != null)
+      {
+        store.BeforeWrite = () => Task.CompletedTask;
+        store.Refresh();
+        await Holds("fiona:1 ling:2 orm:1");
+        await ServerTest.Eventually(() => Held == "fiona:1 ling:2 orm:1", "loaded");
+        await Refreshed(store);
+        _server.Set(null);
+        await Refreshed(store);
+        Assert.That(_server.Item, Is.Null);
+      }
+
+      await store.Close();
+    }
+
     [Test]
     public async Task AFirstWriteThatIsTooLargeIsNotOwed([Values] bool isCache)
     {

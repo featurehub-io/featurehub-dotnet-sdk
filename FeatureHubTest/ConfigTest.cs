@@ -558,9 +558,16 @@ namespace FeatureHubTest
           var repository = new FeatureHubRepository();
           await store.Attach(new FeatureStoreTarget(repository, "http://localhost", ClientKey));
           repository.UpdateFeatures(new[] {SpecVectorsTest.State("f1", 1, "pastry", "tofu")});
-          await Eventually(() => soFar.Any(l => l.Contains("ERR")), "it says ERR", 15000);
-          await store.Close();
-          if (own != null) await own.CloseAsync();
+          try
+          {
+            await Eventually(() => soFar.Any(l => l.Contains("ERR")), "it says ERR", 15000);
+          }
+          finally
+          {
+            await store.Close();
+            if (own != null) await own.CloseAsync();
+          }
+
           return "";
         });
 
@@ -629,6 +636,90 @@ namespace FeatureHubTest
       }
     }
 
+    // errors-in-logs: what the client library says has the server's address
+    [Test]
+    public async Task AMemcacheThatCannotBeReachedIsNotNamed([Values] bool hangsUp)
+    {
+      var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+      listener.Start();
+      var port = ((System.Net.IPEndPoint) listener.LocalEndpoint).Port;
+      if (hangsUp)
+      {
+        _ = Task.Run(async () =>
+        {
+          try
+          {
+            while (true) (await listener.AcceptTcpClientAsync()).Dispose();
+          }
+          catch (Exception)
+          {
+            // stopped
+          }
+        });
+      }
+      else
+      {
+        listener.Stop();
+      }
+
+      var logged = await Logged(async _ =>
+      {
+        var store = new FeatureHubSDK.Memcache.MemcacheFeatureStore("127.0.0.1:" + port);
+        await store.Attach(new FeatureStoreTarget(new FeatureHubRepository(), "http://localhost", ClientKey));
+        await store.Close();
+        return "";
+      });
+      listener.Stop();
+      Assert.That(logged.Any(l => l.Contains("could not")), string.Join("\n", logged));
+      foreach (var secret in new[] {"127.0.0.1", "" + port, "featurehub_kwong"})
+      {
+        Assert.That(logged.Where(l => l.Contains(secret)), Is.Empty, secret);
+      }
+    }
+
+    [Test]
+    public async Task AKeyMemcacheDoesNotAllowIsNotLogged()
+    {
+      var logged = await Logged(async _ =>
+      {
+        var store = new FeatureHubSDK.Memcache.MemcacheFeatureStore("localhost:1",
+          new FeatureHubSDK.Memcache.MemcacheFeatureStoreOptions {Prefix = "char siu"});
+        await store.Attach(new FeatureStoreTarget(new FeatureHubRepository(), "http://localhost", ClientKey));
+        await store.Close();
+        return "";
+      });
+      Assert.That(logged.Any(l => l.Contains("Memcache does not allow")));
+      Assert.That(logged.Where(l => l.Contains("kwong")), Is.Empty);
+    }
+
+    // errors-in-logs: a parser can quote the file
+    [TestCase("flagValues:\n  ling: *always-wonder\n", "AnchorNotFoundException")]
+    [TestCase("flagValues:\n  always-wonder: 1\n  always-wonder: 2\n", "")]
+    [TestCase("flagValues:\n  ling: \"always-wonder\n", "line")]
+    [TestCase("flagValues:\n  ling: @always-wonder\n", "line 2")]
+    [TestCase("flagValues:\n  ling: !<always-wonder\n", "line 2")]
+    public async Task WhatIsInAYamlFileThatCannotBeReadIsNotLogged(string yaml, string line)
+    {
+      var file = System.IO.Path.GetTempFileName();
+      try
+      {
+        System.IO.File.WriteAllText(file, yaml);
+        var logged = await Logged(async _ =>
+        {
+          var interceptor = new LocalYamlValueInterceptor(file);
+          await new LocalYamlFeatureStore(file).Attach(new FeatureStoreTarget(new FeatureHubRepository()));
+          return "" + interceptor;
+        });
+        Assert.That(logged.Where(l => l.Contains("wonder")), Is.Empty);
+        Assert.That(logged.Count(l => l.Contains("cannot be read") && l.Contains(line)), Is.EqualTo(2), string.Join("\n", logged));
+        if (line.StartsWith("Anchor")) Assert.That(logged.Where(l => l.Contains("line")), Is.Empty, "it is not known");
+      }
+      finally
+      {
+        System.IO.File.Delete(file);
+      }
+    }
+
     /// <summary>
     /// A Redis with nothing in it, that repeats its login when one command fails.
     /// </summary>
@@ -670,8 +761,11 @@ namespace FeatureHubTest
               var words = new List<string>();
               for (var i = int.Parse(count.Substring(1)); i > 0; i--)
               {
+                // by its length, as the client sends random bytes, which can be the end of a line
+                var word = new char[int.Parse((await reader.ReadLineAsync()).Substring(1))];
+                await reader.ReadBlockAsync(word);
                 await reader.ReadLineAsync();
-                words.Add(await reader.ReadLineAsync());
+                words.Add(new string(word));
               }
 
               var command = words[0].ToUpperInvariant();

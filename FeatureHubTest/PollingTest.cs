@@ -3,6 +3,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using FeatureHubSDK;
+using IO.FeatureHub.SSE.Model;
 using NUnit.Framework;
 
 namespace FeatureHubTest
@@ -38,6 +39,225 @@ namespace FeatureHubTest
       await Task.Delay(200);
       Assert.That(config.Repository.Exists("orm"), Is.False);
       Assert.That(await Task.WhenAny(building, Task.Delay(5000)), Is.SameAs(building));
+    }
+
+    // replaced-connection
+    [Test]
+    public async Task NothingFromAReplacedConnectionCounts([Values(200, 403, 236)] int status, [Values] bool isFirst,
+      [Values] bool toStreaming, [Values(ServerKey, ClientKey)] string key)
+    {
+      var old = new TaskCompletionSource<bool>();
+      var next = new TaskCompletionSource<bool>();
+      Server.Handler = async r =>
+      {
+        if (r.Number == 1)
+        {
+          await old.Task;
+          await r.Answer(status, status == 403 ? "" : Environment(Feature("pastry", "\"old\"", 9)));
+          return;
+        }
+
+        await next.Task;
+        if (!toStreaming)
+        {
+          await r.Answer(200, Environment(Feature()));
+          return;
+        }
+
+        await r.OpenStream();
+        await r.Event("features", $"[{Feature()}]");
+        await r.Hold();
+      };
+      var config = Config(key).UsePassivePolling(TimeSpan.FromMinutes(1));
+      var events = new System.Collections.Concurrent.ConcurrentQueue<ConnectionEvent>();
+      config.AddConnectionEventListener(events.Enqueue);
+      var context = config.NewContext().UserKey("ling");
+      var building = key == ServerKey ? context.Build() : config.Init();
+      await Eventually(() => Server.Requests.Length == 1);
+
+      if (toStreaming) config.UseStreaming();
+      else config.UseActivePolling(TimeSpan.FromMinutes(1));
+      var connecting = key == ServerKey ? config.NewContext().UserKey("ling").Build() : config.Init();
+      await Eventually(() => Server.Requests.Length == 2);
+      if (isFirst)
+      {
+        old.SetResult(true);
+        await Task.Delay(50);
+        Assert.That(config.Readyness, Is.EqualTo(Readyness.NotReady));
+      }
+
+      next.SetResult(true);
+      await connecting;
+      old.TrySetResult(true);
+      await Task.Delay(50);
+      Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("tofu"));
+      Assert.That((config.Readyness, events.Count), Is.EqualTo((Readyness.Ready, 0)));
+      await building;
+    }
+
+    // it can be replaced after the answer has been read, and before it is used
+    [Test]
+    public void AReplacedConnectionsReceiverIgnoresEverything([Values("userkey=ling", null)] string header)
+    {
+      var repository = new FeatureHubRepository();
+      using var replaced = new CancellationTokenSource();
+      var receiver = new FeatureReceiver(repository, header, replaced.Token);
+      var ling = SpecVectorsTest.State("ling", 1);
+      Assert.That(receiver.UpdateFeatures(new[] {ling}));
+      replaced.Cancel();
+      Assert.That(receiver.UpdateFeatures(new[] {SpecVectorsTest.State("orm", 9)}), Is.False);
+      Assert.That(receiver.UpdateFeature(SpecVectorsTest.State("ling", 9)), Is.False);
+      Assert.That(receiver.DeleteFeature(ling), Is.False);
+      Assert.That(receiver.Notify(SSEResultState.Failure, null), Is.False);
+      Assert.That(receiver.MarkEnvironmentStale(), Is.False);
+      Assert.That(repository.HeldFeatures().Select(f => (f.Id, f.VarVersion)), Is.EqualTo(new[] {("ling", 1L)}));
+      Assert.That((repository.Readyness, repository.ConnectionFailed, repository.EnvironmentStale),
+        Is.EqualTo((Readyness.Ready, false, false)));
+    }
+
+    // a stream can have an event on its way when it is replaced
+    [Test]
+    public async Task NothingFromAReplacedStreamCounts()
+    {
+      FakeRequest stream = null;
+      Server.Handler = async r =>
+      {
+        if (r.Number > 1)
+        {
+          await r.Answer(200, Environment(Feature()));
+          return;
+        }
+
+        await r.OpenStream();
+        stream = r;
+        await r.Hold();
+      };
+      var config = Config(ServerKey).UseStreaming();
+      var context = config.NewContext().UserKey("ling");
+      var building = context.Build();
+      await Eventually(() => stream != null);
+      config.UsePassivePolling(TimeSpan.FromMinutes(1));
+      await building;
+      Assert.That(context["pastry"].StringValue, Is.EqualTo("tofu"), "it waits for the connection there is now");
+    }
+
+    // The same user goes on with the context there was, in whatever way it now connects
+    [Test]
+    public async Task AContextUsesTheConnectionThatReplacedItsOwn([Values] bool changesPlan, [Values] bool toStreaming,
+      [Values] bool provider)
+    {
+      Server.Handler = async r =>
+      {
+        var feature = Feature("pastry", $"\"{r.Number} {r.Header("x-featurehub")}\"");
+        if (r.Number == 1 || !toStreaming)
+        {
+          await r.Answer(200, Environment(feature));
+          return;
+        }
+
+        await r.OpenStream();
+        await r.Event("features", $"[{feature}]");
+        await r.Hold();
+      };
+      var config = Config(ServerKey).UsePassivePolling(TimeSpan.FromMinutes(1));
+      var plan = changesPlan ? "paid" : "free";
+      if (provider)
+      {
+        OpenFeature.Model.EvaluationContext On(string p) =>
+          OpenFeature.Model.EvaluationContext.Builder().SetTargetingKey("ling").Set("plan", p).Build();
+        var openFeature = new FeatureHubProvider(config);
+        await openFeature.InitializeAsync(On("free"));
+        if (toStreaming) config.UseStreaming();
+        else config.UseActivePolling(TimeSpan.FromMinutes(1));
+        await openFeature.ResolveStringValueAsync("pastry", "x", On(plan));
+        await Eventually(() => config.Repository["pastry"].StringValue == $"2 plan={plan},userkey=ling", "new features");
+        await openFeature.ShutdownAsync();
+      }
+      else
+      {
+        var context = await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+        if (toStreaming) config.UseStreaming();
+        else config.UseActivePolling(TimeSpan.FromMinutes(1));
+        if (changesPlan) await context.Attr("plan", "paid").Build();
+        _ = context["pastry"].StringValue;
+        await Eventually(() => context["pastry"].StringValue == $"2 plan={plan},userkey=ling", "new features");
+      }
+
+      Assert.That(Server.Requests.Length, Is.EqualTo(2));
+    }
+
+    // first-request-has-context
+    [Test]
+    public async Task NoReadAsksWithoutTheContext([Values] ConnectionMode mode, [Values(0, 60)] int interval, [Values] bool held)
+    {
+      if (mode == ConnectionMode.Streaming && interval == 0) return;
+      Server.Handler = async r =>
+      {
+        await Task.Delay(50);
+        if (mode != ConnectionMode.Streaming)
+        {
+          await r.Answer(200, Environment(Feature()));
+          return;
+        }
+
+        await r.OpenStream();
+        await r.Event("features", $"[{Feature()}]");
+        await r.Hold();
+      };
+      for (var i = 0; i < 20; i++)
+      {
+        var before = Server.Requests.Length;
+        var config = Config(ServerKey);
+        if (mode == ConnectionMode.Streaming) config.UseStreaming();
+        else if (mode == ConnectionMode.ActivePolling) config.UseActivePolling(TimeSpan.FromSeconds(interval));
+        else config.UsePassivePolling(TimeSpan.FromSeconds(interval));
+        _ = config.EdgeService; // made before there is a context
+        var context = config.NewContext().UserKey("ling").Attr("plan", "free");
+        var key = held ? "pastry" : "tofu";
+        _ = context[key].StringValue;
+
+        using var stop = new CancellationTokenSource();
+        var reading = Task.Run(() =>
+        {
+          while (!stop.IsCancellationRequested) _ = context[key].StringValue;
+        });
+        await context.Build();
+        Assert.That(Server.Requests.Length, Is.EqualTo(before + 1));
+        await context.Attr("plan", "paid").Build();
+        stop.Cancel();
+        await reading;
+        Assert.That(Server.Requests.Skip(before).Select(r => r.Header("x-featurehub")),
+          Is.EqualTo(new[] {"plan=free,userkey=ling", "plan=paid,userkey=ling"}));
+        foreach (var r in Server.Requests) Assert.That(r.Url, Does.Contain("contextSha=" + ContextHeader.ContextSha(r.Header("x-featurehub"))));
+        await config.Close();
+      }
+    }
+
+    // As above, for the moment when the context has its connection, and that has not been told of the context
+    [Test]
+    public async Task AReadBeforeTheConnectionHasTheContextAsksWithIt([Values] ConnectionMode mode)
+    {
+      Server.Handler = async r =>
+      {
+        if (mode != ConnectionMode.Streaming)
+        {
+          await r.Answer(200, Environment(Feature()));
+          return;
+        }
+
+        await r.OpenStream();
+        await r.Event("features", $"[{Feature()}]");
+        await r.Hold();
+      };
+      var config = Config(ServerKey);
+      if (mode == ConnectionMode.Streaming) config.UseStreaming();
+      else if (mode == ConnectionMode.ActivePolling) config.UseActivePolling(TimeSpan.FromMinutes(1));
+      else config.UsePassivePolling(TimeSpan.FromMinutes(1));
+      ((FeatureHubRepository) config.Repository).ContextChanging("userkey=ling");
+      await config.EdgeService.Poll().WaitAsync(TimeSpan.FromSeconds(3));
+      await config.EdgeService.ContextChange("userkey=ling").WaitAsync(TimeSpan.FromSeconds(3));
+      Assert.That(Server.Requests.Select(r => r.Header("x-featurehub")), Is.EqualTo(new[] {"userkey=ling"}));
+      Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("tofu"));
     }
 
     [Test]

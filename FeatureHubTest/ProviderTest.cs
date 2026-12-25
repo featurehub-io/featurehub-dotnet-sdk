@@ -186,6 +186,7 @@ namespace FeatureHubTest
       release.SetResult(true);
       await Eventually(() => _client.ProviderStatus == ProviderStatus.Ready);
       Assert.That(await _client.GetStringValueAsync("pastry", "x"), Is.EqualTo("tofu"));
+      await Eventually(() => _events.Count == 2); // told just after the status changes
       Assert.That(_events, Is.EqualTo(new[] {"Error", "Ready"}));
     }
 
@@ -233,6 +234,7 @@ namespace FeatureHubTest
       up = true;
       await Eventually(() => _client.GetStringValueAsync("pastry", "x").Result == "tofu");
       await Eventually(() => _client.ProviderStatus == ProviderStatus.Ready);
+      await Eventually(() => _events.Count == 2); // told just after the status changes
       Assert.That(_events, Is.EqualTo(new[] {"Error", "Ready"}));
     }
 
