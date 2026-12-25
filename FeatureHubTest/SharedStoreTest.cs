@@ -398,6 +398,7 @@ namespace FeatureHubTest
     [TestCase("set", "ling:2", "ling:1", "ling:1 tofu:1", "ling:2 tofu:1")]
     [TestCase("set", "ling:1 orm:2", "ling:5 orm:1", "ling:5 orm:1", "ling:5 orm:2")]
     [TestCase("set", "", "ling:1", "ling:1", "")]
+    [TestCase("set", "ling:1", "ling:5", null, "ling:5")]
     [TestCase("feature", "tofu:1", "ling:1", "ling:2", "ling:2 tofu:1")]
     [TestCase("feature", "ling:1", "ling:2", "ling:2", null)]
     [TestCase("feature", "ling:2", "ling:1 orm:1", null, "ling:2 orm:1")]
@@ -426,6 +427,84 @@ namespace FeatureHubTest
         Assert.That(_server.Writes, Is.EqualTo(writes == null ? 0 : 1), $"isCache {isCache}");
         Stop();
       }
+    }
+
+    // redis-removes-unwritten, redis-older-set-keeps-newer and the same for Memcache: an update could not be written, and
+    // what is stored has since changed. The first four are write_vectors.
+    [TestCase("ling:1", "orm:1", "ling:1 orm:1", "ling:1", "ling:1")]
+    [TestCase("ling:1", "orm:1", "ling:1 orm:2", "ling:1", "ling:1 orm:2")]
+    [TestCase("ling:1", "ling:5", "ling:1", "ling:1", "ling:5")]
+    [TestCase("ling:1", "ling:5", null, "ling:1", "ling:5")]
+    [TestCase("ling:1", "orm:1", "ling:1 orm:1 fiona:1", "ling:1", "fiona:1 ling:1")] // it never had fiona
+    [TestCase("ling:1", "orm:1", "ling:1 orm:1", "ling:2 fiona:1", "fiona:1 ling:2")]
+    [TestCase("ling:1", "ling:5", "ling:7", "ling:1", "ling:7")]
+    [TestCase("ling:1", "ling:5", "ling:1", "ling:6", "ling:6")]
+    [TestCase(null, "orm:1", "ling:1 orm:1", "ling:1", "ling:1")] // there has been no full set
+    [TestCase(null, "orm:1", "ling:1 orm:2", "ling:1", "ling:1 orm:2")]
+    [TestCase(null, "ling:5", "ling:1", "ling:1", "ling:5")]
+    public async Task AFullSetAfterAnUpdateThatCouldNotBeWritten(string last, string lost, string stored, string set, string expected)
+    {
+      foreach (var isCache in new[] {true, false})
+      {
+        Start();
+        if (last != null) _server.Set(Json(last));
+        var store = new Store(_server, isCache) {Full = true};
+        await Attach(store);
+        _repository.UpdateFeature(Features(lost)[0]);
+        await Refreshed(store); // so that has been tried
+        store.Full = false;
+        _server.Set(Json(stored));
+
+        _repository.UpdateFeatures(Features(set));
+        await Holds(expected);
+        await Task.Delay(20);
+        Assert.That(Stored, Is.EqualTo(expected), $"isCache {isCache}");
+        await Refreshed(store);
+        Assert.That((Stored, Held), Is.EqualTo((expected, expected)), $"isCache {isCache}");
+
+        // and it is what is written again
+        _server.Set(null);
+        _repository.UpdateFeature(Features("uni:1")[0]);
+        await Holds(expected + " uni:1");
+        await store.Close();
+        Stop();
+      }
+    }
+
+    // on_update.full_set_with_older: it was renamed, so the set's is used
+    [Test]
+    public async Task AFullSetRenamesAFeatureWhoseUpdateCouldNotBeWritten([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1"));
+      var store = new Store(_server, isCache) {Full = true};
+      await Attach(store);
+      _repository.UpdateFeature(Features("ling:5")[0]);
+      await Refreshed(store);
+      store.Full = false;
+      _server.Set(null);
+
+      _repository.UpdateFeatures(new[] {SpecVectorsTest.State("ling", 1, "lingling-kwong", "tofu")});
+      await Holds("ling:1");
+      Assert.That(FeatureSetJson.Read(_server.Item).Single().Key, Is.EqualTo("lingling-kwong"));
+      Assert.That(_repository.HeldFeatures().Single().Key, Is.EqualTo("lingling-kwong"));
+      await store.Close();
+    }
+
+    // version-not-a-number
+    [Test]
+    public async Task AStoredFeatureWhoseVersionIsNotANumberIsSkipped([Values] bool isCache, [Values] bool atARefresh,
+      [Values("\"kwong\"", "\"5\"", "true", "null", "[5]")] string version)
+    {
+      if (atARefresh) _server.Set(Json("ling:1 orm:1"));
+      var wrong = Json("ling:2 orm:9").Replace("\"version\":9", "\"version\":" + version);
+      Assert.That(wrong, Does.Contain(version));
+      if (!atARefresh) _server.Set(wrong);
+      var store = new Store(_server, isCache);
+      await Attach(store);
+      _server.Set(wrong);
+      await Refreshed(store);
+      Assert.That(Held, Is.EqualTo("ling:2"));
+      await store.Close();
     }
 
     [Test]

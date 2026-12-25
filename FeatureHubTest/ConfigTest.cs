@@ -290,6 +290,36 @@ namespace FeatureHubTest
       Assert.That((await provider.ResolveStringValueAsync("pastry", "x", emptyList)).Value, Is.EqualTo("tofu"));
     }
 
+    // version-not-a-number
+    [Test]
+    public async Task AVersionThatIsNotANumberMakesAFeatureInvalid([Values] bool streaming, [Values("\"kwong\"", "\"5\"", "true", "null")] string version)
+    {
+      const string ling = "{\"id\":\"1\",\"key\":\"ling\",\"version\":2,\"type\":\"STRING\",\"value\":\"tofu\"}";
+      string Orm(string v) => $"{{\"id\":\"2\",\"key\":\"orm\",\"version\":{v},\"type\":\"STRING\",\"value\":\"mango\"}}";
+      Server.Handler = async r =>
+      {
+        if (!streaming)
+        {
+          await r.Answer(200, $"[{{\"id\":\"e\",\"features\":[{Orm(version)},{ling}]}}]");
+          return;
+        }
+
+        await r.OpenStream();
+        await r.Event("features", $"[{Orm(version)},{ling}]");
+        await r.Event("feature", ling.Replace("2,", version + ",").Replace("tofu", "char-siu"));
+        await r.Event("feature", Orm(version));
+        await r.Event("feature", ling.Replace("\"1\"", "\"3\"").Replace("ling", "uni"));
+        await Task.Delay(500);
+      };
+      var config = Config();
+      if (streaming) config.UseStreaming();
+      else config.UsePassivePolling(TimeSpan.FromMinutes(1));
+      _ = config.Init();
+      await Eventually(() => config.Repository.Exists(streaming ? "uni" : "ling"));
+      Assert.That(config.Repository["ling"].StringValue, Is.EqualTo("tofu"));
+      Assert.That(config.Repository.Exists("orm"), Is.False);
+    }
+
     // a client whose errors say everything
     private sealed class Tells : HttpMessageHandler
     {

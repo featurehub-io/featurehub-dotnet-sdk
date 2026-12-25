@@ -383,22 +383,22 @@ namespace FeatureHubSDK
       switch (update.Kind)
       {
         case FeatureUpdateKind.FeaturesReceived:
-          var kept = new HashSet<string>(update.Features.Select(f => f.Id));
+          // what this process has had so far, though some may not have been written, nor a full set have arrived
+          var before = Merge(_unwritten.Values, _knownFeatures ?? new FeatureState[0]);
+          var set = WithNewer(update.Features, before);
+          var kept = new HashSet<string>(set.Select(f => f.Id));
           var leftOut = (_lastFeatures ?? new FeatureState[0]).Where(f => !kept.Contains(f.Id)).ToList();
           var removed = new HashSet<string>(leftOut.Select(f => f.Id));
-          var before = _knownFeatures ?? new FeatureState[0];
-          _knownFeatures = update.Features;
+          _knownFeatures = set;
           _unwritten.Clear();
           _sent.Clear();
-          RememberSent(update.Features);
+          RememberSent(set);
           ToRemove(leftOut);
-          ToWrite(update.Features);
-          if (!await Save(update.Features, f => removed.Contains(f.Id)).ConfigureAwait(false))
-          {
-            // FeatureHub may have sent a later version of these than the server was last seen to have
-            ToRemove(before.Where(f => !kept.Contains(f.Id)));
-          }
-
+          // Another process may have stored one that this could not, or FeatureHub have sent a later version than the
+          // server was last seen to have. A stored copy that is newer still has been made again, and is kept.
+          ToRemove(before.Where(f => !kept.Contains(f.Id)));
+          ToWrite(set);
+          await Save(set, f => removed.Contains(f.Id)).ConfigureAwait(false);
           break;
         case FeatureUpdateKind.FeatureReceived:
           RememberSent(update.Features);
@@ -512,6 +512,18 @@ namespace FeatureHubSDK
 
       var kept = new HashSet<string>(_knownFeatures.Select(f => f.Id));
       return (_knownFeatures, f => !kept.Contains(f.Id));
+    }
+
+    /// <summary>
+    /// A full set can be out of date, from a cache for example. The repository keeps a newer version that it holds, unless
+    /// the feature was renamed, and so does the store.
+    /// </summary>
+    private static IReadOnlyList<FeatureState> WithNewer(IEnumerable<FeatureState> set, IEnumerable<FeatureState> held)
+    {
+      var newest = held.ToDictionary(f => f.Id);
+      return set.Select(f => newest.TryGetValue(f.Id, out var newer) && newer.Key == f.Key && newer.VarVersion > f.VarVersion
+        ? newer
+        : f).ToList();
     }
 
     private static IReadOnlyList<FeatureState> Merge(IEnumerable<FeatureState> incoming,
