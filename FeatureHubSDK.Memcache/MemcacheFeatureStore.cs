@@ -98,7 +98,7 @@ namespace FeatureHubSDK.Memcache
       var result = await Execute(get).ConfigureAwait(false);
       if (!result.Success)
       {
-        return get.StatusCode == NotFound ? new StoredFeatures(null, null, null) : throw Failed("read", result);
+        return get.StatusCode == NotFound ? new StoredFeatures(null, null, null) : throw Failed("read", get, result);
       }
 
       if (get.CasValue == 0 && !ReadOnly)
@@ -133,7 +133,7 @@ namespace FeatureHubSDK.Memcache
         case TooLarge:
           return WriteResult.TooLarge;
         default:
-          throw Failed("written", result);
+          throw Failed("written", store, result);
       }
     }
 
@@ -160,8 +160,14 @@ namespace FeatureHubSDK.Memcache
       }
     }
 
-    private static MemcacheException Failed(string what, IOperationResult result)
+    private static MemcacheException Failed(string what, IOperation operation, IOperationResult result)
     {
+      // the text that comes with it is the server's own, and could repeat a login
+      if (operation.StatusCode > 0)
+      {
+        return new MemcacheException($"The features could not be {what}: Memcache answered with status {operation.StatusCode}");
+      }
+
       while (result.InnerResult != null && string.IsNullOrEmpty(result.Message)) result = result.InnerResult;
       return new MemcacheException($"The features could not be {what}: {result.Message}", result.Exception);
     }

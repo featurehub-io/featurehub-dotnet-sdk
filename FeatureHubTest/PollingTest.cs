@@ -11,6 +11,35 @@ namespace FeatureHubTest
   {
     private static TimeSpan Ms(int milliseconds) => TimeSpan.FromMilliseconds(milliseconds);
 
+    // one user, whose application changes how it connects while an answer is on its way
+    [Test]
+    public async Task ALateAnswerToAReplacedConnectionIsIgnored()
+    {
+      var late = new TaskCompletionSource<bool>();
+      Server.Handler = async r =>
+      {
+        if (r.Number == 1)
+        {
+          await late.Task;
+          await r.Answer(200, Environment(Feature("ling") + "," + Feature("orm")));
+          return;
+        }
+
+        await r.Answer(200, Environment(Feature("ling", version: 2)));
+      };
+      var config = Config(ServerKey).UsePassivePolling(TimeSpan.FromMinutes(1));
+      var building = config.NewContext().UserKey("ling").Build();
+      await Eventually(() => Server.Requests.Length == 1);
+
+      config.UsePassivePolling(TimeSpan.FromMinutes(2));
+      await config.NewContext().UserKey("ling").Build();
+      Assert.That(config.Repository.Exists("ling"));
+      late.SetResult(true);
+      await Task.Delay(200);
+      Assert.That(config.Repository.Exists("orm"), Is.False);
+      Assert.That(await Task.WhenAny(building, Task.Delay(5000)), Is.SameAs(building));
+    }
+
     [Test]
     public async Task TheRequestIsTheSameAsEverySdks()
     {

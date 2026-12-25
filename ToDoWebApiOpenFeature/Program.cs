@@ -11,7 +11,15 @@ var builder = WebApplication.CreateBuilder(args);
 // This is the only place that knows the features come from FeatureHub: everything else uses OpenFeature.
 // Its address, API key and how it connects come from environment variables, such as FEATUREHUB_EDGE_URL and
 // FEATUREHUB_CLIENT_API_KEY.
-var provider = new FeatureHubProvider(new EdgeFeatureHubConfig());
+var config = new EdgeFeatureHubConfig();
+if (config.ServerEvaluation)
+{
+    // a server-evaluated key is for one user, and this server has many
+    Console.Error.WriteLine("The API key must be client-evaluated (it has a *), as this server has many users.");
+    return 1;
+}
+
+var provider = new FeatureHubProvider(config);
 
 builder.Services.AddSingleton<IFeatureClient>(Api.Instance.GetClient());
 builder.Services.AddSingleton<ITodoServiceRepository, TodoServiceInMemoryRepository>();
@@ -25,3 +33,4 @@ _ = Api.Instance.SetProviderAsync(provider);
 
 await app.RunAsync();
 await Api.Instance.ShutdownAsync();
+return 0;

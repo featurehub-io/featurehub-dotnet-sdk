@@ -292,7 +292,7 @@ namespace FeatureHubSDK
         _edgeServiceGiven = false;
       }
 
-      replaced?.Close();
+      replaced?.CloseReplaced();
       return this;
     }
 

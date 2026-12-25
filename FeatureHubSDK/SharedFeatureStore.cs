@@ -102,6 +102,7 @@ namespace FeatureHubSDK
     private long _handled;
     private bool _skipped;
     private bool _hasRead;
+    private bool _owed; // the first write after that has not succeeded yet
     private string _lastSha;
     private IReadOnlyList<FeatureState> _lastFeatures;
     private IReadOnlyList<FeatureState> _knownFeatures;
@@ -256,16 +257,17 @@ namespace FeatureHubSDK
       });
     }
 
-    // After the first time the server answers this only reads: this process may have been disconnected, and hold
-    // features that have since been deleted
+    // Once what arrived before the server first answered is written this only reads: this process may have been
+    // disconnected, and hold features that have since been deleted
     private async Task Refresh()
     {
       if (_closed) return;
 
       var stored = await Read().ConfigureAwait(false);
-      if (!_hasRead && (_knownFeatures != null || _unwritten.Count > 0))
+      if (_owed || !_hasRead && (_knownFeatures != null || _unwritten.Count > 0))
       {
-        // the server was out of reach when these arrived, and FeatureHub may not send any more for a long time
+        // The server was out of reach when these arrived, and FeatureHub may not send any more for a long time. It can
+        // also answer before it can be written to.
         await Save(new FeatureState[0], f => false).ConfigureAwait(false);
         stored = await Read().ConfigureAwait(false);
       }
@@ -418,9 +420,10 @@ namespace FeatureHubSDK
       }
     }
 
-    /// <returns>false if it gave up</returns>
-    private async Task<bool> Save(IReadOnlyList<FeatureState> incoming, Func<FeatureState, bool> isRemoved)
+    private async Task Save(IReadOnlyList<FeatureState> incoming, Func<FeatureState, bool> isRemoved)
     {
+      if (_owed) incoming = Merge(incoming, _unwritten.Values);
+
       for (var attempt = 1;; attempt++)
       {
         Exception failure = null;
@@ -429,7 +432,7 @@ namespace FeatureHubSDK
           var stored = await Read().ConfigureAwait(false);
           if (!_hasRead)
           {
-            _hasRead = true;
+            _hasRead = _owed = true;
             (incoming, isRemoved) = BeforeFirstRead(incoming, isRemoved);
           }
 
@@ -443,7 +446,12 @@ namespace FeatureHubSDK
           {
             // never one feature on its own, as another process would take it for all of them
             var known = _knownFeatures ?? (_isCache ? null : _lastFeatures);
-            if (known == null) return true;
+            if (known == null)
+            {
+              _owed = false;
+              return;
+            }
+
             features = Merge(incoming, WithoutUnremoved(known));
           }
 
@@ -455,13 +463,15 @@ namespace FeatureHubSDK
           if (result == WriteResult.Written)
           {
             RememberWritten(features, sha);
-            return true;
+            _owed = false;
+            return;
           }
 
           if (result == WriteResult.TooLarge)
           {
             Log.Error(this, $"featurehub: the features are not written to {_name}, as there are too many for it to hold");
-            return false;
+            _owed = false;
+            return;
           }
         }
         catch (Exception e)
@@ -497,7 +507,7 @@ namespace FeatureHubSDK
           Log.Exception(this, message, failure);
         }
 
-        return false;
+        return;
       }
     }
 

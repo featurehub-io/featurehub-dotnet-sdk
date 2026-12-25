@@ -19,4 +19,6 @@ docker build --build-arg TODO_SERVER=ToDoWebApiOpenFeature -t dotnet-openfeature
 docker run --rm -e FEATUREHUB_EDGE_URL -e FEATUREHUB_CLIENT_API_KEY -p 8099:8099 dotnet-openfeature-example:dev
 ```
 
+It does not start with a server-evaluated key: that is for one user, and this server has many.
+
 It does not serve its features to other clients at `/features`, as OpenFeature has no way to list them.

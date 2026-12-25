@@ -24,6 +24,8 @@ export FEATUREHUB_CLIENT_API_KEY=<key>
 or copy `appsettings.example.json` to `appsettings.json` and fill it in. That file is not in git, nor in the Docker image, so
 your key stays on your computer. Environment variables are used over it.
 
+It does not start with a server-evaluated key: that is for one user, and this server has many.
+
 The SDK's other variables work too, such as `FEATUREHUB_CONNECT_INTERVAL=30s` to poll.
 
 ## Running it

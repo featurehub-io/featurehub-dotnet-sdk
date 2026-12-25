@@ -152,6 +152,10 @@ namespace FeatureHubSDK
         if (set.Count > 0) sets.Add(set);
       }
 
+      // if one of them is any version then that is the whole range, and it has no pre-releases
+      var any = sets.Find(set => set.All(c => c.Version == null));
+      if (any != null) sets = new List<List<Comparator>> {any};
+
       return sets.Count == 0 ? null : new SemVerRange(sets);
     }
 

@@ -82,7 +82,7 @@ namespace ConsoleAppExample
 
         Func<bool?> val = () => context["FEATURE_TITLE_TO_UPPERCASE"].BooleanValue;
 
-        await context.UserKey("DJElif").Country(StrategyAttributeCountryName.Turkey).Attr("city", "istanbul").Build();
+        await context.Country(StrategyAttributeCountryName.Turkey).Attr("city", "istanbul").Build();
 
         Console.WriteLine($"Istanbul 1 is {val()}");
         Console.ReadKey();
@@ -91,7 +91,7 @@ namespace ConsoleAppExample
         Console.Write("Press a key (change context2)");
         Console.ReadKey();
 
-        await context.UserKey("AmyWiles").Country(StrategyAttributeCountryName.UnitedKingdom).Attr("city", "london").Build();
+        await context.Country(StrategyAttributeCountryName.UnitedKingdom).Attr("city", "london").Build();
         Console.WriteLine($"london 1 is {val()}");
         // Console.ReadKey();
         Console.WriteLine($"london 1 is {val()}");

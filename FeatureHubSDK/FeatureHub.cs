@@ -247,6 +247,7 @@ namespace FeatureHubSDK
     private long _featureHubUpdates;
     private bool _featureHubHasSentAll;
     private bool _featureHubHasAnswered; // with a full set, for any context
+    private bool _onlySourceHasLoaded;
     private TaskCompletionSource<bool> _stateChanged = NewSignal();
 
     public override event EventHandler<Readyness> ReadynessHandler;
@@ -486,13 +487,14 @@ namespace FeatureHubSDK
     /// Replaces all the features held with these, whatever their versions, as nothing else is a source of them.
     /// </summary>
     internal void LoadOnlySource(IEnumerable<FeatureState> features, string source) =>
-      Replace(features, source, () => true, Replaces.Everything);
+      Replace(features, source, () => _onlySourceHasLoaded = true, Replaces.Everything);
 
     /// <summary>
-    /// Replaces all the features held with a file's, unless FeatureHub has sent its own, whatever the context.
+    /// Replaces all the features held with a file's, unless FeatureHub has sent its own, whatever the context, or they
+    /// have been loaded from the only source there is.
     /// </summary>
     internal bool LoadBeforeFeatureHub(IEnumerable<FeatureState> features, string source) =>
-      Replace(features, source, () => !_featureHubHasAnswered, Replaces.OlderVersions);
+      Replace(features, source, () => !_featureHubHasAnswered && !_onlySourceHasLoaded, Replaces.OlderVersions);
 
     /// <summary>
     /// Replaces all the features held with stored ones, unless FeatureHub has sent something the store has not seen.

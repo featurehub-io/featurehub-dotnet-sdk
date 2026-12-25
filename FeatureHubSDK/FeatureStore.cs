@@ -220,7 +220,7 @@ namespace FeatureHubSDK
       Connected = features.Count == 0 || target.Repository.LoadBeforeFeatureHub(features, FeatureSources.LocalYaml);
       if (!Connected)
       {
-        Log.Warn(this, $"featurehub: {_fileName} is ignored, as FeatureHub has already sent its features. Add the store before connecting");
+        Log.Warn(this, $"featurehub: {_fileName} is ignored, as FeatureHub's features are already here. Add the store before connecting");
       }
 
       return Task.CompletedTask;

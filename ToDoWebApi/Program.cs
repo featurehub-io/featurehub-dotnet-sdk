@@ -8,7 +8,7 @@ var builder = WebApplication.CreateBuilder(args);
 // environment variables are used over appsettings.json, which need not exist
 var edgeUrl = Environment.GetEnvironmentVariable("FEATUREHUB_EDGE_URL") ?? builder.Configuration["FeatureHub:Host"];
 var apiKey = Environment.GetEnvironmentVariable("FEATUREHUB_CLIENT_API_KEY") ??
-             Environment.GetEnvironmentVariable("FEATUREHUB_SERVER_API_KEY") ?? builder.Configuration["FeatureHub:ApiKey"];
+             builder.Configuration["FeatureHub:ApiKey"];
 if (string.IsNullOrEmpty(edgeUrl) || string.IsNullOrEmpty(apiKey))
 {
     Console.Error.WriteLine(
@@ -17,6 +17,12 @@ if (string.IsNullOrEmpty(edgeUrl) || string.IsNullOrEmpty(apiKey))
 }
 
 var config = new EdgeFeatureHubConfig(edgeUrl, apiKey);
+if (config.ServerEvaluation)
+{
+    // a server-evaluated key is for one user, and this server has many
+    Console.Error.WriteLine("The API key must be client-evaluated (it has a *), as this server has many users.");
+    return 1;
+}
 
 config.Repository.ReadynessHandler += (sender, readiness) =>
 {
@@ -36,8 +42,8 @@ _ = config.Init(); // connects in the background
 builder.Services.AddSingleton<ITodoServiceRepository, TodoServiceInMemoryRepository>();
 // add in the featurehub config
 builder.Services.AddSingleton<IFeatureHubConfig>(config);
-// serve this server's features to its own clients, which needs a client-evaluated key
-if (!config.ServerEvaluation) builder.Services.AddSingleton(new FeatureSnapshots(config));
+// serve this server's features to its own clients
+builder.Services.AddSingleton(new FeatureSnapshots(config));
 
 // add in the controllers which use the featurehub and todo config
 builder.Services.AddControllers();

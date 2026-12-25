@@ -70,6 +70,18 @@ namespace FeatureHubTest
       Assert.That(Warnings.Single(), Does.Contain("ignored"));
     }
 
+    // feature-snapshot-protocol.yaml decoding: only FeatureHub's own answers have an invalid feature skipped
+    [Test]
+    public async Task ASnapshotWithAVersionThatIsNotANumberIsRefusedWhole([Values("\"5\"", "\"kwong\"", "null", "true")] string version)
+    {
+      Server.Handler = r => r.Answer(200, $"{{\"features\":[{Feature("ling")},{Feature("orm").Replace("\"version\":1", "\"version\":" + version)}]}}");
+      var config = Track(EdgeFeatureHubConfig.ForFeaturesUrl(Server.Url)).UsePassivePolling(TimeSpan.FromMinutes(1));
+      await config.Init();
+      Assert.That(config.Repository.Exists("ling"), Is.False);
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.NotReady));
+      Assert.That(Warnings.Single(), Does.Contain("polling failed"));
+    }
+
     [Test]
     public async Task AYamlStoreIsUsedAfterARejectedKey()
     {

@@ -329,6 +329,42 @@ namespace FeatureHubTest
       }
     }
 
+    // read-only-yaml-after-store
+    [Test]
+    public async Task ReadOnlyAYamlStoreAfterTheStoresFeaturesIsIgnored([Values] bool isCache)
+    {
+      var file = System.IO.Path.GetTempFileName();
+      System.IO.File.WriteAllText(file, "flagValues:\n  ling: char-siu\n  tofu: char-siu\n");
+      try
+      {
+        var target = new FeatureStoreTarget(_repository, null, "kwong/ling*orm", readOnly: true);
+        var store = new Store(_server, isCache);
+        await store.Attach(target);
+        await new LocalYamlFeatureStore(file).Attach(target);
+        Assert.That(_repository["tofu"].StringValue, Is.EqualTo("char-siu"), "there was nothing else yet");
+
+        _server.Set(Json("ling:0 orm:1"));
+        await Refreshed(store);
+        await ServerTest.Eventually(() => Held == "ling:0 orm:1");
+
+        var told = 0;
+        _repository.NewFeatureHandler += (sender, r) => told++;
+        _repository.AddFeatureUpdateListener(u => told++);
+        var yaml = new LocalYamlFeatureStore(file);
+        await yaml.Attach(target);
+        await Task.Delay(50);
+        Assert.That(Held, Is.EqualTo("ling:0 orm:1"));
+        Assert.That(_repository["ling"].StringValue, Is.EqualTo("ling0"));
+        Assert.That(told, Is.Zero);
+        Assert.That(yaml.Connected, Is.False);
+        await store.Close();
+      }
+      finally
+      {
+        System.IO.File.Delete(file);
+      }
+    }
+
     [Test]
     public async Task ReadOnlyTheStoreWinsWhateverTheVersions([Values] bool isCache)
     {
@@ -442,6 +478,7 @@ namespace FeatureHubTest
     [TestCase(null, "orm:1", "ling:1 orm:1", "ling:1", "ling:1")] // there has been no full set
     [TestCase(null, "orm:1", "ling:1 orm:2", "ling:1", "ling:1 orm:2")]
     [TestCase(null, "ling:5", "ling:1", "ling:1", "ling:5")]
+    [TestCase(null, "ling:5", null, "ling:1", "ling:5")] // redis-first-set-after-singles, and memcache's
     public async Task AFullSetAfterAnUpdateThatCouldNotBeWritten(string last, string lost, string stored, string set, string expected)
     {
       foreach (var isCache in new[] {true, false})
@@ -1087,6 +1124,46 @@ namespace FeatureHubTest
         Assert.That(_server.Item, Is.Null);
       }
 
+      await store.Close();
+    }
+
+    // the server is back, but can only be read, as when a replica has not taken over yet
+    [Test]
+    public async Task TheFirstWriteIsOwedUntilItSucceeds([Values] bool isCache, [Values(null, "ling:1 tofu:1")] string stored,
+      [Values] bool anUpdateIsFirst)
+    {
+      _server.Set(Json(stored));
+      var store = await StartsOutOfReach(isCache, () => _repository.UpdateFeatures(Features("ling:2 orm:1")));
+      store.BeforeWrite = () => throw new InvalidOperationException("always wonder");
+      store.Refresh();
+      await ServerTest.Eventually(() => _errors.Count(e => e.Contains("gave up")) == 2);
+      await Refreshed(store);
+      Assert.That(Stored, Is.EqualTo(stored));
+      Assert.That(Held, Is.EqualTo("ling:2 orm:1"));
+
+      store.BeforeWrite = () => Task.CompletedTask;
+      if (anUpdateIsFirst) _repository.UpdateFeature(Features("fiona:1")[0]);
+      else store.Refresh();
+      await Holds(anUpdateIsFirst ? "fiona:1 ling:2 orm:1" : "ling:2 orm:1");
+
+      // that was the one time
+      await Refreshed(store);
+      _server.Set(null);
+      await Refreshed(store);
+      Assert.That(_server.Item, Is.Null);
+      await store.Close();
+    }
+
+    [Test]
+    public async Task AFirstWriteThatIsTooLargeIsNotOwed([Values] bool isCache)
+    {
+      var store = await StartsOutOfReach(isCache, () => _repository.UpdateFeatures(Features("ling:1")));
+      store.Full = true;
+      store.Refresh();
+      await ServerTest.Eventually(() => _errors.Any(e => e.Contains("too many")));
+      await Refreshed(store);
+      await Refreshed(store);
+      Assert.That(_server.Writes, Is.EqualTo(1));
       await store.Close();
     }
 

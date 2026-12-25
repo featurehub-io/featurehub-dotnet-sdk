@@ -444,19 +444,20 @@ namespace FeatureHubSDK
       _closing.Cancel();
     }
 
+    internal void AbandonRequests()
+    {
+      CancellationTokenSource context;
+      lock (_lock) context = _context;
+      context.Cancel();
+    }
+
     /// <summary>
     /// Closes, as the configuration has been: not even a new context's features are fetched after this.
     /// </summary>
     internal void CloseForGood()
     {
-      CancellationTokenSource context;
-      lock (_lock)
-      {
-        _closedForGood = true;
-        context = _context;
-      }
-
-      context.Cancel();
+      lock (_lock) _closedForGood = true;
+      AbandonRequests();
       Close();
     }
   }

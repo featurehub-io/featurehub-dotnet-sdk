@@ -461,6 +461,244 @@ namespace FeatureHubTest
       Assert.That(logged.Single(), Does.Contain("keep silent"));
     }
 
+    // errors-in-logs
+    [Test]
+    public async Task WhatAServerSaysAboutAnErrorIsNotLogged([Values("stream", "stream content", "poll", "snapshot", "update")] string what)
+    {
+      Server.Handler = r =>
+      {
+        var url = $"sirilak/charsiu{r.Url}&kornaphat";
+        return what == "stream content"
+          ? r.Answer(200, "", "Content-Type: sirilak/charsiu")
+          : r.Write($"HTTP/1.1 503 {url}\r\nConnection: close\r\nContent-Length: 0\r\nContent-Type: {url}\r\n\r\n");
+      };
+      var logged = await Logged(async _ =>
+      {
+        var config = what == "snapshot"
+          ? Track(EdgeFeatureHubConfig.ForFeaturesUrl(Server.Url + "?token=charsiu"))
+          : Track(new EdgeFeatureHubConfig(Server.Url + "?token=charsiu", "kwong/ling*orm"));
+        config.Options = new ConnectionOptions {ReconnectPolicy = Quickly(1)};
+        if (what.StartsWith("stream")) config.UseStreaming();
+        else config.UsePassivePolling(TimeSpan.FromMinutes(1));
+        if (what == "update") return "" + (await new FeatureHubFeatureUpdater(config).SetValue("pastry", "tofu")).Status;
+
+        var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(300)});
+        try
+        {
+          await provider.InitializeAsync(OpenFeature.Model.EvaluationContext.Empty);
+        }
+        catch (Exception e)
+        {
+          return e.ToString();
+        }
+        finally
+        {
+          await provider.ShutdownAsync();
+        }
+
+        return "";
+      });
+
+      foreach (var secret in new[] {"charsiu", "ling*orm", "kornaphat", "sirilak", "contextSha"})
+      {
+        Assert.That(logged.Where(l => l.Contains(secret)), Is.Empty, secret);
+      }
+
+      Assert.That(logged.Any(l => l.Contains(what == "stream content" ? "not a stream" : "503")), string.Join("\n", logged));
+    }
+
+    /// <summary>
+    /// Everything that is logged meanwhile, and what the action returns.
+    /// </summary>
+    private static async Task<List<string>> Logged(Func<ConcurrentQueue<string>, Task<string>> action)
+    {
+      var logged = new ConcurrentQueue<string>();
+      EventHandler<string> log = (sender, message) => logged.Enqueue(message);
+      EventHandler<ExceptionEvent> logException = (sender, e) => logged.Enqueue(e.Message + e.Exception);
+      FeatureLogging.TraceLogger += log;
+      FeatureLogging.DebugLogger += log;
+      FeatureLogging.InfoLogger += log;
+      FeatureLogging.WarnLogger += log;
+      FeatureLogging.ErrorLogger += log;
+      FeatureLogging.ExceptionLogger += logException;
+      try
+      {
+        logged.Enqueue(await action(logged));
+      }
+      finally
+      {
+        FeatureLogging.TraceLogger -= log;
+        FeatureLogging.DebugLogger -= log;
+        FeatureLogging.InfoLogger -= log;
+        FeatureLogging.WarnLogger -= log;
+        FeatureLogging.ErrorLogger -= log;
+        FeatureLogging.ExceptionLogger -= logException;
+      }
+
+      return logged.ToList();
+    }
+
+    // errors-in-logs: an old server repeats the command it does not know, password and all
+    [Test]
+    public async Task WhatRedisSaysAboutAnErrorIsNotLogged([Values("AUTH", "MGET", "EXEC")] string fails, [Values] bool ownConnection)
+    {
+      using (var redis = new FakeRedis(fails))
+      {
+        var logged = await Logged(async soFar =>
+        {
+          var address = $"127.0.0.1:{redis.Port},user=ling,password=always-wonder,connectTimeout=1000,connectRetry=1";
+          var options = new FeatureHubSDK.Redis.RedisFeatureStoreOptions 
+          {
+            Backoff = TimeSpan.FromMilliseconds(10), RetryUpdateCount = 2, RefreshInterval = TimeSpan.FromMilliseconds(50)
+          };
+          var own = ownConnection ? await StackExchange.Redis.ConnectionMultiplexer.ConnectAsync(address + ",abortConnect=false") : null;
+          var store = own == null
+            ? new FeatureHubSDK.Redis.RedisFeatureStore(address, options)
+            : new FeatureHubSDK.Redis.RedisFeatureStore(own, options);
+          var repository = new FeatureHubRepository();
+          await store.Attach(new FeatureStoreTarget(repository, "http://localhost", ClientKey));
+          repository.UpdateFeatures(new[] {SpecVectorsTest.State("f1", 1, "pastry", "tofu")});
+          await Eventually(() => soFar.Any(l => l.Contains("ERR")), "it says ERR", 15000);
+          await store.Close();
+          if (own != null) await own.CloseAsync();
+          return "";
+        });
+
+        foreach (var secret in new[] {"ling", "always-wonder"})
+        {
+          Assert.That(logged.Where(l => l.Contains(secret)), Is.Empty, secret);
+        }
+
+      }
+    }
+
+    // errors-in-logs, for Memcache
+    [Test]
+    public async Task WhatMemcacheSaysAboutAnErrorIsNotLogged()
+    {
+      var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+      listener.Start();
+      _ = Task.Run(async () =>
+      {
+        try
+        {
+          while (true)
+          {
+            var client = await listener.AcceptTcpClientAsync();
+            _ = Task.Run(async () =>
+            {
+              var stream = client.GetStream();
+              var head = new byte[24];
+              while (true)
+              {
+                await stream.ReadExactlyAsync(head);
+                await stream.ReadExactlyAsync(new byte[(head[8] << 24) + (head[9] << 16) + (head[10] << 8) + head[11]]);
+                var text = System.Text.Encoding.ASCII.GetBytes("no such user ling:always-wonder");
+                var answer = new byte[24 + text.Length];
+                answer[0] = 0x81;
+                answer[1] = head[1];
+                answer[7] = 0x84; // an internal error
+                answer[11] = (byte) text.Length;
+                Array.Copy(head, 12, answer, 12, 4);
+                text.CopyTo(answer, 24);
+                await stream.WriteAsync(answer);
+              }
+            });
+          }
+        }
+        catch (Exception)
+        {
+          // stopped
+        }
+      });
+      try
+      {
+        var logged = await Logged(async _ =>
+        {
+          var store = new FeatureHubSDK.Memcache.MemcacheFeatureStore("127.0.0.1:" + ((System.Net.IPEndPoint) listener.LocalEndpoint).Port);
+          await store.Attach(new FeatureStoreTarget(new FeatureHubRepository(), "http://localhost", ClientKey));
+          await store.Close();
+          return "";
+        });
+        Assert.That(logged.Where(l => l.Contains("always-wonder")), Is.Empty);
+        Assert.That(logged.Any(l => l.Contains("132")), string.Join("\n", logged));
+      }
+      finally
+      {
+        listener.Stop();
+      }
+    }
+
+    /// <summary>
+    /// A Redis with nothing in it, that repeats its login when one command fails.
+    /// </summary>
+    private sealed class FakeRedis : IDisposable
+    {
+      private readonly System.Net.Sockets.TcpListener _listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+      private readonly string _fails;
+      public int Port => ((System.Net.IPEndPoint) _listener.LocalEndpoint).Port;
+
+      public FakeRedis(string fails)
+      {
+        _fails = fails;
+        _listener.Start();
+        _ = Accept();
+      }
+
+      private async Task Accept()
+      {
+        try
+        {
+          while (true) _ = Serve(await _listener.AcceptTcpClientAsync());
+        }
+        catch (Exception)
+        {
+          // stopped
+        }
+      }
+
+      private async Task Serve(System.Net.Sockets.TcpClient client)
+      {
+        try
+        {
+          using (client)
+          using (var reader = new System.IO.StreamReader(client.GetStream(), System.Text.Encoding.Latin1))
+          using (var writer = new System.IO.StreamWriter(client.GetStream(), System.Text.Encoding.Latin1) {AutoFlush = true, NewLine = "\r\n"})
+          {
+            while (await reader.ReadLineAsync() is string count)
+            {
+              var words = new List<string>();
+              for (var i = int.Parse(count.Substring(1)); i > 0; i--)
+              {
+                await reader.ReadLineAsync();
+                words.Add(await reader.ReadLineAsync());
+              }
+
+              var command = words[0].ToUpperInvariant();
+              string Bulk(string text) => $"${text.Length}\r\n{text}";
+              var answer = command == _fails
+                ? "-ERR unknown command `AUTH`, with args beginning with: `ling`, `always-wonder`"
+                : command switch
+                {
+                  "AUTH" => "+OK", "PING" => "+PONG", "ECHO" => Bulk(words[1]), "SELECT" => "+OK",
+                  "INFO" => Bulk("redis_version:5.0.0\r\nredis_mode:standalone\r\nrole:master\r\n"),
+                  "CLIENT" => "+OK", "MGET" => "*2\r\n$-1\r\n$-1", "WATCH" => "+OK", "UNWATCH" => "+OK", "MULTI" => "+OK",
+                  "EXISTS" => ":0", "SET" => "+QUEUED", "GET" => "$-1", "SUBSCRIBE" => $"*3\r\n$9\r\nsubscribe\r\n{Bulk(words[1])}\r\n:1",
+                  _ => "-ERR unknown command"
+                };
+              await writer.WriteLineAsync(answer);
+            }
+          }
+        }
+        catch (Exception)
+        {
+          // the client has gone
+        }
+      }
+
+      public void Dispose() => _listener.Stop();
+    }
+
     [TestCase("redis://ling:charsiu@localhost:port")]
     [TestCase("redis://ling:charsiu@localhost:1")]
     [TestCase("localhost:port,password=charsiu")]

@@ -65,6 +65,16 @@ namespace FeatureHubSDK
       else edge.Close();
     }
 
+    /// <summary>
+    /// Closes, as another connection is used from now on: what is still being fetched is no longer wanted. A context that
+    /// was built with this one can still change, and fetch its features.
+    /// </summary>
+    public static void CloseReplaced(this IEdgeService edge)
+    {
+      edge.Close();
+      (edge as PollingEdgeService)?.AbandonRequests();
+    }
+
     private static void Failed(IEdgeService edge, Exception e) =>
       Log.Exception(edge, "featurehub: the features could not be refreshed", e);
   }
@@ -374,7 +384,8 @@ namespace FeatureHubSDK
               var type = response.Content.Headers.ContentType?.MediaType;
               if (type != null && !type.Equals("text/event-stream", StringComparison.OrdinalIgnoreCase))
               {
-                Log.Warn(this, $"featurehub: the server answered with {type}, which is not a stream of events");
+                // the type is the server's own words, which could repeat the URL
+                Log.Warn(this, "featurehub: the server answered with something that is not a stream of events");
                 return End.Failed;
               }
 

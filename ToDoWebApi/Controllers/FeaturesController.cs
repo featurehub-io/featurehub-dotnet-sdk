@@ -9,9 +9,9 @@ namespace ToDoAspCoreExample.Controllers
     /// </summary>
     public class FeaturesController : Controller
     {
-        private readonly FeatureSnapshots? _snapshots;
+        private readonly FeatureSnapshots _snapshots;
 
-        public FeaturesController(FeatureSnapshots? snapshots = null)
+        public FeaturesController(FeatureSnapshots snapshots)
         {
             _snapshots = snapshots;
         }
@@ -20,12 +20,6 @@ namespace ToDoAspCoreExample.Controllers
         [Route("/features")]
         public async Task Features()
         {
-            if (_snapshots == null)
-            {
-                Response.StatusCode = 404;
-                return;
-            }
-
             var snapshot = _snapshots.Handle(
                 Request.Query.Select(q => new KeyValuePair<string, IEnumerable<string>>(q.Key, q.Value!)),
                 Request.Headers.IfNoneMatch);
