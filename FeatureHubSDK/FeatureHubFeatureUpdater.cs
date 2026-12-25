@@ -155,7 +155,7 @@ namespace FeatureHubSDK
       }
       catch (Exception e) when (e is HttpRequestException || e is OperationCanceledException)
       {
-        Log.Warn(this, $"featurehub: the update to {key} failed: {e.Message}");
+        Log.Warn(this, $"featurehub: the update to {FeatureStateJson.Named(key)} failed: {SdkHttp.Describe(e)}");
         return new FeatureUpdateResult(FeatureUpdateOutcome.Failed, null);
       }
     }

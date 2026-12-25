@@ -357,7 +357,7 @@ namespace FeatureHubSDK
               request.Headers.TryAddWithoutValidation("Last-Event-ID", _lastEventId);
             }
 
-            Log.Info(this, $"featurehub: opening a stream to {_owner._host.Base}");
+            Log.Info(this, $"featurehub: opening a stream to {_owner._host.ForMessages}");
             if (_owner._connectTimeout > TimeSpan.Zero) stop.CancelAfter(_owner._connectTimeout);
 
             using (var response = await _owner._http
@@ -390,7 +390,7 @@ namespace FeatureHubSDK
         }
         catch (Exception e) when (!_cancel.IsCancellationRequested)
         {
-          Log.Info(this, $"featurehub: the stream ended: {e.Message}");
+          Log.Info(this, $"featurehub: the stream ended: {SdkHttp.Describe(e)}");
         }
 
         if (!streaming || end == End.Permanent || end == End.Stale || _cancel.IsCancellationRequested) return end;

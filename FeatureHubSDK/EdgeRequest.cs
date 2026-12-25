@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Text.RegularExpressions;
 using System.Threading;
 
@@ -26,6 +27,11 @@ namespace FeatureHubSDK
     /// </summary>
     public string Base { get; }
     private readonly List<string> _query;
+
+    /// <summary>
+    /// For messages: without the user and password it may have, nor its query, which can hold a token.
+    /// </summary>
+    public string ForMessages => Regex.Replace(Base, "://[^/]*@", "://");
 
     public EdgeHost(string host)
     {
@@ -101,10 +107,37 @@ namespace FeatureHubSDK
       m => Encode(m.Value));
   }
 
+  /// <summary>
+  /// The server answered, but not with something that can be used. Its message is the SDK's own.
+  /// </summary>
+  internal sealed class UnusableAnswerException : Exception
+  {
+    public UnusableAnswerException(string message, Exception cause = null) : base(message, cause)
+    {
+    }
+  }
+
   internal static class SdkHttp
   {
     private static readonly Lazy<HttpClient> PollingClient = new Lazy<HttpClient>(() => Create(
       new HttpClientHandler {AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate}));
+
+    /// <summary>
+    /// What went wrong with a request. HTTP clients can put the URL in their messages, and it can hold an API key, the
+    /// user's context and tokens, so only the kinds of error are given.
+    /// </summary>
+    public static string Describe(Exception error)
+    {
+      if (error is UnusableAnswerException) return error.Message;
+
+      var kinds = new List<string>();
+      for (var e = error; e != null; e = e.InnerException)
+      {
+        kinds.Add(e is SocketException socket ? $"{e.GetType().Name} {socket.SocketErrorCode}" : e.GetType().Name);
+      }
+
+      return string.Join(", ", kinds);
+    }
 
     // a redirect is not a valid answer to a request for a stream
     private static readonly Lazy<HttpClient> StreamingClient =

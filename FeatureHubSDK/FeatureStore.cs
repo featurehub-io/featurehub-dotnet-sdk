@@ -217,8 +217,12 @@ namespace FeatureHubSDK
     public Task Attach(FeatureStoreTarget target)
     {
       var features = LocalYaml.Read(_fileName).Select(f => Feature(f.Key, f.Value, target.EnvironmentId)).ToList();
-      if (features.Count > 0) target.Repository.UpdateFeatures(features, FeatureSources.LocalYaml);
-      Connected = true;
+      Connected = features.Count == 0 || target.Repository.LoadBeforeFeatureHub(features, FeatureSources.LocalYaml);
+      if (!Connected)
+      {
+        Log.Warn(this, $"featurehub: {_fileName} is ignored, as FeatureHub has already sent its features. Add the store before connecting");
+      }
+
       return Task.CompletedTask;
     }
 

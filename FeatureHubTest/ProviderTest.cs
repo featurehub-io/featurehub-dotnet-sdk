@@ -237,10 +237,10 @@ namespace FeatureHubTest
     }
 
     [Test]
-    public async Task WaitingWithNoLimitAsksAgain([Values(ClientKey, ServerKey)] string key)
+    public async Task AStartThatIsWaitingAsksAgain([Values(ClientKey, ServerKey)] string key, [Values(Timeout.Infinite, 4000)] int waitForReady)
     {
       Server.Handler = r => r.Number < 3 ? r.Answer(503) : r.Answer(200, Environment());
-      var provided = Provide(Polling(key, 100), Timeout.Infinite);
+      var provided = Provide(Polling(key, 100), waitForReady);
       Assert.That(await Task.WhenAny(provided, Task.Delay(5000)), Is.SameAs(provided));
       Assert.That(_client.ProviderStatus, Is.EqualTo(ProviderStatus.Ready));
       Assert.That(Server.Requests.Length, Is.EqualTo(3));
@@ -269,6 +269,183 @@ namespace FeatureHubTest
       await Task.Delay(120);
       await Eventually(() => _client.GetStringValueAsync("pastry", "x", OnPlan("fwend")).Result == "plan=fwend");
       Assert.That(Server.Requests.Count(r => r.Header("x-featurehub") == "plan=fwend"), Is.EqualTo(2));
+    }
+
+    // the wait is longer than the polling interval, or has no end
+    [Test]
+    public async Task AWaitForAContextWhoseRequestFailedAsksAgain([Values(Timeout.Infinite, 5000)] int waitForReady)
+    {
+      var asked = 0;
+      Server.Handler = r => r.Header("x-featurehub") == "plan=fwend" && Interlocked.Increment(ref asked) < 3 ? r.Answer(503) : Echo(r);
+      await Provide(Polling(ServerKey, 100), waitForReady);
+      var reads = Enumerable.Range(0, 5).Select(_ => _client.GetStringDetailsAsync("pastry", "x", OnPlan("fwend"))).ToArray();
+      var all = Task.WhenAll(reads);
+      Assert.That(await Task.WhenAny(all, Task.Delay(4000)), Is.SameAs(all));
+      Assert.That(reads.Select(r => Summary(r.Result)), Is.All.EqualTo("plan=fwend STATIC -"));
+
+      // at most once an interval
+      var fwend = Server.Requests.Where(r => r.Header("x-featurehub") == "plan=fwend").ToArray();
+      Assert.That(fwend.Length, Is.EqualTo(3));
+      Assert.That(fwend[2].At - fwend[1].At, Is.GreaterThanOrEqualTo(TimeSpan.FromMilliseconds(95)));
+    }
+
+    // waiting-zero-interval: nothing asks again, so there is nothing to wait for
+    [Test]
+    public async Task PollingOnceDoesNotWaitForAContextWhoseRequestFailed([Values] bool active,
+      [Values(Timeout.Infinite, 5000)] int waitForReady)
+    {
+      Server.Handler = r => r.Header("x-featurehub") == "plan=fwend" ? r.Answer(503) : Echo(r);
+      var config = Config(ServerKey);
+      await Provide(active ? config.UseActivePolling(TimeSpan.Zero) : config.UsePassivePolling(TimeSpan.Zero), waitForReady);
+      Assert.That(await _client.GetStringValueAsync("pastry", "x", OnPlan("uni")), Is.EqualTo("plan=uni"));
+      for (var i = 0; i < 2; i++)
+      {
+        var read = _client.GetStringDetailsAsync("pastry", "x", OnPlan("fwend"));
+        Assert.That(await Task.WhenAny(read, Task.Delay(1500)), Is.SameAs(read));
+        Assert.That(Summary(read.Result), Is.EqualTo("x ERROR - ProviderNotReady"));
+      }
+
+      Assert.That(await _client.GetStringValueAsync("pastry", "x", OnPlan("chago")), Is.EqualTo("plan=chago"));
+      Assert.That(Server.Requests.Count(r => r.Header("x-featurehub") == "plan=fwend"), Is.EqualTo(1));
+    }
+
+    // first-request-has-context
+    [TestCase("active", 0), TestCase("active", 60000), TestCase("passive", 0), TestCase("passive", 60000), TestCase("stream", 0)]
+    public async Task TheFirstRequestHasTheContext(string mode, int interval)
+    {
+      foreach (var (context, header) in new[]
+      {
+        (EvaluationContext.Builder().SetTargetingKey("ling").Set("plan", "uni").Build(), "plan=uni,userkey=ling"),
+        (EvaluationContext.Empty, null)
+      })
+      {
+        var before = Server.Requests.Length;
+        Server.Handler = async r =>
+        {
+          await Task.Delay(200);
+          if (mode != "stream")
+          {
+            await r.Answer(200, Environment());
+            return;
+          }
+
+          await r.OpenStream();
+          await r.Event("features", $"[{Feature()}]");
+          await Task.Delay(1000);
+        };
+        var config = Config(ServerKey);
+        if (mode == "stream") config.UseStreaming();
+        else if (mode == "active") config.UseActivePolling(TimeSpan.FromMilliseconds(interval));
+        else config.UsePassivePolling(TimeSpan.FromMilliseconds(interval));
+        var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromSeconds(3)});
+        _providers.Add(provider);
+        await provider.InitializeAsync(context);
+        Assert.That((await provider.ResolveStringValueAsync("pastry", "x", context)).Value, Is.EqualTo("tofu"));
+        await Task.Delay(100);
+
+        var request = Server.Requests.Skip(before).Single();
+        var sent = request.Header("x-featurehub");
+        Assert.That(string.IsNullOrEmpty(sent) ? null : sent, Is.EqualTo(header));
+        var sha = header == null ? "0" : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+          System.Text.Encoding.UTF8.GetBytes(header))).ToLowerInvariant();
+        Assert.That(request.Url, Does.Contain($"contextSha={sha}"));
+      }
+    }
+
+    // read-before-initialisation
+    [Test]
+    public async Task AFlagReadBeforeInitialisingMakesNoRequest()
+    {
+      Server.Handler = Echo;
+      var provider = new FeatureHubProvider(Polling(ServerKey, 50), new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromSeconds(3)});
+      _providers.Add(provider);
+      for (var i = 0; i < 3; i++)
+      {
+        Assert.That((await provider.ResolveStringValueAsync("pastry", "x", OnPlan("uni"))).ErrorType, Is.EqualTo(ErrorType.ProviderNotReady));
+        await Task.Delay(60);
+      }
+
+      Assert.That(Server.Requests, Is.Empty);
+      await provider.InitializeAsync(OnPlan("uni"));
+      Assert.That(Server.Requests.Single().Header("x-featurehub"), Is.EqualTo("plan=uni"));
+    }
+
+    // initialisation-zero-interval
+    [Test]
+    public async Task PollingOnceDoesNotWaitToStartOnceTheRequestFailed([Values] bool active,
+      [Values(ClientKey, ServerKey)] string key, [Values(Timeout.Infinite, 5000)] int waitForReady,
+      [Values("", "ling")] string user)
+    {
+      Server.Handler = r => r.Answer(503);
+      var config = Config(key);
+      if (active) config.UseActivePolling(TimeSpan.Zero);
+      else config.UsePassivePolling(TimeSpan.Zero);
+      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(waitForReady)});
+      _providers.Add(provider);
+      var initialised = provider.InitializeAsync(Context(user));
+      Assert.That(await Task.WhenAny(initialised, Task.Delay(1500)), Is.SameAs(initialised));
+      Assert.That(Assert.ThrowsAsync<GeneralException>(() => initialised).Message, Does.Contain("request failed"));
+      Assert.That(Server.Requests.Length, Is.EqualTo(1));
+
+      // a store can still bring them
+      ((FeatureHubRepository) config.Repository).UpdateFeatures(new[] {SpecVectorsTest.State("f1", 1, "pastry", "tofu")}, FeatureSources.Redis);
+      using (var limit = new CancellationTokenSource(2000))
+      {
+        var told = (ProviderEventPayload) await provider.GetEventChannel().Reader.ReadAsync(limit.Token);
+        Assert.That(told.Type, Is.EqualTo(ProviderEventTypes.ProviderReady));
+      }
+
+      if (key == ClientKey) Assert.That((await provider.ResolveStringValueAsync("pastry", "x", Context("ling"))).Value, Is.EqualTo("tofu"));
+    }
+
+    [Test]
+    public async Task ShuttingDownEndsAWaitForAContext()
+    {
+      Server.Handler = r => r.Header("x-featurehub") == "plan=fwend" ? r.Answer(503) : Echo(r);
+      var provider = await Provide(Polling(ServerKey), Timeout.Infinite);
+      var reads = Enumerable.Range(0, 3).Select(_ => provider.ResolveStringValueAsync("pastry", "x", OnPlan("fwend"))).ToArray();
+      await Eventually(() => Server.Requests.Length == 2);
+      await Task.Delay(50);
+      Assert.That(reads.Any(r => r.IsCompleted), Is.False);
+
+      await provider.ShutdownAsync();
+      var all = Task.WhenAll(reads);
+      Assert.That(await Task.WhenAny(all, Task.Delay(2000)), Is.SameAs(all));
+      Assert.That(reads.Select(r => r.Result.ErrorType), Is.All.EqualTo(ErrorType.ProviderNotReady));
+      Assert.That(Server.Requests.Length, Is.EqualTo(2));
+    }
+
+    [Test]
+    public async Task AStartThatIsCancelledBecomesReadyLater([Values(Timeout.Infinite, 5000)] int waitForReady, [Values] bool rejected)
+    {
+      var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      Server.Handler = async r =>
+      {
+        await release.Task;
+        await (rejected ? r.Answer(403) : r.Answer(200, Environment()));
+      };
+      var provider = new FeatureHubProvider(Polling(), new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(waitForReady)});
+      _providers.Add(provider);
+      using (var cancel = new CancellationTokenSource())
+      {
+        var initialised = provider.InitializeAsync(EvaluationContext.Empty, cancel.Token);
+        await Eventually(() => Server.Requests.Length == 1);
+        cancel.Cancel();
+        Assert.That(await Task.WhenAny(initialised, Task.Delay(2000)), Is.SameAs(initialised));
+        Assert.That(initialised.IsCanceled);
+      }
+
+      Assert.That((await provider.ResolveStringValueAsync("pastry", "x")).ErrorType, Is.EqualTo(ErrorType.ProviderNotReady));
+      release.SetResult(true);
+      var events = provider.GetEventChannel().Reader;
+      using (var limit = new CancellationTokenSource(2000))
+      {
+        var told = (ProviderEventPayload) await events.ReadAsync(limit.Token);
+        Assert.That(told.Type, Is.EqualTo(rejected ? ProviderEventTypes.ProviderError : ProviderEventTypes.ProviderReady));
+      }
+
+      var resolved = await provider.ResolveStringValueAsync("pastry", "x");
+      Assert.That((resolved.Value, resolved.ErrorType), Is.EqualTo(rejected ? ("x", ErrorType.ProviderFatal) : ("tofu", ErrorType.None)));
     }
 
     [Test]
@@ -585,6 +762,25 @@ namespace FeatureHubTest
       await Eventually(() => Server.Requests[0].Closed.IsCancellationRequested);
     }
 
+    // initialise-after-shutdown
+    [Test]
+    public async Task AProviderThatWasShutDownCannotBeUsedAgain()
+    {
+      var provider = await Provide(Polling());
+      await Provide(Polling()); // OpenFeature shuts the first down
+      await Eventually(() => provider.ResolveStringValueAsync("pastry", "x").Result.ErrorType == ErrorType.ProviderNotReady);
+      await Api.Instance.SetProviderAsync(_domain, provider);
+      var resolved = await _client.GetStringDetailsAsync("pastry", "x");
+      Assert.That((resolved.Value, resolved.ErrorType), Is.EqualTo(("x", ErrorType.ProviderNotReady)));
+      Assert.That(resolved.ErrorMessage, Does.Contain("create a new"));
+      var again = Assert.ThrowsAsync<ProviderFatalException>(() => provider.InitializeAsync(EvaluationContext.Empty));
+      Assert.That(again.Message, Does.Contain("create a new"));
+
+      var never = new FeatureHubProvider(Polling());
+      await never.ShutdownAsync();
+      Assert.ThrowsAsync<ProviderFatalException>(() => never.InitializeAsync(EvaluationContext.Empty));
+    }
+
     // the provider's listener has yet to be told when it is shut down
     [Test]
     public async Task AStaleFromBeforeAShutdownNeverArrivesAfterwards([Values] bool closesConfig)
@@ -597,7 +793,8 @@ namespace FeatureHubTest
       await Task.Delay(150);
       ((FeatureHubRepository) config.Repository).MarkEnvironmentStale();
 
-      await provider.InitializeAsync(EvaluationContext.Empty);
+      var again = Assert.ThrowsAsync<ProviderFatalException>(() => provider.InitializeAsync(EvaluationContext.Empty));
+      Assert.That(again.Message, Does.Contain("create a new"));
       await Task.Delay(300);
       Assert.That(provider.GetEventChannel().Reader.TryRead(out var _), Is.False);
     }

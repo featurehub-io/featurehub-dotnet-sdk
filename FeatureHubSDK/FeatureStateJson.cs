@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.Serialization;
+using System.Text.RegularExpressions;
 using IO.FeatureHub.SSE.Model;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -54,6 +55,12 @@ namespace FeatureHubSDK
       return states;
     }
 
+    /// <summary>
+    /// For messages. A damaged answer can have a URL as a feature's key, and so an API key or the user's context.
+    /// </summary>
+    public static string Named(string key) =>
+      key != null && Regex.IsMatch(key, @"\A[A-Za-z0-9_.-]+\z") ? $"the feature {key}" : "a feature";
+
     /// <exception cref="FormatException">if it is not a feature, with a key, version and type</exception>
     public static FeatureState Read(JToken token, string environmentId = null)
     {
@@ -63,12 +70,12 @@ namespace FeatureHubSDK
       }
 
       var key = Text(json, "key") ?? throw new FormatException("a feature has no key");
-      var id = Text(json, "id") ?? throw new FormatException($"the feature {key} has no id");
+      var id = Text(json, "id") ?? throw new FormatException($"{Named(key)} has no id");
 
       var feature = new FeatureState(id, key,
         json["l"]?.Type == JTokenType.Boolean && (bool) json["l"],
-        Integer(json["version"]) ?? throw new FormatException($"the feature {key} has no version"),
-        Enum<FeatureValueType>(json["type"]) ?? throw new FormatException($"the feature {key} has no valid type"),
+        Integer(json["version"]) ?? throw new FormatException($"{Named(key)} has no version"),
+        Enum<FeatureValueType>(json["type"]) ?? throw new FormatException($"{Named(key)} has no valid type"),
         Value(json["value"]),
         environmentId: Text(json, "environmentId") ?? environmentId,
         strategies: (json["strategies"] as JArray)?.OfType<JObject>().Select(ReadStrategy).ToList())

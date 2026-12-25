@@ -79,7 +79,7 @@ namespace FeatureHubSDK
     private protected abstract void Prepare(HttpRequestMessage request, string header);
 
     /// <summary>
-    /// The features in a response's body, or a FormatException.
+    /// The features in a response's body, or an UnusableAnswerException.
     /// </summary>
     private protected abstract Body Decode(string body);
 
@@ -110,6 +110,17 @@ namespace FeatureHubSDK
       get
       {
         lock (_lock) return _etag;
+      }
+    }
+
+    /// <summary>
+    /// The current context's request, if there is only one as the interval is 0. Otherwise null.
+    /// </summary>
+    internal Task OnlyRequest
+    {
+      get
+      {
+        lock (_lock) return _configuredInterval > TimeSpan.Zero ? null : Task.WhenAll(_firstRequest, _contextRequest);
       }
     }
 
@@ -327,7 +338,7 @@ namespace FeatureHubSDK
           if (!abandoned)
           {
             Log.Warn(this,
-              $"featurehub: polling failed: {(e is OperationCanceledException ? "the request took too long" : e.Message)}");
+              $"featurehub: polling failed: {(e is OperationCanceledException ? "the request took too long" : SdkHttp.Describe(e))}");
           }
         }
 
@@ -394,7 +405,7 @@ namespace FeatureHubSDK
           }
           else
           {
-            throw new HttpRequestException($"the server answered {status}");
+            throw new UnusableAnswerException($"the server answered {status}");
           }
         }
       }
@@ -506,22 +517,22 @@ namespace FeatureHubSDK
       }
       catch (JsonException e)
       {
-        throw new FormatException("the response is not JSON", e);
+        throw new UnusableAnswerException("the response is not JSON", e);
       }
 
-      if (!(body is JArray environments)) throw new FormatException("the response is not a list of environments");
+      if (!(body is JArray environments)) throw new UnusableAnswerException("the response is not a list of environments");
 
       var features = new List<FeatureState>();
       TimeSpan? interval = null;
 
       foreach (var entry in environments.Where(e => e.Type != JTokenType.Null))
       {
-        if (!(entry is JObject environment)) throw new FormatException("the response has something not an environment");
+        if (!(entry is JObject environment)) throw new UnusableAnswerException("the response has something not an environment");
 
         var list = environment["features"];
         if (list != null && list.Type != JTokenType.Null)
         {
-          if (!(list is JArray array)) throw new FormatException("an environment's features are not a list");
+          if (!(list is JArray array)) throw new UnusableAnswerException("an environment's features are not a list");
           features.AddRange(FeatureStateJson.ReadValid(array,
             environment["id"]?.Type == JTokenType.String ? (string) environment["id"] : null));
         }

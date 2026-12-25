@@ -26,7 +26,18 @@ namespace FeatureHubSDK.Redis
     public RedisFeatureStore(string configuration, RedisFeatureStoreOptions options = null) : this(options)
     {
       if (configuration == null) throw new ArgumentNullException(nameof(configuration));
-      var settings = ConfigurationOptions.Parse(configuration);
+      ConfigurationOptions settings;
+      try
+      {
+        settings = ConfigurationOptions.Parse(configuration);
+      }
+      catch (Exception e) when (e is ArgumentException || e is FormatException)
+      {
+        // its message can have some of the password
+        throw new FeatureHubConfigurationException(
+          "The Redis configuration cannot be read. It is written as StackExchange.Redis has it, such as localhost:6379,password=...");
+      }
+
       // if Redis is not there yet, the connection is made once it is
       settings.AbortOnConnectFail = false;
       _connect = async () => await ConnectionMultiplexer.ConnectAsync(settings).ConfigureAwait(false);

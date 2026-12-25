@@ -54,7 +54,8 @@ if (await client.GetBooleanValueAsync("new-checkout", false, context)) {
 - `client.Track(...)` sends usage events to the plugins you add (see [usage](#usage-events)).
 - `new FeatureHubProviderOptions { WaitForReady = ... }` sets how long initialising waits for features (10 seconds). If they
  arrive later than that, the provider becomes ready then. With passive polling, it is using a flag that asks for them again.
-- Shutting the provider down closes the config. Set `CloseConfigOnShutdown = false` if you use the config elsewhere.
+- Shutting the provider down closes the config. Set `CloseConfigOnShutdown = false` if you use the config elsewhere. A
+  provider that has been shut down cannot be used again: create a new one.
 
 There is an example ASP.NET server in the [`ToDoWebApiOpenFeature`](https://github.com/featurehub-io/featurehub-dotnet-sdk/tree/master/ToDoWebApiOpenFeature) folder.
 
@@ -139,7 +140,7 @@ config.AddConnectionEventListener(e => Console.WriteLine(e)); // ConnectionFaile
 | `FEATUREHUB_EDGE_URL` | FeatureHub's URL |
 | `FEATUREHUB_CLIENT_API_KEY`, `FEATUREHUB_SERVER_API_KEY` | the API key. If both are set the client-evaluated one is used |
 | `FEATUREHUB_CONNECT_TYPE` | `streaming`, `active` or `passive` |
-| `FEATUREHUB_CONNECT_INTERVAL` | the polling interval. On its own, it means passive polling |
+| `FEATUREHUB_CONNECT_INTERVAL` | the polling interval. On its own, it means active polling |
 | `FEATUREHUB_POLLING_REQ_TIMEOUT` | how long a poll may take (30s) |
 | `FEATUREHUB_SSE_CONNECT_TIMEOUT` | how long opening a stream may take (30s) |
 | `FEATUREHUB_SSE_READ_TIMEOUT` | how long a stream may be silent (6m) |

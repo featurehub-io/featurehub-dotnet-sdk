@@ -58,7 +58,7 @@ namespace FeatureHubSDK.Memcache
       if (!Uri.TryCreate("memcache://" + server, UriKind.Absolute, out var address) || address.Host == "" ||
           address.PathAndQuery.Trim('/') != "" || address.UserInfo != "")
       {
-        throw new FeatureHubConfigurationException($"{server} is not a Memcache server's address, such as localhost:11211.");
+        throw new FeatureHubConfigurationException("That is not a Memcache server's address, such as localhost:11211.");
       }
 
       var options = new MemcachedClientOptions

@@ -74,6 +74,25 @@ namespace FeatureHubTest
       }
     }
 
+    // one_user_enforced.no_attributes
+    [Test]
+    public async Task AContextWithNoAttributesIsAnAnonymousUsers([Values] ConnectionMode mode, [Values] bool newContext,
+      [Values] bool initialised)
+    {
+      var config = Connect(mode);
+      if (initialised) await config.Init();
+      var context = await config.NewContext().Build();
+      var before = Server.Requests.Length;
+
+      var other = newContext ? config.NewContext() : context;
+      IsRefused(() => other.UserKey("ling").Build());
+      await Task.Delay(20);
+      Assert.That((Server.Requests.Length, config.Readyness), Is.EqualTo((before, Readyness.Ready)));
+
+      await context.Attr("plan", "uni").Build();
+      Assert.That(context["pastry"].StringValue, Is.EqualTo("plan=uni"));
+    }
+
     [Test]
     public async Task AUserCanSignInAfterConnectingWithNoContext([Values] ConnectionMode mode)
     {

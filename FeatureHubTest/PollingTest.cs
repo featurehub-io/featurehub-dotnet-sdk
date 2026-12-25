@@ -130,6 +130,31 @@ namespace FeatureHubTest
       Assert.That(poll.TimeoutSeconds, Is.EqualTo(60));
     }
 
+    // passive-asks-again: FeatureHub's interval is the one that has to pass, whether longer or shorter
+    [TestCase(20), TestCase(60000)]
+    public async Task AfterAFailureFeatureHubsIntervalHasToPass(int configured)
+    {
+      Server.Handler = r => r.Number == 2 ? r.Answer(503) : r.Answer(200, Environment(more: ",\"pollInterval\":1"));
+      var config = Config(ServerKey).UsePassivePolling(Ms(configured));
+      var context = await config.NewContext().Attr("plan", "uni").Build();
+      _ = context.Attr("plan", "fwend").Build();
+      await Eventually(() => Server.Requests.Length == 2);
+      var failed = System.Diagnostics.Stopwatch.StartNew();
+      while (failed.ElapsedMilliseconds < 700)
+      {
+        context.IsEnabled("pastry");
+        await Task.Delay(20);
+      }
+
+      Assert.That(Server.Requests.Length, Is.EqualTo(2));
+      await Eventually(() =>
+      {
+        context.IsEnabled("pastry");
+        return Server.Requests.Length == 3 && context["pastry"].StringValue == "tofu";
+      });
+      Assert.That(failed.ElapsedMilliseconds, Is.GreaterThan(900));
+    }
+
     [TestCase(400), TestCase(403), TestCase(404), TestCase(429)]
     public async Task ARejectionStopsPollingForGood(int status)
     {
@@ -709,6 +734,20 @@ namespace FeatureHubTest
       var config = Config(options: new ConnectionOptions {PollingRequestTimeout = Ms(50)}).UseActivePolling(Ms(10));
       await config.Init();
       await Eventually(() => config.Readyness == Readyness.Ready);
+    }
+
+    // stale-unreadable-body
+    [Test]
+    public async Task AStaleAnswerThatCannotBeReadIsAnError([Values("keep silent", "{}", "")] string unreadable)
+    {
+      Server.Handler = r => r.Answer(236, r.Number == 1 ? unreadable : Environment());
+      var config = Config().UseActivePolling(TimeSpan.FromMilliseconds(50));
+      await config.Init();
+      Assert.That((config.EnvironmentStale, config.Repository.Exists("pastry")), Is.EqualTo((false, false)));
+      await Eventually(() => config.EnvironmentStale);
+      Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("tofu"));
+      await Task.Delay(150);
+      Assert.That(Server.Requests.Length, Is.EqualTo(2));
     }
   }
 }

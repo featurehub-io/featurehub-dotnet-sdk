@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Channels;
@@ -38,6 +39,9 @@ namespace FeatureHubSDK
     // OpenFeature says we are ready once InitializeAsync has returned, and our own events have to come after that
     private static readonly TimeSpan AfterReady = TimeSpan.FromMilliseconds(100);
 
+    private const string HasBeenShutDown =
+      "This provider has been shut down, and cannot be used again: create a new FeatureHubProvider, with a new configuration.";
+
     private static readonly TimeSpan AskAgain = TimeSpan.FromMilliseconds(500);
 
     private readonly EdgeFeatureHubConfig _config;
@@ -66,7 +70,15 @@ namespace FeatureHubSDK
 
     public override Task InitializeAsync(EvaluationContext context, CancellationToken cancellationToken = default)
     {
-      lock (_lock) return _initialised ?? (_initialised = Initialise(context, cancellationToken));
+      lock (_lock)
+      {
+        if (_shutdown.IsCancellationRequested)
+        {
+          return Task.FromException(new ProviderFatalException(HasBeenShutDown));
+        }
+
+        return _initialised ?? (_initialised = Initialise(context, cancellationToken));
+      }
     }
 
     private async Task Initialise(EvaluationContext context, CancellationToken cancel)
@@ -89,7 +101,17 @@ namespace FeatureHubSDK
         throw;
       }
 
-      var settled = await WaitUntilSettled(cancel).ConfigureAwait(false);
+      bool settled;
+      try
+      {
+        settled = await WaitForFeatures(_repository.WaitUntilSettled, cancel).ConfigureAwait(false);
+      }
+      catch (OperationCanceledException) when (!_shutdown.IsCancellationRequested)
+      {
+        // the application stopped waiting, which is as if it had run out of time
+        CarryOn();
+        throw;
+      }
 
       if (_repository.Readyness == Readyness.Failed)
       {
@@ -98,40 +120,67 @@ namespace FeatureHubSDK
         throw new ProviderFatalException("FeatureHub rejected the connection. Is the API key correct?");
       }
 
-      _started = true;
       if (settled)
       {
+        _started = true;
         FollowEvents();
         SendEvents();
         return;
       }
 
-      // the connection and the stores carry on
-      BecomeReadyLater();
-      SendEvents();
-      throw new GeneralException(
-        $"FeatureHub did not become ready within {_options.WaitForReady.TotalSeconds} seconds");
+      CarryOn();
+      throw new GeneralException(OnlyRequest?.IsCompleted == true
+        ? "FeatureHub's features did not arrive: the request failed, and with a polling interval of 0 there is only one"
+        : $"FeatureHub did not become ready within {_options.WaitForReady.TotalSeconds} seconds");
     }
 
-    private async Task<bool> WaitUntilSettled(CancellationToken cancel)
+    // so do the connection and the stores
+    private void CarryOn()
     {
-      if (_options.WaitForReady != Timeout.InfiniteTimeSpan)
-      {
-        return await _repository.WaitUntilSettled(_options.WaitForReady, cancel).ConfigureAwait(false);
-      }
+      _started = true;
+      BecomeReadyLater();
+      SendEvents();
+    }
 
-      // OpenFeature uses no flag until this ends, and with passive polling only that asks for features again. The
-      // connection decides whether it is time to.
+    /// <summary>
+    /// Waits for features, for as long as WaitForReady. With passive polling only a read asks for them again if that
+    /// fails, and none gets past what is waiting. So this asks, and the connection decides whether it is time to.
+    /// </summary>
+    /// <param name="wait">waits no longer than this, and says if there is nothing left to wait for</param>
+    /// <returns>false if they did not arrive in time, or never will as FeatureHub is only asked once</returns>
+    private async Task<bool> WaitForFeatures(Func<TimeSpan, CancellationToken, Task<bool>> wait, CancellationToken cancel)
+    {
+      var waited = Stopwatch.StartNew();
       using (var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel, _shutdown.Token))
       {
-        while (!await _repository.WaitUntilSettled(AskAgain, stop.Token).ConfigureAwait(false))
+        while (true)
         {
+          var step = AskAgain;
+          if (_options.WaitForReady != Timeout.InfiniteTimeSpan)
+          {
+            var left = _options.WaitForReady - waited.Elapsed;
+            if (left < step) step = left > TimeSpan.Zero ? left : TimeSpan.Zero;
+          }
+
+          var settled = wait(step, stop.Token);
+          var once = OnlyRequest;
+          if (once != null && await Task.WhenAny(settled, once).ConfigureAwait(false) == once)
+          {
+            // what it brought is already held
+            step = TimeSpan.Zero;
+            settled = wait(step, stop.Token);
+          }
+
+          if (await settled.ConfigureAwait(false)) return true;
+          if (step < AskAgain) return false;
+
           _ = _config.EdgeService.PollSafely();
         }
       }
-
-      return true;
     }
+
+    // null if FeatureHub is asked more than once
+    private Task OnlyRequest => (_config.EdgeService as PollingEdgeService)?.OnlyRequest;
 
     private void Connect(EvaluationContext context)
     {
@@ -305,6 +354,8 @@ namespace FeatureHubSDK
 
       try
       {
+        // OpenFeature does not initialise a provider again that it has shut down, and takes it as ready
+        if (_shutdown.IsCancellationRequested) return Error(ErrorType.ProviderNotReady, HasBeenShutDown);
         if (!_started) return Error(ErrorType.ProviderNotReady, "The provider has not been initialised.");
         if (_repository.Readyness == Readyness.Failed)
         {
@@ -329,10 +380,11 @@ namespace FeatureHubSDK
         FeatureEvaluation evaluation;
         if (_config.ServerEvaluation)
         {
-          await _oneContext.WaitAsync(cancel).ConfigureAwait(false);
+          using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel, _shutdown.Token);
+          await _oneContext.WaitAsync(stop.Token).ConfigureAwait(false);
           try
           {
-            var (state, held) = await HoldContext(key, attributes, cancel).ConfigureAwait(false);
+            var (state, held) = await HoldContext(key, attributes, stop.Token).ConfigureAwait(false);
             if (state != FeatureHubRepository.ContextState.Held)
             {
               return Error(ErrorType.ProviderNotReady, "The features for this context have not been received.");
@@ -380,6 +432,10 @@ namespace FeatureHubSDK
       {
         return Error(ErrorType.InvalidContext, e.Message);
       }
+      catch (OperationCanceledException) when (_shutdown.IsCancellationRequested && !cancel.IsCancellationRequested)
+      {
+        return Error(ErrorType.ProviderNotReady, HasBeenShutDown);
+      }
       catch (Exception e) when (!(e is OperationCanceledException && cancel.IsCancellationRequested))
       {
         return Error(ErrorType.General, e.Message);
@@ -402,7 +458,14 @@ namespace FeatureHubSDK
         await Refresh(cancel).ConfigureAwait(false);
       }
 
-      return await _repository.WaitForContext(context.Header, key, _options.WaitForReady, cancel).ConfigureAwait(false);
+      (FeatureHubRepository.ContextState State, FeatureState Feature) held = default;
+      await WaitForFeatures(async (time, stop) =>
+      {
+        var now = await _repository.WaitForContext(context.Header, key, time, stop).ConfigureAwait(false);
+        lock (_lock) held = now;
+        return now.State != FeatureHubRepository.ContextState.Waiting;
+      }, cancel).ConfigureAwait(false);
+      lock (_lock) return held;
     }
 
     /// <summary>

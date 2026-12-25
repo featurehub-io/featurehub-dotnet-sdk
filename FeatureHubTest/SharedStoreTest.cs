@@ -898,6 +898,119 @@ namespace FeatureHubTest
       await store.Close();
     }
 
+    // redis-emptied-after-merge
+    [Test]
+    public async Task WhatWasWrittenIsWhatIsWrittenAgain([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1 orm:1"));
+      var store = new Store(_server, isCache);
+      await Attach(store);
+
+      _server.Set(Json("orm:1 fiona:1"));
+      _repository.UpdateFeature(Features("orm:2")[0]);
+      await Holds("fiona:1 orm:2");
+
+      _server.Set(null);
+      _repository.UpdateFeature(Features("orm:3")[0]);
+      await Holds("fiona:1 orm:3");
+      await Refreshed(store);
+      Assert.That(Held, Is.EqualTo("fiona:1 orm:3"));
+      await store.Close();
+    }
+
+    // store-refused-stays-open
+    [Test]
+    public async Task AStoreThatRefusedAConfigIsNotClosedByIt([Values("kwong/lingorm", "kwong/other*orm")] string refusedKey)
+    {
+      var store = new Store(_server, false);
+      await Attach(store);
+      var second = new EdgeFeatureHubConfig("http://localhost:1", refusedKey).UsePassivePolling(TimeSpan.FromMinutes(1));
+      second.AddStore(store);
+      await second.AttachStores();
+      await second.Close();
+
+      Assert.That(store.ConnectionClosed, Is.False);
+      _repository.UpdateFeatures(Features("ling:1"));
+      await Holds("ling:1");
+      await store.Close();
+    }
+
+    // redis_store.attach.on_error. The server is out of reach until every write has been given up
+    private async Task<Store> StartsOutOfReach(bool isCache, params Action[] updates)
+    {
+      var store = new Store(_server, isCache, new SharedFeatureStoreOptions {Backoff = TimeSpan.Zero, RetryUpdateCount = 2})
+      {
+        AfterRead = () => throw new TimeoutException("always wonder")
+      };
+      await Attach(store);
+      for (var i = 0; i < updates.Length; i++)
+      {
+        updates[i]();
+        await ServerTest.Eventually(() => _errors.Count(e => e.Contains("gave up")) == i + 1);
+      }
+
+      store.AfterRead = () => Task.CompletedTask;
+      return store;
+    }
+
+    [TestCase(null, "ling:2 orm:1", "ling:2 orm:1", TestName = "FirstRead(the server lost everything)")]
+    [TestCase("ling:1 tofu:1", "ling:2 orm:1", "ling:2 orm:1", TestName = "FirstRead(the server has an old set)")]
+    [TestCase("ling:1 orm:4", "ling:2 orm:4", "ling:2 orm:4", TestName = "FirstRead(the server has a later version)")]
+    public async Task WhatArrivedBeforeTheServerCouldBeReachedIsWrittenAtTheFirstRead(string stored, string written, string held)
+    {
+      foreach (var isCache in new[] {true, false})
+      {
+        _server.Set(Json(stored));
+        _repository = new FeatureHubRepository();
+        _errors.Clear();
+        var store = await StartsOutOfReach(isCache, () => _repository.UpdateFeatures(Features("ling:1 orm:1")),
+          () => _repository.UpdateFeature(Features("ling:2")[0]));
+        Assert.That(Stored, Is.EqualTo(stored));
+
+        // with nothing more from FeatureHub
+        store.Refresh();
+        await Holds(written);
+        await ServerTest.Eventually(() => Held == held, held);
+
+        // that was the one time: what the server loses later is not written by a refresh
+        _server.Set(null);
+        await Refreshed(store);
+        Assert.That(_server.Item, Is.Null);
+        await store.Close();
+      }
+    }
+
+    [Test]
+    public async Task ItIsAlsoWrittenWithTheNextUpdateIfThatIsFirst([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1 tofu:1"));
+      var store = await StartsOutOfReach(isCache, () => _repository.UpdateFeatures(Features("ling:2 orm:1")));
+      _repository.UpdateFeature(Features("fiona:1")[0]);
+      await Holds("fiona:1 ling:2 orm:1");
+      await store.Close();
+    }
+
+    [Test]
+    public async Task OneFeatureThatArrivedBeforeTheServerCouldBeReachedIsMerged([Values] bool isCache, [Values] bool isStored)
+    {
+      if (isStored) _server.Set(Json("ling:1 orm:1"));
+      var store = await StartsOutOfReach(isCache, () => _repository.UpdateFeature(Features("ling:2")[0]));
+      store.Refresh();
+      if (isStored)
+      {
+        await Holds("ling:2 orm:1");
+        await ServerTest.Eventually(() => Held == "ling:2 orm:1" && _repository.Readyness == Readyness.Ready);
+      }
+      else
+      {
+        // never one feature as if it was all of them
+        await Refreshed(store);
+        Assert.That(_server.Item, Is.Null);
+      }
+
+      await store.Close();
+    }
+
     [Test]
     public async Task GivesUp()
     {

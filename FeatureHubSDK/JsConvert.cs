@@ -224,7 +224,7 @@ namespace FeatureHubSDK
       }
       catch (RegexMatchTimeoutException)
       {
-        Log.Warn(typeof(JsRegex), $"featurehub: the pattern `{pattern}` took too long, and is treated as not matching");
+        Log.Warn(typeof(JsRegex), "featurehub: a rollout strategy's pattern took too long, and is treated as not matching");
         return false;
       }
     }

@@ -77,6 +77,7 @@ namespace FeatureHubSDK
     private readonly string _featuresUrl;
     private readonly bool _storesOnly;
     private readonly List<IFeatureStore> _stores = new List<IFeatureStore>();
+    private readonly List<IFeatureStore> _attached = new List<IFeatureStore>(); // only these are ours to close
     private readonly List<IUsagePlugin> _usagePlugins = new List<IUsagePlugin>();
 
     private ConnectionMode? _mode;
@@ -103,7 +104,7 @@ namespace FeatureHubSDK
 
       if (!sdkKey.Contains("/") || sdkKey.StartsWith("\""))
       {
-        throw new FeatureHubKeyInvalidException($"The SDK key `{sdkKey}` is invalid");
+        throw new FeatureHubKeyInvalidException("The SDK key is invalid");
       }
 
       SdkKeys.Add(sdkKey);
@@ -178,7 +179,7 @@ namespace FeatureHubSDK
       var parts = apiKey.Split('/');
       if (parts.Length < 2 || parts.Length > 3 || parts[parts.Length - 2] == "")
       {
-        throw new FeatureHubKeyInvalidException($"The SDK key `{apiKey}` is invalid: it names no environment");
+        throw new FeatureHubKeyInvalidException("The SDK key is invalid: it names no environment");
       }
 
       if (!apiKey.Contains("*"))
@@ -622,6 +623,7 @@ namespace FeatureHubSDK
         try
         {
           await store.Attach(target).ConfigureAwait(false);
+          if (!(store is SharedFeatureStore shared) || shared.IsFor(target.Repository)) _attached.Add(store);
         }
         catch (Exception e)
         {
@@ -667,7 +669,7 @@ namespace FeatureHubSDK
       if (attached == null) return;
 
       await attached.ConfigureAwait(false);
-      foreach (var store in _stores)
+      foreach (var store in _attached)
       {
         try
         {

@@ -241,12 +241,12 @@ namespace FeatureHubSDK
       }
       catch (JsonException e)
       {
-        throw new FormatException("the response is not JSON", e);
+        throw new UnusableAnswerException("the response is not JSON", e);
       }
 
       if (!((body is JObject snapshot ? snapshot["features"] : body) is JArray features))
       {
-        throw new FormatException("the response has no list of features");
+        throw new UnusableAnswerException("the response has no list of features");
       }
 
       var sha = (body as JObject)?["sha"];

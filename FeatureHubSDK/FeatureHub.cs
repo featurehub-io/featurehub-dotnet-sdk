@@ -151,7 +151,7 @@ namespace FeatureHubSDK
       }
       catch (Exception e)
       {
-        Log.Error(this, $"Failed to process update for feature {_key} {e.Message}");
+        Log.Error(this, $"featurehub: an update handler of {FeatureStateJson.Named(_key)} failed: {e.Message}");
       }
     }
 
@@ -246,6 +246,7 @@ namespace FeatureHubSDK
     private ContextOf _featuresContext; // whose features are held
     private long _featureHubUpdates;
     private bool _featureHubHasSentAll;
+    private bool _featureHubHasAnswered; // with a full set, for any context
     private TaskCompletionSource<bool> _stateChanged = NewSignal();
 
     public override event EventHandler<Readyness> ReadynessHandler;
@@ -488,6 +489,12 @@ namespace FeatureHubSDK
       Replace(features, source, () => true, Replaces.Everything);
 
     /// <summary>
+    /// Replaces all the features held with a file's, unless FeatureHub has sent its own, whatever the context.
+    /// </summary>
+    internal bool LoadBeforeFeatureHub(IEnumerable<FeatureState> features, string source) =>
+      Replace(features, source, () => !_featureHubHasAnswered, Replaces.OlderVersions);
+
+    /// <summary>
     /// Replaces all the features held with stored ones, unless FeatureHub has sent something the store has not seen.
     /// </summary>
     /// <param name="seen">how many updates from FeatureHub there have been, as far as the store knows</param>
@@ -553,6 +560,7 @@ namespace FeatureHubSDK
         var first = !_hasFeatures;
         _hasFeatures = true;
         _featureHubHasSentAll |= IsFeatureHub(source);
+        _featureHubHasAnswered |= IsFeatureHub(source);
         _featuresContext = ContextWanted;
 
         // Failed is final, and nothing brings the features up to date once the connection has stopped
@@ -921,7 +929,7 @@ namespace FeatureHubSDK
       }
       catch (Exception e) when (e is JsonException || e is FormatException)
       {
-        Log.Error(this, $"featurehub: ignoring invalid {state} data: {e.Message}");
+        Log.Error(this, $"featurehub: ignoring invalid {state} data: {(e is FormatException ? e.Message : "it is not JSON")}");
         return false;
       }
     }

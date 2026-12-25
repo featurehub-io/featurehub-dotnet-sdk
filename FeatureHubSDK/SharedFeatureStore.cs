@@ -101,6 +101,7 @@ namespace FeatureHubSDK
     // the rest is only used by the operations, which run one at a time
     private long _handled;
     private bool _skipped;
+    private bool _hasRead;
     private string _lastSha;
     private IReadOnlyList<FeatureState> _lastFeatures;
     private IReadOnlyList<FeatureState> _knownFeatures;
@@ -159,6 +160,11 @@ namespace FeatureHubSDK
     /// True if this only reads: Write is never called.
     /// </summary>
     protected bool ReadOnly => _readOnly;
+
+    /// <summary>
+    /// It may have refused, or be another repository's.
+    /// </summary>
+    internal bool IsFor(FeatureHubRepository repository) => _repository == repository;
 
     public bool Connected => _opened && !_closed && ServerConnected;
 
@@ -250,12 +256,21 @@ namespace FeatureHubSDK
       });
     }
 
-    // only ever reads: this process may have been disconnected, and hold features that have since been deleted
+    // After the first time the server answers this only reads: this process may have been disconnected, and hold
+    // features that have since been deleted
     private async Task Refresh()
     {
       if (_closed) return;
 
       var stored = await Read().ConfigureAwait(false);
+      if (!_hasRead && (_knownFeatures != null || _unwritten.Count > 0))
+      {
+        // the server was out of reach when these arrived, and FeatureHub may not send any more for a long time
+        await Save(new FeatureState[0], f => false).ConfigureAwait(false);
+        stored = await Read().ConfigureAwait(false);
+      }
+
+      _hasRead = true;
       if (stored.Features == null)
       {
         if (stored.Token != null) Log.Error(this, $"featurehub: the features in {_name} cannot be read, and are ignored");
@@ -307,7 +322,8 @@ namespace FeatureHubSDK
         if (_unwritten.TryGetValue(feature.Id, out var sent) && feature.VarVersion >= sent.VarVersion) _unwritten.Remove(feature.Id);
       }
 
-      if (_isCache) _knownFeatures = AsSent(WithUnwritten(features));
+      // without what other processes removed, and with what they added
+      _knownFeatures = AsSent(WithUnwritten(features));
     }
 
     private IReadOnlyList<FeatureState> AsSent(IEnumerable<FeatureState> features) => features.Select(f =>
@@ -411,6 +427,12 @@ namespace FeatureHubSDK
         try
         {
           var stored = await Read().ConfigureAwait(false);
+          if (!_hasRead)
+          {
+            _hasRead = true;
+            (incoming, isRemoved) = BeforeFirstRead(incoming, isRemoved);
+          }
+
           IReadOnlyList<FeatureState> features;
           if (stored.Features != null)
           {
@@ -477,6 +499,19 @@ namespace FeatureHubSDK
 
         return false;
       }
+    }
+
+    /// <summary>
+    /// Everything that has arrived before the server was first read, to be written as it would have been when attaching:
+    /// a full set replaces what is stored, and single features are added to it.
+    /// </summary>
+    private (IReadOnlyList<FeatureState>, Func<FeatureState, bool>) BeforeFirstRead(IReadOnlyList<FeatureState> incoming,
+      Func<FeatureState, bool> isRemoved)
+    {
+      if (_knownFeatures == null) return (Merge(incoming, _unwritten.Values), isRemoved);
+
+      var kept = new HashSet<string>(_knownFeatures.Select(f => f.Id));
+      return (_knownFeatures, f => !kept.Contains(f.Id));
     }
 
     private static IReadOnlyList<FeatureState> Merge(IEnumerable<FeatureState> incoming,

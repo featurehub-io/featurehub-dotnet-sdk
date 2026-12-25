@@ -49,6 +49,36 @@ namespace FeatureHubTest
       Assert.That((await config.NewContext().UserKey("ling").Build())["kwong-pastry"].StringValue, Is.EqualTo("mango"));
     }
 
+    // yaml-after-featurehub
+    [Test]
+    public async Task AYamlStoreAfterFeatureHubsFeaturesIsIgnored([Values] bool planChanges)
+    {
+      var repository = new FeatureHubRepository();
+      if (planChanges) repository.ContextChanging("plan=uni");
+      repository.UpdateFeatures(new[] {SpecVectorsTest.State("f1", 0, "kwong-pastry", "tofu"), SpecVectorsTest.State("f2", 1, "juad", "tofu")});
+      if (planChanges) repository.ContextChanging("plan=fwend");
+      var readyness = repository.Readyness;
+
+      var told = 0;
+      repository.NewFeatureHandler += (sender, r) => told++;
+      repository.AddFeatureUpdateListener(u => told++);
+      await new LocalYamlFeatureStore(_file).Attach(new FeatureStoreTarget(repository));
+      await Task.Delay(50);
+      Assert.That(repository.HeldFeatures().Select(f => f.Key + f.Value).OrderBy(k => k), Is.EqualTo(new[] {"juadtofu", "kwong-pastrytofu"}));
+      Assert.That(repository.Readyness, Is.EqualTo(readyness));
+      Assert.That(told, Is.Zero);
+      Assert.That(Warnings.Single(), Does.Contain("ignored"));
+    }
+
+    [Test]
+    public async Task AYamlStoreIsUsedAfterARejectedKey()
+    {
+      var repository = new FeatureHubRepository();
+      repository.Fail(null, null);
+      await new LocalYamlFeatureStore(_file).Attach(new FeatureStoreTarget(repository));
+      Assert.That(repository["kwong-pastry"].StringValue, Is.EqualTo("mango"));
+    }
+
     [Test]
     public async Task TheYamlInterceptorOverridesAndPicksUpEdits()
     {
@@ -78,7 +108,7 @@ namespace FeatureHubTest
       await config.Init();
       Assert.That(config.Repository.Exists("pastry"));
       await config.Close();
-      broken.Verify(s => s.Close());
+      broken.Verify(s => s.Close(), Moq.Times.Never); // it may be another config's
     }
 
     [TestCase("default/a1b2c3/key*secret", "a1b2c3"), TestCase("a1b2c3/key", "a1b2c3"),

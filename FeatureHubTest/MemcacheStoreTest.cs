@@ -274,6 +274,7 @@ namespace FeatureHubTest
       private readonly TcpListener _listener;
       private readonly ConcurrentBag<TcpClient> _clients = new ConcurrentBag<TcpClient>();
       public volatile bool Silent;
+      public volatile bool NeverAnswers;
       public int Port { get; }
 
       public Proxy(int port = 0)
@@ -315,6 +316,7 @@ namespace FeatureHubTest
           {
             // an answer that comes too late
             if (answers && Silent) await Task.Delay(1500);
+            if (answers && NeverAnswers) continue;
             await to.GetStream().WriteAsync(buffer, 0, read);
           }
         }
@@ -383,6 +385,37 @@ namespace FeatureHubTest
         await Task.Delay(1200);
         proxy.Silent = false;
         await Holds("ling:2 orm:1");
+      }
+    }
+
+    // as when its container is still starting
+    [Test]
+    public async Task AServerThatNeverAnswersIsNotWaitedForForever([Values] bool fromTheStart)
+    {
+      NeedsMemcache();
+      using (var proxy = new Proxy {NeverAnswers = fromTheStart})
+      {
+        var client = new MemcachedClientOptions
+        {
+          SocketPool = new SocketPoolOptions
+          {
+            MinPoolSize = 1, MaxPoolSize = 1, ConnectionTimeout = TimeSpan.FromMilliseconds(300), ReceiveTimeout = TimeSpan.FromMilliseconds(300)
+          }
+        };
+        client.AddServer("127.0.0.1", proxy.Port);
+        var store = new MemcacheFeatureStore(client, Options());
+        var attached = Attach(store);
+        Assert.That(await Task.WhenAny(attached, Task.Delay(5000)), Is.SameAs(attached));
+
+        proxy.NeverAnswers = true;
+        attached.Result.UpdateFeatures(new[] {F("ling", 1)});
+        await Task.Delay(1000);
+        Assert.That(store.Connected, Is.False);
+
+        proxy.NeverAnswers = false;
+        await Holds("ling:1");
+        var closed = store.Close();
+        Assert.That(await Task.WhenAny(closed, Task.Delay(5000)), Is.SameAs(closed));
       }
     }
 

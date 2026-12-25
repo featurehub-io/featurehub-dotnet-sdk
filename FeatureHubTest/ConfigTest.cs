@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 using FeatureHubSDK;
 using IO.FeatureHub.SSE.Model;
@@ -285,6 +288,194 @@ namespace FeatureHubTest
       Assert.That((await provider.ResolveStringValueAsync("pastry", "x", OpenFeature.Model.EvaluationContext.Empty)).Value,
         Is.EqualTo("durian"));
       Assert.That((await provider.ResolveStringValueAsync("pastry", "x", emptyList)).Value, Is.EqualTo("tofu"));
+    }
+
+    // a client whose errors say everything
+    private sealed class Tells : HttpMessageHandler
+    {
+      protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel) =>
+        throw new HttpRequestException($"{request.Method} {request.RequestUri} {request.Headers} failed",
+          new InvalidOperationException(request.RequestUri.PathAndQuery));
+    }
+
+    // a feature with the URL as one of its fields, and maybe without another
+    private static string Damaged(string url, string how)
+    {
+      var words = how.Split(' ');
+      var feature = Newtonsoft.Json.Linq.JObject.Parse(
+        "{\"id\":\"1\",\"key\":\"pastry\",\"version\":1,\"type\":\"STRING\",\"value\":\"tofu\",\"l\":false}");
+      feature[words[0]] = url;
+      if (words.Length > 1) feature.Remove(words[2]);
+      return $"[{feature.ToString(Newtonsoft.Json.Formatting.None)}]";
+    }
+
+    // urls-in-logs
+    [Test]
+    public async Task NothingLoggedHasAUrlsSecrets([Values("stream", "poll", "snapshot", "update")] string what,
+      [Values("works", "rejected", "unreachable", "tells", "refused", "malformed", "repeats", "array", "object",
+        "type", "version", "id", "key", "value", "l", "key no id", "key no version", "key no type", "key no value", "key no l")] string how)
+    {
+      var fields = new[] {"type", "version", "id", "key", "value", "l"};
+      Server.Handler = async r =>
+      {
+        var url = $"http://sirilak:charsiu@localhost{r.Url}&kornaphat";
+        var wrong = how switch
+        {
+          "array" => $"[\"{url}\"]",
+          "object" => $"{{\"url\":\"{url}\"}}",
+          _ => fields.Any(how.Split(' ')[0].Equals) ? Damaged(url, how) : null
+        };
+        if (how == "rejected") await r.Answer(403);
+        else if (wrong != null && what != "stream")
+        {
+          // as the whole body, and where the features should be
+          await r.Answer(200, r.Number % 2 == 0 || how == "array" || how == "object" ? wrong
+            : what == "snapshot" ? $"{{\"features\":{wrong}}}" : $"[{{\"id\":\"e\",\"features\":{wrong}}}]");
+        }
+        else if (how == "repeats" && what != "stream") await r.Answer(200, r.Number % 2 == 0 ? url : $"{{\"{url}\": tofu}}");
+        else if (what != "stream") await r.Answer(200, what == "snapshot" ? $"{{\"features\":[{Feature()}]}}" : Environment());
+        else
+        {
+          await r.OpenStream();
+          await r.Event("features", wrong ?? (how == "repeats" ? $"[{{\"{url}\": tofu}}]" : $"[{Feature()}]"));
+          if (wrong != null)
+          {
+            await r.Event("feature", wrong.TrimStart('[').TrimEnd(']'));
+            await r.Event("delete_feature", wrong.TrimStart('[').TrimEnd(']'));
+          }
+
+          if (how == "repeats") await r.Event("feature", url);
+          await r.Event("bye", "{}");
+        }
+      };
+      var host = (how == "unreachable" ? "http://127.0.0.1:1" : how == "refused" ? "gopher://127.0.0.1:1"
+          : how == "malformed" ? "http://127.0.0.1:port" : Server.Url)
+        .Replace("://", "://sirilak:charsiu@") + "/edge?token=keepsilent";
+      var options = new ConnectionOptions
+      {
+        ReconnectPolicy = Quickly(2), HttpClient = how == "tells" ? new HttpClient(new Tells()) : null
+      };
+
+      var logged = new ConcurrentQueue<string>();
+      EventHandler<string> log = (sender, message) => logged.Enqueue(message);
+      EventHandler<ExceptionEvent> logException = (sender, e) => logged.Enqueue(e.Message + e.Exception);
+      FeatureLogging.TraceLogger += log;
+      FeatureLogging.DebugLogger += log;
+      FeatureLogging.InfoLogger += log;
+      FeatureLogging.WarnLogger += log;
+      FeatureLogging.ErrorLogger += log;
+      FeatureLogging.ExceptionLogger += logException;
+      try
+      {
+        var config = what == "snapshot"
+          ? Track(EdgeFeatureHubConfig.ForFeaturesUrl(host, true))
+          : Track(new EdgeFeatureHubConfig(host, "kwong/lingorm"));
+        config.Options = options;
+        if (what == "stream") config.UseStreaming();
+        else config.UsePassivePolling(TimeSpan.FromMinutes(1));
+
+        if (what == "update")
+        {
+          await new FeatureHubFeatureUpdater(config).SetValue("pastry", "tofu");
+        }
+        else
+        {
+          var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(300)});
+          var context = OpenFeature.Model.EvaluationContext.Builder().SetTargetingKey("kornaphat").Build();
+          await provider.InitializeAsync(context);
+          logged.Enqueue((await provider.ResolveStringValueAsync("pastry", "x", context)).ErrorMessage ?? "");
+          await provider.ShutdownAsync();
+        }
+      }
+      catch (Exception e)
+      {
+        logged.Enqueue(e.ToString());
+      }
+      finally
+      {
+        FeatureLogging.TraceLogger -= log;
+        FeatureLogging.DebugLogger -= log;
+        FeatureLogging.InfoLogger -= log;
+        FeatureLogging.WarnLogger -= log;
+        FeatureLogging.ErrorLogger -= log;
+        FeatureLogging.ExceptionLogger -= logException;
+      }
+
+      if (what != "update" || how != "works" && how != "rejected" && how != "repeats" && how != "array" && how != "object" && !fields.Contains(how.Split(' ')[0])) Assert.That(logged, Is.Not.Empty);
+      foreach (var secret in new[] {"charsiu", "keepsilent", "lingorm", "kornaphat", "contextSha"})
+      {
+        Assert.That(logged.Where(l => l.Contains(secret)), Is.Empty, secret);
+      }
+    }
+
+    [TestCase("kwong-pastry_1.2", true), TestCase("http://ling:charsiu@localhost/kwong", false),
+     TestCase("หลิงหลิง", false), TestCase("pastry\n", false)]
+    public void OnlyWhatCouldBeAKeyIsLogged(string key, bool logs)
+    {
+      var logged = new ConcurrentQueue<string>();
+      EventHandler<string> log = (sender, message) => logged.Enqueue(message);
+      FeatureLogging.ErrorLogger += log;
+      try
+      {
+        var repository = new FeatureHubRepository();
+        repository[key].FeatureUpdateHandler += (sender, holder) => throw new InvalidOperationException("keep silent");
+        repository.UpdateFeatures(new[] {SpecVectorsTest.State("f1", 1, key, "tofu")});
+        Assert.That(() => logged.Count, Is.EqualTo(1).After(2000, 10));
+      }
+      finally
+      {
+        FeatureLogging.ErrorLogger -= log;
+      }
+
+      Assert.That(logged.Single().Contains(key), Is.EqualTo(logs));
+      Assert.That(logged.Single(), Does.Contain("keep silent"));
+    }
+
+    [TestCase("redis://ling:charsiu@localhost:port")]
+    [TestCase("redis://ling:charsiu@localhost:1")]
+    [TestCase("localhost:port,password=charsiu")]
+    [TestCase("localhost:1,charsiu=password")]
+    [TestCase("localhost:1,password=charsiu,ssl=maybe")]
+    public async Task ARedisAddressIsNotInMessages(string address)
+    {
+      var logged = new ConcurrentQueue<string>();
+      EventHandler<string> log = (sender, message) => logged.Enqueue(message);
+      EventHandler<ExceptionEvent> logException = (sender, e) => logged.Enqueue(e.Message + e.Exception);
+      FeatureLogging.WarnLogger += log;
+      FeatureLogging.ErrorLogger += log;
+      FeatureLogging.ExceptionLogger += logException;
+      try
+      {
+        var config = Track(EdgeFeatureHubConfig.ReadOnly(ClientKey, new FeatureHubSDK.Redis.RedisFeatureStore(address)));
+        await Task.WhenAny(config.Init(), Task.Delay(8000));
+      }
+      catch (Exception e)
+      {
+        logged.Enqueue(e.ToString());
+      }
+      finally
+      {
+        FeatureLogging.WarnLogger -= log;
+        FeatureLogging.ErrorLogger -= log;
+        FeatureLogging.ExceptionLogger -= logException;
+      }
+
+      Assert.That(logged, Is.Not.Empty);
+      Assert.That(logged.Where(l => l.Contains("charsiu")), Is.Empty);
+    }
+
+    [Test]
+    public void ErrorsAboutSettingsHaveNoSecrets()
+    {
+      foreach (var wrong in new Action[]
+      {
+        () => _ = new EdgeFeatureHubConfig("http://localhost", "\"kwong/charsiu"),
+        () => EdgeFeatureHubConfig.ReadOnly("charsiu*orm", new FeatureHubSDK.Redis.RedisFeatureStore("localhost")),
+        () => _ = new FeatureHubSDK.Memcache.MemcacheFeatureStore("memcache://ling:charsiu@localhost")
+      })
+      {
+        Assert.That(Assert.Catch<FeatureHubConfigurationException>(() => wrong()).Message, Does.Not.Contain("charsiu"));
+      }
     }
 
     [Test]
