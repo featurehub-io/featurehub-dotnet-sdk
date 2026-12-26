@@ -579,6 +579,24 @@ namespace FeatureHubTest
       }
     }
 
+    // the client only says why to those already listening
+    [Test]
+    public async Task ARedisConnectionThatFailedBeforeTheStoreWasAttachedIsExplained([Values] bool ownConnection)
+    {
+      var logged = await Logged(async _ =>
+      {
+        const string address = "127.0.0.1:1,password=always-wonder,connectTimeout=200,connectRetry=1";
+        var own = ownConnection ? await StackExchange.Redis.ConnectionMultiplexer.ConnectAsync(address + ",abortConnect=false") : null;
+        var store = own == null ? new FeatureHubSDK.Redis.RedisFeatureStore(address) : new FeatureHubSDK.Redis.RedisFeatureStore(own);
+        await store.Attach(new FeatureStoreTarget(new FeatureHubRepository(), "http://localhost", ClientKey));
+        await store.Close();
+        if (own != null) await own.CloseAsync();
+        return "";
+      });
+      Assert.That(logged.Any(l => l.Contains("There is no connection to Redis. ")), string.Join("\n", logged));
+      Assert.That(logged.Where(l => l.Contains("always-wonder")), Is.Empty);
+    }
+
     // errors-in-logs, for Memcache
     [Test]
     public async Task WhatMemcacheSaysAboutAnErrorIsNotLogged()

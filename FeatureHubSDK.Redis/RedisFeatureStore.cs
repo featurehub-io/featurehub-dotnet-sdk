@@ -23,7 +23,10 @@ namespace FeatureHubSDK.Redis
     private IDatabase _database;
     private RedisKey _featuresKey;
     private RedisKey _shaKey;
-    private volatile string _whyDisconnected = "";
+
+    // the client only tells those already listening
+    private volatile string _whyDisconnected =
+      " It failed before the store was attached, or has not been made yet, so why is not known.";
 
     /// <param name="configuration">as StackExchange.Redis has it, such as localhost:6379</param>
     public RedisFeatureStore(string configuration, RedisFeatureStoreOptions options = null) : this(options)
@@ -75,7 +78,7 @@ namespace FeatureHubSDK.Redis
     private void Reconnected(object sender, ConnectionFailedEventArgs e) => RefreshSoon();
 
     private void Disconnected(object sender, ConnectionFailedEventArgs e) =>
-      _whyDisconnected = e.Exception == null ? "" : " " + Describe(e.Exception);
+      _whyDisconnected = " " + (e.Exception == null ? $"Redis failed: {e.FailureType}" : Describe(e.Exception));
 
     /// <summary>
     /// Runs this with errors that are safe to log. A Redis server's error can repeat the command it was sent, and so the
