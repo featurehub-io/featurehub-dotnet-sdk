@@ -2,8 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.Serialization;
+using System.Threading;
 using System.Threading.Tasks;
-using System.Web;
 using IO.FeatureHub.SSE.Model;
 
 namespace FeatureHubSDK
@@ -52,7 +52,7 @@ namespace FeatureHubSDK
     void Close();
   }
 
-    public abstract class BaseClientContext : IClientContext
+  public abstract class BaseClientContext : IClientContext, IAttributeSource
   {
     protected readonly Dictionary<string, List<string>> _attributes = new Dictionary<string,List<string>>();
     protected readonly IFeatureRepositoryContext _repository;
@@ -154,7 +154,9 @@ namespace FeatureHubSDK
     }
 
 
-    public string DefaultPercentageKey => _attributes.ContainsKey("session") ? _attributes["session"][0] : (_attributes.ContainsKey("userkey") ? _attributes["userkey"][0] : null);
+    EvaluationAttributes IAttributeSource.Attributes => EvaluationAttributes.FromLists(_attributes);
+
+    public string DefaultPercentageKey => ((IAttributeSource) this).Attributes.DefaultPercentageKey;
     public abstract IFeature this[string name] { get; }
 
 
@@ -170,6 +172,16 @@ namespace FeatureHubSDK
 
     public abstract Task<IClientContext> Build();
     public abstract IEdgeService EdgeService { get; }
+
+    /// <summary>
+    /// Closes the connection, if it is this context's own. Null if others use it too.
+    /// </summary>
+    internal Action<IEdgeService> CloseEdgeService { get; set; }
+
+    /// <summary>
+    /// True if the connection is the configuration's, which can replace it.
+    /// </summary>
+    internal bool SharesConnection { get; set; }
 
     public override string ToString()
     {
@@ -190,38 +202,67 @@ namespace FeatureHubSDK
 
   public class ServerEvalFeatureContext : BaseClientContext
   {
+    // a stream, or a server that does not answer, could otherwise be waited for without end
+    internal static TimeSpan BuildLimit = TimeSpan.FromSeconds(10);
+
     private readonly EdgeServiceSource _edgeServiceSource;
+    private readonly object _connecting = new object();
     private IEdgeService _currentEdgeService;
     private string _xHeader;
-    private readonly bool _weCreatedSources;
+    private readonly OneUser _user;
+    private Dictionary<string, List<string>> _built = new Dictionary<string, List<string>>();
 
     public ServerEvalFeatureContext(IFeatureRepositoryContext repository, IFeatureHubConfig config, EdgeServiceSource edgeServiceSource) : base(repository, config)
     {
       _edgeServiceSource = edgeServiceSource;
-      _weCreatedSources = false;
+      _user = OneUserOf(config);
     }
+
+    internal static OneUser OneUserOf(IFeatureHubConfig config) => (config as EdgeFeatureHubConfig)?.User ?? new OneUser();
 
     public override IFeature this[string name]
     {
       get
       {
         // we tell edge to poll if it hasn't already, it also lets the timeout go do an update in the background
-        _currentEdgeService?.Poll();
+        if (_currentEdgeService != null) Connection().PollSafely();
 
         return _repository.GetFeature(name);
       }
     }
 
+    /// <summary>
+    /// Gets the features for this context, and waits for them.
+    /// </summary>
+    /// <exception cref="AnotherUserException">the user key is not the one this configuration was first used with. The
+    /// context goes back to what it was when it was last built</exception>
     public override async Task<IClientContext> Build()
     {
-      var newHeader = string.Join(",",
-        _attributes.Select((e) => e.Key + "=" +
-                                 HttpUtility.UrlEncode(string.Join(",", e.Value))).OrderBy(u => u));
+      var newHeader = ContextHeader.XFeatureHubHeader(_attributes);
+      try
+      {
+        _user.Claim(newHeader);
+      }
+      catch (AnotherUserException)
+      {
+        var built = _built;
+        _attributes.Clear();
+        foreach (var attribute in built) _attributes[attribute.Key] = attribute.Value;
+        throw;
+      }
+
+      _built = new Dictionary<string, List<string>>(_attributes);
+
+      if (_repository is FeatureHubRepository repository)
+      {
+        // another context may have changed it since we last did
+        repository.ContextChanging(newHeader);
+      }
 
       if (!newHeader.Equals(_xHeader))
       {
         _xHeader = newHeader;
-        _repository.NotReady();
+        if (!(_repository is FeatureHubRepository)) _repository.NotReady();
 
         if (_currentEdgeService != null && _currentEdgeService.IsRequiresReplacementOnHeaderChange)
         {
@@ -230,36 +271,82 @@ namespace FeatureHubSDK
         }
       }
 
-      if (_currentEdgeService == null)
-      {
-        _currentEdgeService = _edgeServiceSource(_repository, _config);
-      }
-
-      await _currentEdgeService.ContextChange(_xHeader);
+      await WaitFor(GetFeatures(newHeader, ((IAttributeSource) this).Attributes));
 
       return this;
+    }
+
+    private IEdgeService Connection()
+    {
+      if (SharesConnection) return _currentEdgeService = _edgeServiceSource(_repository, _config);
+
+      lock (_connecting)
+      {
+        // one connection, however many threads are the first to build this
+        return _currentEdgeService ?? (_currentEdgeService = _edgeServiceSource(_repository, _config));
+      }
+    }
+
+    /// <summary>
+    /// Has the connection get the features for this context, or the one that replaces it meanwhile.
+    /// </summary>
+    private async Task GetFeatures(string header, EvaluationAttributes attributes)
+    {
+      while (true)
+      {
+        var edgeService = Connection();
+        if (attributes != null) (edgeService as PollingEdgeService)?.SetContext(attributes);
+        await edgeService.ContextChange(header).ConfigureAwait(false);
+        if (!SharesConnection || Connection() == edgeService) return;
+
+        // another context may have changed it since
+        var wanted = (_repository as FeatureHubRepository)?.HeaderWanted ?? header;
+        if (wanted != header) attributes = null;
+        header = wanted;
+      }
+    }
+
+    /// <summary>
+    /// Waits for the new features, but only for so long.
+    /// </summary>
+    private async Task WaitFor(Task features)
+    {
+      if (!features.IsCompleted)
+      {
+        using (var stop = new CancellationTokenSource())
+        {
+          var limit = Task.Delay(BuildLimit, stop.Token);
+          if (await Task.WhenAny(features, limit).ConfigureAwait(false) == limit)
+          {
+            Log.Warn(this,
+              "featurehub: the features for the new context have not arrived in time. They will be used when they do.");
+            return;
+          }
+
+          stop.Cancel();
+        }
+      }
+
+      await features.ConfigureAwait(false);
     }
 
     public override IEdgeService EdgeService => _currentEdgeService;
     public override void Close()
     {
-      if (_weCreatedSources)
-      {
-        _currentEdgeService?.Close();
-      }
+      if (_currentEdgeService != null) CloseEdgeService?.Invoke(_currentEdgeService);
     }
   }
 
   public class ClientEvalFeatureContext : BaseClientContext
   {
+    private readonly EdgeServiceSource _edgeServiceSource;
     private readonly IEdgeService _edgeService;
-    private readonly bool _weCreatedSources;
 
     public ClientEvalFeatureContext(IFeatureRepositoryContext repository, IFeatureHubConfig config,
       EdgeServiceSource edgeServiceSource) : base(repository, config)
     {
+      _edgeServiceSource = edgeServiceSource;
       _edgeService = edgeServiceSource(repository, config);
-      _weCreatedSources = false;
     }
 
     public override IFeature this[string name]
@@ -267,7 +354,7 @@ namespace FeatureHubSDK
       get
       {
         // we tell edge to poll if it hasn't already, it also lets the timeout go do an update in the background
-        _edgeService?.Poll();
+        EdgeService?.PollSafely();
         
         return _repository.GetFeature(name).WithContext(this);
       }
@@ -280,14 +367,11 @@ namespace FeatureHubSDK
       return this;
     }
 
-    public override IEdgeService EdgeService => _edgeService;
+    public override IEdgeService EdgeService => SharesConnection ? _edgeServiceSource(_repository, _config) : _edgeService;
 
     public override void Close()
     {
-      if (_weCreatedSources)
-      {
-        _edgeService?.Close();
-      }
+      if (_edgeService != null) CloseEdgeService?.Invoke(_edgeService);
     }
   }
 }

@@ -4,4 +4,13 @@ ToDoWebApi/bin
 ToDoWebApi/obj
 FeatureHubSDK/.openapi-generator
 FeatureHubSDK/api
-
+# your own FeatureHub address and API key: copy appsettings.example.json
+ToDoWebApi/appsettings.json
+TodoServerTests/bin
+TodoServerTests/obj
+FeatureHubSDK.Redis/bin
+FeatureHubSDK.Redis/obj
+ToDoWebApiOpenFeature/bin
+ToDoWebApiOpenFeature/obj
+FeatureHubSDK.Memcache/bin
+FeatureHubSDK.Memcache/obj

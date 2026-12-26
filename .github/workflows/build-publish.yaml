@@ -1,30 +1,56 @@
 name: publish to nuget
+# To release, push a tag that is just the version, such as 4.0.0 or 4.0.0-rc.1, with no v in front. Every package gets
+# that version. If only some of them are uploaded, run the failed job again: those already there are skipped.
+#
+# NuGet has to trust this repository and workflow file (nuget.org -> Trusted Publishing), for all three packages.
 on:
   push:
     tags: ['*']
-    
+
+permissions:
+  contents: read
+
 jobs:
+  version:
+    name: check the tag
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - name: The tag must be a version
+        run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+            echo "::error::The tag '$VERSION' is not a version such as 4.0.0 or 4.0.0-rc.1, so nothing is published"
+            exit 1
+          fi
+
+  test:
+    needs: version
+    uses: ./.github/workflows/build-test.yaml
+
   publish:
     name: build, pack & publish
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write  # enable GitHub OIDC token issuance for this job
+    env:
+      VERSION: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v5
       - name: Setup .NET Core
         uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '8.0.x'
-      - name: Restore
-        working-directory: FeatureHubSDK
-        run: dotnet restore
-      - name: Build  
-        working-directory: FeatureHubSDK
-        run: dotnet build /p:PackageVersion=${{ github.ref_name }} /p:PackageReleaseNotes="${{ github.ref_name }} - EventSource library dependency update." --configuration Release
-      - name: Pack
-        working-directory: FeatureHubSDK
-        run: dotnet pack /p:PackageVersion=${{ github.ref_name }} /p:PackageReleaseNotes="${{ github.ref_name }} - EventSource library dependency update." --configuration Release
+      # the stores refer to the SDK's assembly version, so it has to be the same in every package
+      # packing does not build the SDK, so that comes first
+      - name: Build and pack
+        run: |
+          for project in FeatureHubSDK FeatureHubSDK.Redis FeatureHubSDK.Memcache; do
+            dotnet build "$project" "/p:PackageVersion=$VERSION" "/p:Version=$VERSION" --configuration Release
+            dotnet pack "$project" "/p:PackageVersion=$VERSION" "/p:Version=$VERSION" --configuration Release
+          done
       # Use the ambient GitHub token to login to NuGet and retrieve an API key
       - name: NuGet login (OIDC → temp API key)
         uses: NuGet/login@v1
@@ -32,11 +58,16 @@ jobs:
         with:
           # Secret is your NuGet username, e.g. andrewlock
           user: ${{ secrets.NUGET_USER }}
+      # the SDK is first, as the others need it. The first failure stops this
       - name: push to NuGet
-        shell: pwsh
-        working-directory: FeatureHubSDK
-        run: |            
-            dotnet nuget push bin/Release/FeatureHub.SDK.${{ github.ref_name }}.nupkg `
-              --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" `
-              --source https://api.nuget.org/v3/index.json
-                  
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+          NUGET_SOURCE: https://api.nuget.org/v3/index.json
+        run: |
+          for package in \
+            "FeatureHubSDK/bin/Release/FeatureHub.SDK.$VERSION.nupkg" \
+            "FeatureHubSDK.Redis/bin/Release/FeatureHub.SDK.Redis.$VERSION.nupkg" \
+            "FeatureHubSDK.Memcache/bin/Release/FeatureHub.SDK.Memcache.$VERSION.nupkg"
+          do
+            dotnet nuget push "$package" --api-key "$NUGET_API_KEY" --source "$NUGET_SOURCE" --skip-duplicate
+          done

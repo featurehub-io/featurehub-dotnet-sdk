@@ -2,6 +2,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace FeatureHubSDK
@@ -10,10 +12,13 @@ namespace FeatureHubSDK
 
   public class FeatureHubConfig
   {
-    public static EdgeServiceSource defaultEdgeProvider = (repository, config) => {
-      return new EventServiceListener(repository, config);
-    };
+    internal static readonly EdgeServiceSource Streaming =
+      (repository, config) => new EventServiceListener(repository, config);
 
+    /// <summary>
+    /// Replace this to get features some other way. It is used unless the application chooses a mode in code.
+    /// </summary>
+    public static EdgeServiceSource defaultEdgeProvider = Streaming;
   }
 
   public interface IFeatureHubConfig
@@ -32,9 +37,9 @@ namespace FeatureHubSDK
     bool ServerEvaluation { get; }
 
     /// <summary>
-    /// Tells the client to use Polling. Can also be assumed if FEATUREHUB_POLL_TIMEOUT env var is set
+    /// Tells the client to use passive polling: when a feature is used and the features are older than the timeout.
     /// </summary>
-    /// <param name="timeout"></param>
+    /// <param name="timeout">in seconds, at least 5, or 0 to poll only once</param>
     /// <returns></returns>
     IFeatureHubConfig UsePolling(int timeout = 360);
 
@@ -53,7 +58,7 @@ namespace FeatureHubSDK
     Readyness Readyness { get; }
   }
   
-  public class FeatureHubKeyInvalidException : Exception
+  public class FeatureHubKeyInvalidException : FeatureHubConfigurationException
   {
     public FeatureHubKeyInvalidException(string message)
       : base(message)
@@ -68,145 +73,618 @@ namespace FeatureHubSDK
 
   public class EdgeFeatureHubConfig : IFeatureHubConfig
   {
-    private readonly string _url;
-    private readonly bool _serverEvaluation;
-    private readonly string _edgeUrl;
-    private readonly List<string> _sdkKeys = new List<string>();
+    private readonly object _lock = new object();
+    private readonly string _featuresUrl;
+    private readonly bool _storesOnly;
+    private readonly List<IFeatureStore> _stores = new List<IFeatureStore>();
+    private readonly List<IFeatureStore> _attached = new List<IFeatureStore>(); // only these are ours to close
+    private readonly List<IUsagePlugin> _usagePlugins = new List<IUsagePlugin>();
 
+    private ConnectionMode? _mode;
+    private TimeSpan? _interval;
+    private IEdgeService _edgeService;
+    private bool _edgeServiceGiven;
+    private EvaluationAttributes _replacedContext; // the last one, for a connection that is not given it again
+    private readonly HashSet<IEdgeService> _contextEdgeServices = new HashSet<IEdgeService>();
+    private IFeatureRepositoryContext _repository;
+    private Task _storesAttached;
+    private bool _closed;
+    private bool _storesClosed;
+
+    /// <param name="edgeUrl">FeatureHub's URL</param>
+    /// <param name="sdkKey">an API key. One with a * is evaluated here, for any number of contexts. One without is
+    /// evaluated by FeatureHub, for one context at a time</param>
     public EdgeFeatureHubConfig(string edgeUrl, string sdkKey)
     {
-      if (edgeUrl == null || sdkKey == null)
+      if (string.IsNullOrWhiteSpace(edgeUrl) || string.IsNullOrWhiteSpace(sdkKey))
       {
         throw new FeatureHubKeyInvalidException($"The edge url or sdk key are null.");
       }
-      
-      _serverEvaluation = !sdkKey.Contains("*"); // two part keys are server evaluated
+
+      ServerEvaluation = !sdkKey.Contains("*"); // two part keys are server evaluated
 
       if (!sdkKey.Contains("/") || sdkKey.StartsWith("\""))
       {
-        throw new FeatureHubKeyInvalidException($"The SDK key `{sdkKey}` is invalid");
-      }
-      
-      _sdkKeys.Add(sdkKey);
-
-      if (edgeUrl.EndsWith("/"))
-      {
-        edgeUrl = edgeUrl.Substring(0, edgeUrl.Length - 1);
+        throw new FeatureHubKeyInvalidException("The SDK key is invalid");
       }
 
-      if (edgeUrl.EndsWith("/features"))
-      {
-        edgeUrl = edgeUrl.Substring(0, edgeUrl.Length - "/features".Length);
-      }
+      SdkKeys.Add(sdkKey);
 
-      _edgeUrl = edgeUrl; // the API client automatically adds the /features, etc on
-
-      _url = edgeUrl + "/features/" + sdkKey;
+      Host = new EdgeHost(edgeUrl);
+      EdgeUrl = Host.ToString();
+      Url = Host.FeatureUrl(sdkKey);
     }
 
     /// <summary>
-    /// Use this constructor if you set the environment variables.
+    /// Use this constructor if you set the environment variables: FEATUREHUB_EDGE_URL, and FEATUREHUB_CLIENT_API_KEY
+    /// or FEATUREHUB_SERVER_API_KEY.
     /// </summary>
-    public EdgeFeatureHubConfig() : this(Environment.GetEnvironmentVariable("FEATUREHUB_EDGE_URL"),
-      Environment.GetEnvironmentVariable("FEATUREHUB_API_KEY"))
+    public EdgeFeatureHubConfig() : this(EnvironmentSettings.Get("FEATUREHUB_EDGE_URL"), ApiKeyFromEnvironment())
     {
-      
-    } 
-
-    public string EdgeUrl => _edgeUrl;
-    public List<string> SdkKeys => _sdkKeys;
-
-    public async Task Init()
-    {
-      await EdgeService.Poll();
     }
 
-    public bool ServerEvaluation => _serverEvaluation;
+    private EdgeFeatureHubConfig(string featuresUrl, bool sendContext, bool storesOnly)
+    {
+      _featuresUrl = featuresUrl;
+      _storesOnly = storesOnly;
+      ServerEvaluation = sendContext;
+      Url = featuresUrl;
+    }
 
-    private IEdgeService _edgeService;
+    /// <summary>
+    /// Gets features from your own server, which serves them with FeatureSnapshots, rather than from FeatureHub. It
+    /// is polled, so needs an interval: call UseActivePolling or UsePassivePolling, or set FEATUREHUB_CONNECT_INTERVAL.
+    /// </summary>
+    /// <param name="featuresUrl">the full URL of the server's features</param>
+    /// <param name="sendContext">true for the server to evaluate the features for this client's one context. If false
+    /// they are evaluated here, and the server must include their strategies</param>
+    public static EdgeFeatureHubConfig ForFeaturesUrl(string featuresUrl, bool sendContext = false)
+    {
+      if (string.IsNullOrWhiteSpace(featuresUrl))
+      {
+        throw new FeatureHubConfigurationException("The features url is empty.");
+      }
 
+      return new EdgeFeatureHubConfig(featuresUrl, sendContext, false);
+    }
+
+    /// <summary>
+    /// Has no connection: features only come from the stores added to it.
+    /// </summary>
+    public static EdgeFeatureHubConfig ForStores(params IFeatureStore[] stores)
+    {
+      if (stores.Length == 0) throw new FeatureHubConfigurationException("There are no stores to get features from.");
+
+      var config = new EdgeFeatureHubConfig(null, false, true);
+      foreach (var store in stores) config.AddStore(store);
+      return config;
+    }
+
+    /// <summary>
+    /// Has no connection to FeatureHub, and never writes: features are only read from a store that processes share,
+    /// such as RedisFeatureStore or MemcacheFeatureStore, at the start and then every RefreshInterval (5 seconds unless
+    /// the store's options say otherwise). Another process, with a connection and the same store, has to keep it filled.
+    /// </summary>
+    /// <param name="apiKey">a client-evaluated API key, which names the environment. If null, the environment variable
+    /// FEATUREHUB_CLIENT_API_KEY</param>
+    public static EdgeFeatureHubConfig ReadOnly(string apiKey, params IFeatureStore[] stores)
+    {
+      if (string.IsNullOrWhiteSpace(apiKey)) apiKey = EnvironmentSettings.Get("FEATUREHUB_CLIENT_API_KEY");
+      if (apiKey == null)
+      {
+        throw new FeatureHubConfigurationException(
+          "Reading features from a store needs an API key, which names the environment: give one, or set FEATUREHUB_CLIENT_API_KEY.");
+      }
+
+      apiKey = apiKey.Trim();
+      var parts = apiKey.Split('/');
+      if (parts.Length < 2 || parts.Length > 3 || parts[parts.Length - 2] == "")
+      {
+        throw new FeatureHubKeyInvalidException("The SDK key is invalid: it names no environment");
+      }
+
+      if (!apiKey.Contains("*"))
+      {
+        throw new FeatureHubConfigurationException(
+          "Reading features from a store needs a client-evaluated API key (one with a *), as features evaluated for one context cannot be shared.");
+      }
+
+      if (!stores.OfType<SharedFeatureStore>().Any())
+      {
+        throw new FeatureHubConfigurationException("Read-only mode needs a store that processes share, such as Redis or Memcache.");
+      }
+
+      var config = new EdgeFeatureHubConfig(null, false, true) {IsReadOnly = true};
+      config.SdkKeys.Add(apiKey);
+      foreach (var store in stores) config.AddStore(store);
+      return config;
+    }
+
+    /// <summary>
+    /// True if features are only read from a shared store.
+    /// </summary>
+    public bool IsReadOnly { get; private set; }
+
+    private static string ApiKeyFromEnvironment()
+    {
+      if (EnvironmentSettings.Get("FEATUREHUB_CLIENT_API_KEY") is string client)
+      {
+        if (!client.Contains("*"))
+        {
+          Log.Warn(typeof(EdgeFeatureHubConfig),
+            "featurehub: FEATUREHUB_CLIENT_API_KEY is not a client evaluated key, as it has no *");
+        }
+
+        return client;
+      }
+
+      if (EnvironmentSettings.Get("FEATUREHUB_SERVER_API_KEY") is string server) return server;
+
+      var legacy = EnvironmentSettings.Get("FEATUREHUB_API_KEY");
+      if (legacy != null)
+      {
+        EnvironmentSettings.Deprecated("FEATUREHUB_API_KEY",
+          legacy.Contains("*") ? "FEATUREHUB_CLIENT_API_KEY" : "FEATUREHUB_SERVER_API_KEY");
+      }
+
+      return legacy;
+    }
+
+    internal static ConnectionOptions OptionsOf(IFeatureHubConfig config) =>
+      (config as EdgeFeatureHubConfig)?.Options ?? new ConnectionOptions();
+
+    /// <summary>
+    /// Headers, timeouts, reconnection and the HTTP client. Set these before connecting.
+    /// </summary>
+    public ConnectionOptions Options { get; set; } = new ConnectionOptions();
+
+    internal EdgeHost Host { get; } // null if FeatureHub is not connected to
+    public string EdgeUrl { get; }
+    public List<string> SdkKeys { get; } = new List<string>();
+    public string Url { get; }
+
+    /// <summary>
+    /// True if the features are evaluated by the server, for one context at a time.
+    /// </summary>
+    public bool ServerEvaluation { get; }
+
+    internal OneUser User { get; } = new OneUser();
+
+    #region how to connect
+
+    public IFeatureHubConfig UsePolling(int timeout = 360) => UsePassivePolling(TimeSpan.FromSeconds(timeout));
+
+    /// <summary>
+    /// Polls when a feature is used and the features are older than the interval.
+    /// </summary>
+    /// <param name="interval">at least 5 seconds, or 0 to poll only once. FEATUREHUB_CONNECT_INTERVAL if not
+    /// given</param>
+    public EdgeFeatureHubConfig UsePassivePolling(TimeSpan? interval = null) =>
+      Use(ConnectionMode.PassivePolling, interval);
+
+    /// <summary>
+    /// Polls in the background, waiting the interval after each poll.
+    /// </summary>
+    /// <param name="interval">at least 5 seconds, or 0 to poll only once. FEATUREHUB_CONNECT_INTERVAL if not
+    /// given</param>
+    public EdgeFeatureHubConfig UseActivePolling(TimeSpan? interval = null) =>
+      Use(ConnectionMode.ActivePolling, interval);
+
+    /// <summary>
+    /// Has FeatureHub send changes as they happen. This is the default.
+    /// </summary>
+    public EdgeFeatureHubConfig UseStreaming() => Use(ConnectionMode.Streaming, null);
+
+    private EdgeFeatureHubConfig Use(ConnectionMode mode, TimeSpan? interval)
+    {
+      if (interval != null) PollingLimits.Validate(interval.Value);
+      if (mode == ConnectionMode.Streaming && _featuresUrl != null)
+      {
+        throw new FeatureHubConfigurationException("Your own server's features can only be polled, not streamed.");
+      }
+
+      IEdgeService replaced;
+      lock (_lock)
+      {
+        _mode = mode;
+        _interval = interval;
+        replaced = _edgeService;
+        _replacedContext = (replaced as PollingEdgeService)?.Context ?? _replacedContext;
+        _edgeService = null;
+        _edgeServiceGiven = false;
+      }
+
+      replaced?.CloseForGood();
+      return this;
+    }
+
+    private IEdgeService CreateEdgeService(IFeatureRepositoryContext repository)
+    {
+      if (_storesOnly) return new NoEdgeService();
+
+      if (_mode == null && _featuresUrl == null && FeatureHubConfig.defaultEdgeProvider != FeatureHubConfig.Streaming)
+      {
+        return FeatureHubConfig.defaultEdgeProvider(repository, this);
+      }
+
+      var (mode, interval) = ChooseMode();
+      if (mode == ConnectionMode.Streaming)
+      {
+        Log.Trace(this, "connecting via SSE");
+        return FeatureHubConfig.Streaming(repository, this);
+      }
+
+      var active = mode == ConnectionMode.ActivePolling;
+      return _featuresUrl != null
+        ? (IEdgeService) new FeatureSnapshotClient(repository, _featuresUrl, ServerEvaluation, active, interval, Options) {User = User}
+        : new EdgeClientPoll(repository, this, active, interval);
+    }
+
+    private (ConnectionMode, TimeSpan) ChooseMode()
+    {
+      const string typeName = "FEATUREHUB_CONNECT_TYPE", intervalName = "FEATUREHUB_CONNECT_INTERVAL";
+      const string legacyName = "FEATUREHUB_POLL_TIMEOUT";
+
+      var type = _mode == null ? EnvironmentSettings.Get(typeName) : null;
+      var environmentInterval = _interval == null ? EnvironmentSettings.Get(intervalName) : null;
+      var legacy = EnvironmentSettings.Get(legacyName);
+      var mode = _mode;
+
+      if (mode == null && type != null)
+      {
+        switch (type.ToLowerInvariant())
+        {
+          case "active":
+            mode = ConnectionMode.ActivePolling;
+            break;
+          case "passive":
+            mode = ConnectionMode.PassivePolling;
+            break;
+          case "streaming":
+            mode = ConnectionMode.Streaming;
+            break;
+          default:
+            throw new FeatureHubConfigurationException(
+              $"{typeName} is `{type}`, but must be active, passive or streaming.");
+        }
+      }
+
+      if (mode == null && environmentInterval == null && legacy != null)
+      {
+        EnvironmentSettings.Deprecated(legacyName, $"{typeName} and {intervalName}");
+        return int.TryParse(legacy, out var seconds)
+          ? (ConnectionMode.PassivePolling, TimeSpan.FromSeconds(seconds))
+          : throw new FeatureHubConfigurationException($"{legacyName} is `{legacy}`, but must be a number of seconds.");
+      }
+
+      if (mode == null)
+      {
+        mode = environmentInterval != null || _featuresUrl != null
+          ? ConnectionMode.ActivePolling
+          : ConnectionMode.Streaming;
+      }
+
+      if (mode == ConnectionMode.Streaming)
+      {
+        if (_featuresUrl != null)
+        {
+          throw new FeatureHubConfigurationException(
+            $"{typeName} is streaming, but your own server's features can only be polled.");
+        }
+
+        if (environmentInterval != null)
+        {
+          Log.Warn(this, $"featurehub: {intervalName} is not used when streaming");
+        }
+
+        return (ConnectionMode.Streaming, TimeSpan.Zero);
+      }
+
+      var interval = _interval ?? EnvironmentSettings.Duration(intervalName) ??
+        throw new FeatureHubConfigurationException(
+          $"Polling needs an interval, in code or from {intervalName}." +
+          (legacy != null ? $" ({legacyName} is ignored when a mode is chosen.)" : ""));
+      PollingLimits.Validate(interval);
+      return (mode.Value, interval);
+    }
+
+    private sealed class NoEdgeService : IEdgeService
+    {
+      public Task ContextChange(string header) => Task.CompletedTask;
+      public bool ClientEvaluation => true;
+      public bool IsRequiresReplacementOnHeaderChange => false;
+
+      public void Close()
+      {
+      }
+
+      public Task Poll() => Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// The connection, made when it is first needed. Every context shares it, and uses the new one if it is replaced.
+    /// </summary>
     public IEdgeService EdgeService
     {
       get
       {
-        if (_edgeService == null)
+        lock (_lock)
         {
-          var pollTimeoutDefault = Environment.GetEnvironmentVariable("FEATUREHUB_POLL_TIMEOUT");
-          if (pollTimeoutDefault != null)
+          if (_edgeService == null)
           {
-            FeatureLogging.TraceLogger(this, $"using a poll timeout of $pollTimeoutDefault");
-            _edgeService = new EdgeClientPoll(Repository, this,
-              int.Parse(pollTimeoutDefault));
+            _edgeService = CreateEdgeService(Repository);
+            if (_replacedContext != null) (_edgeService as PollingEdgeService)?.SetContext(_replacedContext);
+            if (_closed) _edgeService.CloseForGood();
           }
-          else
-          {
-            FeatureLogging.TraceLogger(this, $"connecting via SSE");
-            _edgeService = FeatureHubConfig.defaultEdgeProvider(this.Repository, this);            
-          }
-        }
 
-        return _edgeService;
+          return _edgeService;
+        }
       }
       set
       {
-        _edgeService = value;
+        lock (_lock)
+        {
+          _edgeService = value;
+          _edgeServiceGiven = value != null;
+        }
       }
     }
 
-    public IFeatureHubConfig UsePolling(int timeout = 360)
-    {
-      _edgeService = new EdgeClientPoll(Repository, this, timeout);
-      return this;
-    }
-
-    private IFeatureRepositoryContext _repository;
+    #endregion
 
     public IFeatureRepositoryContext Repository
     {
       get
       {
-        if (_repository == null)
-        {
-          _repository = new FeatureHubRepository();
-        }
-
-        return _repository;
+        lock (_lock) return _repository ?? (_repository = new FeatureHubRepository());
       }
       set
       {
-        _repository = value;
+        lock (_lock) _repository = value;
       }
     }
 
+    internal FeatureHubRepository OwnRepository => Repository as FeatureHubRepository ??
+      throw new FeatureHubConfigurationException("This needs the repository to be a FeatureHubRepository.");
+
+    /// <summary>
+    /// Loads features from any stores, then connects and waits for the features, or for the connection to be
+    /// rejected.
+    /// </summary>
+    public async Task Init()
+    {
+      await AttachStores().ConfigureAwait(false);
+      await EdgeService.Poll().ConfigureAwait(false);
+    }
+
+    /// <param name="repository">if not this config's, the context has its own connection to fill it, which closing
+    /// the context or this config closes</param>
+    /// <param name="edgeServiceSource">makes a connection of your own, which you close</param>
     public IClientContext NewContext(IFeatureRepositoryContext repository = null, EdgeServiceSource edgeServiceSource = null)
     {
+      Action<IEdgeService> close = null;
+      var shares = false;
+      if (edgeServiceSource == null)
+      {
+        lock (_lock)
+        {
+          if (repository == null || repository == Repository || _edgeServiceGiven)
+          {
+            edgeServiceSource = (repo, config) => EdgeService;
+            shares = true;
+          }
+          else
+          {
+            edgeServiceSource = (repo, config) => ContextEdgeService(repo);
+            close = CloseContextEdgeService;
+          }
+        }
+      }
+
       if (repository == null)
       {
         repository = Repository;
       }
 
-      if (edgeServiceSource == null)
+      if (ServerEvaluation)
       {
-        if (_edgeService != null)
+        return new ServerEvalFeatureContext(repository, this, edgeServiceSource) {CloseEdgeService = close, SharesConnection = shares};
+      }
+
+      return new ClientEvalFeatureContext(repository, this, edgeServiceSource) {CloseEdgeService = close, SharesConnection = shares};
+    }
+
+    private IEdgeService ContextEdgeService(IFeatureRepositoryContext repository)
+    {
+      var edgeService = CreateEdgeService(repository);
+      lock (_lock)
+      {
+        if (!_closed)
         {
-          edgeServiceSource = (repo, config) => _edgeService;
-        }
-        else 
-        {
-          edgeServiceSource = (repo, config) => FeatureHubConfig.defaultEdgeProvider(repo, config);
+          _contextEdgeServices.Add(edgeService);
+          return edgeService;
         }
       }
 
-      if (_serverEvaluation)
-      {
-        return new ServerEvalFeatureContext(repository, this, edgeServiceSource);
-      }
+      edgeService.CloseForGood();
+      return edgeService;
+    }
 
-      return new ClientEvalFeatureContext(repository, this, edgeServiceSource);
+    private void CloseContextEdgeService(IEdgeService edgeService)
+    {
+      lock (_lock) _contextEdgeServices.Remove(edgeService);
+      edgeService.Close();
     }
 
     public Readyness Readyness => Repository.Readyness;
-    
-    public string Url => _url;
+
+    /// <summary>
+    /// True once the connection has permanently failed. Features already received are still used.
+    /// </summary>
+    public bool ConnectionFailed => OwnRepository.ConnectionFailed;
+
+    /// <summary>
+    /// True once FeatureHub has said it will not update this environment again.
+    /// </summary>
+    public bool EnvironmentStale => OwnRepository.EnvironmentStale;
+
+    /// <summary>
+    /// Tells the listener, once each, if the connection fails for good or the environment becomes stale. What has
+    /// already happened is told straight away. Dispose of the result to stop listening.
+    /// </summary>
+    public IDisposable AddConnectionEventListener(Action<ConnectionEvent> listener) =>
+      OwnRepository.AddConnectionEventListener(listener);
+
+    #region stores, interceptors and usage
+
+    /// <summary>
+    /// Adds somewhere to load features from, and perhaps keep them, before connecting. Add stores before calling Init.
+    /// </summary>
+    public EdgeFeatureHubConfig AddStore(IFeatureStore store)
+    {
+      lock (_lock)
+      {
+        if (_storesAttached != null) throw new InvalidOperationException("Add stores before calling Init.");
+        _stores.Add(store ?? throw new ArgumentNullException(nameof(store)));
+      }
+
+      return this;
+    }
+
+    /// <summary>
+    /// Overrides the values of features that exist, for local development.
+    /// </summary>
+    public EdgeFeatureHubConfig AddValueInterceptor(IValueInterceptor interceptor, bool allowLockOverride = true)
+    {
+      OwnRepository.AddValueInterceptor(interceptor, allowLockOverride);
+      return this;
+    }
+
+    /// <summary>
+    /// Adds somewhere to send usage events, such as an analytics tool.
+    /// </summary>
+    public EdgeFeatureHubConfig AddUsagePlugin(IUsagePlugin plugin)
+    {
+      lock (_lock) _usagePlugins.Add(plugin ?? throw new ArgumentNullException(nameof(plugin)));
+      return this;
+    }
+
+    internal IReadOnlyList<IUsagePlugin> UsagePlugins
+    {
+      get
+      {
+        lock (_lock) return _usagePlugins.ToList();
+      }
+    }
+
+    /// <summary>
+    /// Records that something happened, such as a purchase, with the usage plugins. It uses the features held, and
+    /// fetches nothing.
+    /// </summary>
+    public void RecordNamedUsage(string name, EvaluationAttributes context,
+      IReadOnlyDictionary<string, object> additionalParams = null)
+    {
+      var plugins = UsagePlugins;
+      if (plugins.Count == 0) return;
+
+      var repository = OwnRepository;
+      var usage = new UsageEvent(name, context, additionalParams ?? new Dictionary<string, object>(),
+        repository.HeldFeatures().ToDictionary(f => f.Key, f => repository.Evaluate(f, context).Value));
+
+      foreach (var plugin in plugins)
+      {
+        try
+        {
+          plugin.Send(usage);
+        }
+        catch (Exception e)
+        {
+          Log.Exception(this, "featurehub: a usage plugin failed", e);
+        }
+      }
+    }
+
+    internal Task AttachStores()
+    {
+      if (IsReadOnly && SdkKeys.Count > 1)
+      {
+        throw new FeatureHubConfigurationException("Read-only mode is for one environment, and there are several API keys.");
+      }
+
+      lock (_lock) return _storesAttached ?? (_storesAttached = Attach(_stores.ToList()));
+    }
+
+    private async Task Attach(List<IFeatureStore> stores)
+    {
+      if (stores.Count == 0) return;
+
+      var target = new FeatureStoreTarget(OwnRepository, EdgeUrl, SdkKeys.FirstOrDefault(), _featuresUrl, IsReadOnly,
+        SdkKeys.Count > 1);
+      // The shared store is only loaded again once it changes, so another store must not replace its features. OrderBy
+      // keeps the order otherwise.
+      if (IsReadOnly) stores = stores.OrderBy(s => s is SharedFeatureStore).ToList();
+      foreach (var store in stores)
+      {
+        try
+        {
+          await store.Attach(target).ConfigureAwait(false);
+          if (!(store is SharedFeatureStore shared) || shared.IsFor(target.Repository)) _attached.Add(store);
+        }
+        catch (Exception e)
+        {
+          Log.Exception(this, "featurehub: a feature store could not be attached, and is not used", e);
+        }
+      }
+    }
+
+    #endregion
+
+    /// <summary>
+    /// Disconnects from FeatureHub, and closes the stores. The features already received can still be used.
+    /// </summary>
+    public async Task Close()
+    {
+      IEdgeService edgeService;
+      List<IEdgeService> contexts;
+      lock (_lock)
+      {
+        if (_closed) return;
+        _closed = true;
+        edgeService = _edgeService;
+        contexts = _contextEdgeServices.ToList();
+        _contextEdgeServices.Clear();
+      }
+
+      foreach (var context in contexts) context.CloseForGood();
+      edgeService?.CloseForGood();
+      await CloseStores().ConfigureAwait(false);
+    }
+
+    internal async Task CloseStores()
+    {
+      Task attached;
+      lock (_lock)
+      {
+        if (_storesClosed) return;
+        _storesClosed = true;
+        attached = _storesAttached;
+        if (attached == null) _storesAttached = Task.CompletedTask;
+      }
+
+      if (attached == null) return;
+
+      await attached.ConfigureAwait(false);
+      foreach (var store in _attached)
+      {
+        try
+        {
+          await store.Close().ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+          Log.Exception(this, "featurehub: a feature store failed to close", e);
+        }
+      }
+    }
   }
 }

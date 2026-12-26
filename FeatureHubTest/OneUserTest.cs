@@ -1,0 +1,230 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using FeatureHubSDK;
+using NUnit.Framework;
+using OpenFeature.Constant;
+using OpenFeature.Model;
+
+namespace FeatureHubTest
+{
+  /// <summary>
+  /// featurehub-protocol.yaml providers.context_change.single_context.one_user: another user on a server evaluated key
+  /// is refused, and changes nothing
+  /// </summary>
+  class OneUserTest : ServerTest
+  {
+    private EdgeFeatureHubConfig Connect(ConnectionMode mode, string key = ServerKey)
+    {
+      Server.Handler = async r =>
+      {
+        var features = Feature(value: $"\"{r.Header("x-featurehub")}\"");
+        if (mode != ConnectionMode.Streaming)
+        {
+          await r.Answer(200, Environment(features));
+          return;
+        }
+
+        await r.OpenStream();
+        await r.Event("features", $"[{features}]", "1");
+        await r.Hold();
+      };
+      var config = Config(key);
+      return mode == ConnectionMode.Streaming ? config.UseStreaming()
+        : mode == ConnectionMode.ActivePolling ? config.UseActivePolling(TimeSpan.FromMinutes(1))
+        : config.UsePassivePolling(TimeSpan.FromMinutes(1));
+    }
+
+    private static IClientContext As(IClientContext context, string user) =>
+      user == null ? context.Clear() : context.Clear().UserKey(user);
+
+    private static void IsRefused(Func<Task> change)
+    {
+      var refused = Assert.ThrowsAsync<AnotherUserException>(() => change());
+      Assert.That(refused, Is.InstanceOf<InvalidContextException>());
+      Assert.That(refused.Message, Does.Contain("close").IgnoreCase.And.Contain("new one"));
+      Assert.That(refused.Message, Does.Not.Contain("ling").And.Not.Contain("orm").And.Not.Contain("caf"));
+    }
+
+    [Test]
+    public async Task AnotherUserIsRefused([Values] ConnectionMode mode, [Values] bool newContext, [Values] bool ownRepository)
+    {
+      foreach (var (first, second) in new[] {("ling", "orm"), ("ling", null), (null, "orm"), ("ling", "Ling"), ("ling", ""), ("", "orm"),
+        ("caf\u00e9", "cafe\u0301")})
+      {
+        var before = Server.Requests.Length;
+        var config = Connect(mode);
+        var context = await As(config.NewContext(), first).Attr("plan", "uni").Build();
+        var header = first == null ? "plan=uni" : "plan=uni,userkey=" + Uri.EscapeDataString(first); // an empty key is sent, but is no key
+        Assert.That(context["pastry"].StringValue, Is.EqualTo(header));
+
+        var other = newContext ? config.NewContext(ownRepository ? new FeatureHubRepository() : null) : context;
+        IsRefused(() => As(other, second).Attr("plan", "fwend").Build());
+        IsRefused(() => As(other, second).Build());
+        Assert.That((config.Repository["pastry"].StringValue, config.Readyness), Is.EqualTo((header, Readyness.Ready)));
+        Assert.That(other.GetAttr("plan", "none"), Is.EqualTo(newContext ? "none" : "uni"), "it is what it was");
+
+        await context.Build();
+        await Task.Delay(20);
+        Assert.That(Server.Requests.Length, Is.EqualTo(before + 1));
+
+        await context.Attr("plan", "fwend").Build();
+        Assert.That(context["pastry"].StringValue, Is.EqualTo(header.Replace("uni", "fwend")), "the user's own can change");
+        await config.Close();
+      }
+    }
+
+    // one_user_enforced.no_attributes
+    [Test]
+    public async Task AContextWithNoAttributesIsAnAnonymousUsers([Values] ConnectionMode mode, [Values] bool newContext,
+      [Values] bool initialised)
+    {
+      var config = Connect(mode);
+      if (initialised) await config.Init();
+      var context = await config.NewContext().Build();
+      var before = Server.Requests.Length;
+
+      var other = newContext ? config.NewContext() : context;
+      IsRefused(() => other.UserKey("ling").Build());
+      await Task.Delay(20);
+      Assert.That((Server.Requests.Length, config.Readyness), Is.EqualTo((before, Readyness.Ready)));
+
+      await context.Attr("plan", "uni").Build();
+      Assert.That(context["pastry"].StringValue, Is.EqualTo("plan=uni"));
+    }
+
+    [Test]
+    public async Task AUserCanSignInAfterConnectingWithNoContext([Values] ConnectionMode mode)
+    {
+      var config = Connect(mode);
+      await config.Init();
+      var context = await config.NewContext().UserKey("ling").Build();
+      Assert.That(context["pastry"].StringValue, Is.EqualTo("userkey=ling"));
+    }
+
+    [Test]
+    public async Task AConnectionRefusesAnotherUser([Values] ConnectionMode mode)
+    {
+      var config = Connect(mode);
+      await config.EdgeService.ContextChange("userkey=ling");
+      IsRefused(() => config.EdgeService.ContextChange("userkey=orm"));
+      IsRefused(() => config.EdgeService.ContextChange(""));
+      IsRefused(() => config.EdgeService.ContextChange("name=userkey,plan=userkey%3Dling"));
+      IsRefused(() => config.NewContext().UserKey("orm").Build());
+      Assert.That((config.Repository["pastry"].StringValue, config.Readyness), Is.EqualTo(("userkey=ling", Readyness.Ready)));
+      await config.EdgeService.ContextChange("plan=uni,userkey=ling");
+      Assert.That(Server.Requests.Length, Is.EqualTo(2));
+    }
+
+    [Test]
+    public async Task YourOwnServersClientIsForOneUserIfItSendsTheContext([Values] bool sends)
+    {
+      Server.Handler = r => r.Answer(200, $"{{\"sha\":\"1\",\"features\":[{Feature()}]}}");
+      var config = Track(EdgeFeatureHubConfig.ForFeaturesUrl(Server.Url + "/f", sends)).UsePassivePolling(TimeSpan.FromMinutes(1));
+      await config.NewContext().UserKey("ling").Build();
+      if (sends) IsRefused(() => config.NewContext().UserKey("orm").Build());
+      else await config.NewContext().UserKey("orm").Build();
+    }
+
+    [Test]
+    public async Task AClientEvaluatedKeyIsForAnyNumberOfUsers([Values] ConnectionMode mode)
+    {
+      var config = Connect(mode, ClientKey);
+      await config.Init();
+      foreach (var user in new[] {"ling", "orm", null, "ling"}) await As(config.NewContext(), user).Build();
+      await config.EdgeService.ContextChange("userkey=ling");
+      await config.EdgeService.ContextChange("userkey=orm");
+      Assert.That(Server.Requests.Length, Is.EqualTo(1));
+    }
+
+    private static EvaluationContext User(string user, string plan = null)
+    {
+      var context = EvaluationContext.Builder();
+      if (user != null) context.SetTargetingKey(user);
+      if (plan != null) context.Set("plan", plan);
+      return context.Build();
+    }
+
+    private static async Task<string> Read(FeatureHubProvider provider, string user, string plan = null)
+    {
+      var read = await provider.ResolveStringValueAsync("pastry", "x", User(user, plan));
+      Assert.That(read.ErrorMessage ?? "", Does.Not.Contain("ling").And.Not.Contain("orm"));
+      return read.ErrorType == ErrorType.None ? read.Value : $"{read.Value} {read.ErrorType}";
+    }
+
+    [TestCase("ling", "ling", "orm"), TestCase("ling", "ling", null), TestCase(null, "ling", "orm")]
+    [TestCase(null, "ling", null), TestCase(null, null, "ling"), TestCase("caf\u00e9", "caf\u00e9", "cafe\u0301")]
+    public async Task AProviderRefusesAnotherUsersResolutions(string initial, string first, string second)
+    {
+      foreach (ConnectionMode mode in Enum.GetValues(typeof(ConnectionMode)))
+      {
+        var provider = new FeatureHubProvider(Connect(mode));
+        await provider.InitializeAsync(User(initial));
+        var held = first == null ? "" : "userkey=" + Uri.EscapeDataString(first);
+        Assert.That(await Read(provider, first), Is.EqualTo(held));
+        var before = Server.Requests.Length;
+
+        Assert.That(await Read(provider, second), Is.EqualTo("x InvalidContext"));
+        Assert.That(await Read(provider, second, "fwend"), Is.EqualTo("x InvalidContext"));
+        Assert.That(await Read(provider, first), Is.EqualTo(held));
+        Assert.That(Server.Requests.Length, Is.EqualTo(before));
+        Assert.That(await Read(provider, first, "fwend"), Is.EqualTo(first == null ? "plan=fwend" : "plan=fwend," + held));
+        await provider.ShutdownAsync();
+      }
+    }
+
+    [Test]
+    public async Task AUserIsKnownBeforeTheFeaturesArrive([Values("ling", "", null)] string initial)
+    {
+      var up = false;
+      var config = Connect(ConnectionMode.PassivePolling);
+      var answer = Server.Handler;
+      Server.Handler = r => up ? answer(r) : r.Answer(503);
+      config.UsePassivePolling(TimeSpan.Zero);
+      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(50)});
+      Assert.CatchAsync(() => provider.InitializeAsync(User(initial)));
+      Assert.That(await Read(provider, "ling"), Is.EqualTo("x ProviderNotReady"));
+      await Task.Delay(50);
+      var before = Server.Requests.Length;
+      Assert.That(await Read(provider, "orm"), Is.EqualTo("x InvalidContext"));
+      Assert.That(Server.Requests.Length, Is.EqualTo(before));
+      Assert.That(await Read(provider, "ling"), Is.EqualTo("x ProviderNotReady"));
+      up = true;
+      await config.NewContext().UserKey("ling").Build();
+      Assert.That(await Read(provider, "ling"), Is.EqualTo("userkey=ling"));
+      await provider.ShutdownAsync();
+    }
+
+    // an application can use its configuration before it gives it to the provider
+    [Test]
+    public async Task AProviderStartsWithTheUserItsConfigurationHas([Values("orm", null)] string initial)
+    {
+      var config = Connect(ConnectionMode.PassivePolling);
+      await config.NewContext().UserKey("ling").Build();
+      var provider = new FeatureHubProvider(config);
+      await provider.InitializeAsync(User(initial));
+      Assert.That(await Read(provider, "orm"), Is.EqualTo("x InvalidContext"));
+      Assert.That(await Read(provider, "ling"), Is.EqualTo("userkey=ling"));
+      Assert.That(Server.Requests.Length, Is.EqualTo(1));
+      await provider.ShutdownAsync();
+    }
+
+    [Test]
+    public async Task OnlyOneOfManyUsersAtOnceIsAccepted()
+    {
+      var config = Connect(ConnectionMode.PassivePolling);
+      var builds = Enumerable.Range(0, 20).Select(i => Task.Run(() => config.NewContext().UserKey("ling" + i).Build())).ToArray();
+      try
+      {
+        await Task.WhenAll(builds);
+      }
+      catch (InvalidContextException)
+      {
+      }
+
+      Assert.That(builds.Count(b => b.IsFaulted), Is.EqualTo(19));
+      Assert.That(Server.Requests.Length, Is.EqualTo(1));
+    }
+  }
+}

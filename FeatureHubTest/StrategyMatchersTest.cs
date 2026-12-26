@@ -84,6 +84,67 @@ namespace FeatureHubTest
         "(.*)purple(.*)", false);
     }
 
+    // rollout-strategies.yaml invalid_date_vectors
+    [TestCase("2020-13-45", false), TestCase("2020-00-10", false), TestCase("2020-02-30", false),
+     TestCase("2021-02-29", false), TestCase("2020-04-31", false), TestCase("2020-02-30T10:00:00Z", false),
+     TestCase("2021-05-05T24:00:00Z", false), TestCase("2021-05-05T10:60:00Z", false),
+     TestCase("2021-05-05T23:59:60Z", false), TestCase("2021-05-05T10:00:00+24:00", false),
+     TestCase("2021-05-05T10:00:00+05:75", false), TestCase("2021-05-05T10:00:00+99:99", false),
+     TestCase("2020-02-29", true), TestCase("2021-05-05T23:59:59Z", true), TestCase("2021-05-05T10:00:00+23:59", true)]
+    public void OnlyRealDatesAreDates(string text, bool real) =>
+      Assert.That(JsConvert.ParseIsoDateTime(text) != null, Is.EqualTo(real));
+
+    // rollout-strategies.yaml matchers.regex_vectors
+    [TestCase("^[\\w-\\.]+$", "kwong-pastry.co", true)]
+    [TestCase("^[\\w-.]+$", "kwong-pastry.co", true)]
+    [TestCase("^a\\_b$", "a_b", true)]
+    [TestCase("^a[^]b$", "a\u000ab", true)]
+    [TestCase("^\\s$", "\u00a0", true)]
+    [TestCase("^\\s$", "\ufeff", true)]
+    [TestCase("^\\s$", "\u0085", false)]
+    [TestCase("^a++$", "aa", false)]
+    [TestCase("^a{2}+$", "aa", false)]
+    [TestCase("(?i)ling", "LING", false)]
+    [TestCase("[]", "a", false)]
+    [TestCase("^[^\\S\\n]$", " ", true)]
+    [TestCase("^[^\\S\\n]$", "\u000a", false)]
+    [TestCase("^\\Z$", "Z", true)]
+    [TestCase("^\\a$", "a", true)]
+    [TestCase("^\\h$", "h", true)]
+    [TestCase("^[\\d-a-c]$", "-", true)]
+    [TestCase("^[\\d-a-c]$", "b", false)]
+    [TestCase("^.$", "\u000d", false)]
+    [TestCase("^.$", "\u2028", false)]
+    [TestCase("^\\w$", "\u00e9", false)]
+    [TestCase("\u00e9\\b", "\u00e9", false)]
+    [TestCase("^[a&&b]$", "&", true)]
+    [TestCase("^a{,2}$", "a{,2}", true)]
+    [TestCase(@"^[\s]$", "\ufeff", true)]
+    [TestCase(@"^\S$", "\u0085", true)]
+    [TestCase(@"^[\S]$", "\ufeff", false)]
+    // what JavaScript does with each
+    // what JavaScript does with each
+    [TestCase(@"^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$", "ling@omu.co", true)]
+    [TestCase(@"^[\w-.]+$", "char-siu", true)]
+    [TestCase(@"^[\d-a]+$", "1-a", true)]
+    [TestCase(@"^[+-\d]+$", "+-1", true)]
+    [TestCase(@"^[+-\d]+$", ",", false)]
+    [TestCase(@"^[\s-_]+$", "- _", true)]
+    [TestCase(@"^[\d-a-z]$", "z", true)]
+    [TestCase(@"^[\d-a-z]$", "b", false)]
+    [TestCase(@"^[\x61-\x63]$", "b", true)]
+    [TestCase(@"^[\u0061-\u0063]$", "b", true)]
+    [TestCase(@"^[a-c-e]+$", "b-e", true)]
+    [TestCase(@"^[^\w-]$", "-", false)]
+    [TestCase(@"^[--/]$", ".", true)]
+    [TestCase(@"^[\--/]$", ".", true)]
+    [TestCase(@"^kwong\_pastry$", "kwong_pastry", true)]
+    [TestCase(@"^[\_]$", "_", true)]
+    [TestCase(@"^\ห\玲$", "ห玲", true)]
+    [TestCase(@"^[\ห]$", "ห", true)]
+    public void RegularExpressionsAreJavaScripts(string pattern, string text, bool matches) =>
+      Assert.That(JsRegex.IsMatch(text, pattern), Is.EqualTo(matches));
+
     [Test, TestCaseSource("BooleanMatcherProvider")]
     public void BooleanMatcher(RolloutStrategyAttributeConditional conditional, List<object> vals, string suppliedVal,
       bool matches)
@@ -204,6 +265,28 @@ namespace FeatureHubTest
       yield return new TestCaseData(RolloutStrategyAttributeConditional.EXCLUDES,
         new List<object> {"10.7.4.8", "192.168.86.75"}, "192.168.86.75", false);
 
+      // mixed_ip_vectors: some of the values are not IPv4 blocks
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.EQUALS, new List<object> {"2001:db8::/32", "10.0.0.0/8"},
+        "10.1.1.1", true);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.EQUALS, new List<object> {"10.0.0.0/8", "2001:db8::/32"},
+        "10.1.1.1", true);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.INCLUDES, new List<object> {"10.0.0.0/33", "10.0.0.0/8"},
+        "10.1.1.1", true);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.INCLUDES, new List<object> {"10.0.0.0/8", "10.0.0.0/33"},
+        "10.1.1.1", true);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.EQUALS, new List<object> {"2001:db8::/32", "10.0.0.0/8"},
+        "8.8.8.8", false);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.EQUALS, new List<object> {"10.0.0.0/8", "2001:db8::/32"},
+        "8.8.8.8", false);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.NOTEQUALS, new List<object> {"2001:db8::/32", "10.0.0.0/8"},
+        "8.8.8.8", false);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.NOTEQUALS, new List<object> {"10.0.0.0/8", "2001:db8::/32"},
+        "8.8.8.8", false);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.EXCLUDES, new List<object> {"10.0.0.0/33", "10.0.0.0/8"},
+        "8.8.8.8", false);
+      yield return new TestCaseData(RolloutStrategyAttributeConditional.EXCLUDES, new List<object> {"10.0.0.0/8", "10.0.0.0/33"},
+        "8.8.8.8", false);
+
       // library can't handle padded zeros
       // yield return new TestCaseData(RolloutStrategyAttributeConditional.EQUALS, new List<object>{"192.168.86.75"}, "192.168.086.075", true);
     }
@@ -227,8 +310,9 @@ namespace FeatureHubTest
       yield return new TestCaseData(RolloutStrategyAttributeConditional.INCLUDES, new List<object> {4, 7}, "5", false);
       yield return new TestCaseData(RolloutStrategyAttributeConditional.NOTEQUALS, new List<object> {23, 100923}, "5",
         true);
+      // the string conditionals never match a number
       yield return new TestCaseData(RolloutStrategyAttributeConditional.EXCLUDES, new List<object> {23, 100923}, "5",
-        true);
+        false);
       yield return new TestCaseData(RolloutStrategyAttributeConditional.NOTEQUALS, new List<object> {5}, "5", false);
       yield return new TestCaseData(RolloutStrategyAttributeConditional.GREATER, new List<object> {2, 4}, "5", true);
       yield return new TestCaseData(RolloutStrategyAttributeConditional.GREATEREQUALS, new List<object> {2, 5}, "5",

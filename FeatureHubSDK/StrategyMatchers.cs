@@ -1,60 +1,94 @@
-
-
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Net;
-using System.Security.Cryptography;
 using System.Text;
-using System.Text.RegularExpressions;
 using IO.FeatureHub.SSE.Model;
-using Murmur;
-using NodaTime;
-using NodaTime.Text;
 
 namespace FeatureHubSDK
 {
   public interface IPercentageCalculator
   {
-    int DetermineClientPercentage(string percentageText, Guid featureId);
+    int DetermineClientPercentage(string percentageText, string featureId);
   }
 
-  public class PercentageMurmur3Calculator : IPercentageCalculator, IDisposable
+  public class PercentageMurmur3Calculator : IPercentageCalculator
   {
-    private static int MAX_PERCENTAGE = 1000000;
-    private readonly HashAlgorithm _hashAlgorithm;
+    private const int MaxPercentage = 1000000;
 
-    public PercentageMurmur3Calculator()
+    public int DetermineClientPercentage(string percentageText, Guid featureId) =>
+      DetermineClientPercentage(percentageText, featureId.ToString());
+
+    public int DetermineClientPercentage(string percentageText, string featureId)
     {
-      _hashAlgorithm = MurmurHash.Create32();
-    }
-    
-    public int DetermineClientPercentage(string percentageText, Guid featureId)
-    {
-      var hashCode = _hashAlgorithm.ComputeHash(Encoding.UTF8.GetBytes(percentageText + featureId));
-      var result = BitConverter.ToInt32(hashCode, 0);
-      var ratio = (result & 0xFFFFFFFFL) / Math.Pow(2, 32);
-      return (int) Math.Floor(MAX_PERCENTAGE * ratio);
+      return (int) Math.Floor(Hash(percentageText + featureId) / 4294967296d * MaxPercentage);
     }
 
-    public void Dispose()
+    /// <summary>
+    /// MurmurHash3, x86, 32 bit, with a seed of 0, of the text's UTF-8 bytes.
+    /// </summary>
+    internal static uint Hash(string text)
     {
-      _hashAlgorithm?.Dispose();
+      const uint c1 = 0xcc9e2d51, c2 = 0x1b873593;
+      var data = Encoding.UTF8.GetBytes(text);
+      uint h = 0, k = 0;
+
+      unchecked
+      {
+        var blocks = data.Length / 4 * 4;
+        for (var i = 0; i < blocks; i += 4)
+        {
+          k = (uint) (data[i] | data[i + 1] << 8 | data[i + 2] << 16 | data[i + 3] << 24);
+          h ^= Rotate(k * c1, 15) * c2;
+          h = Rotate(h, 13) * 5 + 0xe6546b64;
+        }
+
+        k = 0;
+        for (var i = data.Length - 1; i >= blocks; i--)
+        {
+          k = k << 8 | data[i];
+        }
+
+        h ^= Rotate(k * c1, 15) * c2;
+
+        h ^= (uint) data.Length;
+        h = (h ^ h >> 16) * 0x85ebca6b;
+        h = (h ^ h >> 13) * 0xc2b2ae35;
+        return h ^ h >> 16;
+      }
     }
+
+    private static uint Rotate(uint value, int by) => value << by | value >> (32 - by);
   }
 
   public class Applied
   {
+    internal static readonly Applied NotMatched = new Applied(false, null);
+
     public bool Matched { get; }
     public object Value { get; }
 
-    public Applied(bool matched, object value)
+    /// <summary>
+    /// The id of the strategy that matched.
+    /// </summary>
+    public string StrategyId { get; }
+
+    /// <summary>
+    /// True if the strategy that matched is a percentage rollout.
+    /// </summary>
+    public bool Split { get; }
+
+    public Applied(bool matched, object value, string strategyId = null, bool split = false)
     {
       Matched = matched;
       Value = value;
+      StrategyId = strategyId;
+      Split = split;
     }
   }
 
+  /// <summary>
+  /// Applies a feature's rollout strategies to a context, as rollout-strategies.yaml 2.0.0 specifies.
+  /// </summary>
   public class ApplyFeature
   {
     private readonly IPercentageCalculator _percentageCalculator;
@@ -67,138 +101,125 @@ namespace FeatureHubSDK
     }
 
     public Applied Apply(List<FeatureRolloutStrategy> strategies, string key, Guid featureValueId,
-      IClientContext context)
+      IClientContext context) => Apply(strategies, key, featureValueId.ToString(), context);
+
+    public Applied Apply(List<FeatureRolloutStrategy> strategies, string key, string featureValueId,
+      IClientContext context) => Apply(strategies, featureValueId, EvaluationAttributes.From(context));
+
+    public Applied Apply(List<FeatureRolloutStrategy> strategies, string featureValueId, EvaluationAttributes context)
     {
-      if (context != null && strategies != null && strategies.Count != 0)
+      if (context == null || strategies == null)
       {
-        int? percentage = null;
-        string percentageKey = null;
-        var basePercentage = new Dictionary<string, int>();
-        var defaultPercentageKey = context.DefaultPercentageKey;
-
-        foreach (var rsi in strategies)
-        {
-          if (rsi.Percentage != 0 && (defaultPercentageKey != null || rsi.PercentageAttributes.Count > 0))
-          {
-            // determine what the percentage key is
-            var newPercentageKey = DeterminePercentageKey(context, rsi.PercentageAttributes);
-
-            if (!basePercentage.ContainsKey(newPercentageKey))
-            {
-              basePercentage[newPercentageKey] = 0;
-            }
-
-            var basePercentageVal = basePercentage[newPercentageKey];
-
-            // if we have changed the key or we have never calculated it, calculate it and set the
-            // base percentage to null
-            if (percentage == null || !newPercentageKey.Equals(percentageKey))
-            {
-              percentageKey = newPercentageKey;
-              percentage = _percentageCalculator.DetermineClientPercentage(percentageKey, featureValueId);
-            }
-
-            int useBasePercentage = (rsi.Attributes == null || rsi.Attributes.Count == 0) ? basePercentageVal : 0;
-            // if the percentage is lower than the user's key +
-            // id of feature value then apply it
-            if (percentage <= useBasePercentage + rsi.Percentage)
-            {
-              if (rsi.Attributes != null && rsi.Attributes.Count != 0)
-              {
-                if (MatchAttributes(context, rsi))
-                {
-                  return new Applied(true, rsi.Value);
-                }
-              }
-              else
-              {
-                return new Applied(true, rsi.Value);
-              }
-            }
-
-              // this was only a percentage and had no other attributes
-            if (rsi.Attributes == null || rsi.Attributes.Count == 0)
-            {
-              basePercentage[percentageKey] += rsi.Percentage;
-            }
-          }
-
-          if (rsi.Percentage == 0 && rsi.Attributes != null && rsi.Attributes.Count > 0)
-          {
-            if (MatchAttributes(context, rsi))
-            {
-              return new Applied(true, rsi.Value);
-            }
-          }
-        }
-
+        return Applied.NotMatched;
       }
 
-      return new Applied(false, null);
-    }
+      int? percentage = null;
+      string percentageKey = null;
+      var used = new Dictionary<string, int>(); // how much of 100% earlier strategies have taken, per percentage key
+      var defaultPercentageKey = context.DefaultPercentageKey;
 
-    protected bool MatchAttributes(IClientContext context, FeatureRolloutStrategy rsi)
-    {
-      foreach (var attr in rsi.Attributes)
+      foreach (var strategy in strategies)
       {
-        var suppliedValue = context.GetAttrs(attr.FieldName);
-        var suppliedEmpty = !suppliedValue.Any();
+        var hasAttributes = strategy.Attributes != null && strategy.Attributes.Count > 0;
+        var share = strategy.Percentage ?? 0;
 
-        if (suppliedEmpty && attr.FieldName.ToLower().Equals("now"))
+        if (share == 0)
         {
-          switch (attr.Type)
+          if (hasAttributes && MatchAttributes(context, strategy))
           {
-            case RolloutStrategyFieldType.DATE:
-              suppliedValue = new List<string> { LocalDatePattern.Iso.Format(LocalDate.FromDateTime(DateTime.Now)) };
-              break;
-            case RolloutStrategyFieldType.DATETIME:
-              suppliedValue = new List<string> { LocalDateTimePattern.GeneralIso.Format(LocalDateTime.FromDateTime(DateTime.Now)) };
-              break;
+            return new Applied(true, strategy.Value, strategy.Id);
           }
+
+          continue;
         }
 
-        object val = attr.Values;
-
-        if (val == null && suppliedEmpty)
+        var hasPercentageAttributes = strategy.PercentageAttributes != null && strategy.PercentageAttributes.Count > 0;
+        if (!hasPercentageAttributes && string.IsNullOrEmpty(defaultPercentageKey))
         {
-          if (attr.Conditional != RolloutStrategyAttributeConditional.EQUALS)
+          continue;
+        }
+
+        var newPercentageKey = hasPercentageAttributes
+          ? string.Join("$", strategy.PercentageAttributes.Select(name => context.PercentageValue(name) ?? "<none>"))
+          : defaultPercentageKey;
+
+        if (percentage == null || newPercentageKey != percentageKey)
+        {
+          percentageKey = newPercentageKey;
+          percentage = _percentageCalculator.DetermineClientPercentage(percentageKey, featureValueId);
+        }
+
+        used.TryGetValue(percentageKey, out var alreadyUsed);
+
+        if (hasAttributes)
+        {
+          // one with attributes stands alone: it does not stack on the strategies before it
+          if (percentage <= share && MatchAttributes(context, strategy))
           {
+            return new Applied(true, strategy.Value, strategy.Id, true);
+          }
+        }
+        else
+        {
+          if (percentage <= alreadyUsed + share)
+          {
+            return new Applied(true, strategy.Value, strategy.Id, true);
+          }
+
+          used[percentageKey] = alreadyUsed + share;
+        }
+      }
+
+      return Applied.NotMatched;
+    }
+
+    private bool MatchAttributes(EvaluationAttributes context, FeatureRolloutStrategy strategy) =>
+      strategy.Attributes.All(attribute => MatchAttribute(context, attribute));
+
+    private bool MatchAttribute(EvaluationAttributes context, FeatureRolloutStrategyAttribute attribute)
+    {
+      var supplied = context.Values(attribute.FieldName);
+
+      if (supplied == null ||
+          supplied.Count == 0 && string.Equals(attribute.FieldName, "now", StringComparison.OrdinalIgnoreCase))
+      {
+        switch (attribute.Type)
+        {
+          case RolloutStrategyFieldType.DATE:
+            supplied = new[] {JsConvert.DateToString(DateTime.UtcNow)};
+            break;
+          case RolloutStrategyFieldType.DATETIME:
+            supplied = new[] {JsConvert.DateTimeToString(DateTime.UtcNow)};
+            break;
+          default:
             return false;
-          }
-
-          continue; //skip
-        }
-
-        if (val == null || suppliedEmpty)
-        {
-          return false;
-        }
-
-        var match = suppliedValue.Any(
-          sValue => _matcherRepository.FindMatcher(attr).Match(sValue, attr));
-
-        if (!match)
-        {
-          return false;
         }
       }
 
-      return true;
-    }
+      var matcher = _matcherRepository.FindMatcher(attribute);
 
-    private string DeterminePercentageKey(IClientContext context, List<string> rsiPercentageAttributes)
-    {
-      if (rsiPercentageAttributes == null || rsiPercentageAttributes.Count == 0)
+      // what is not a value of the attribute's type is dropped, as if it had not been supplied
+      var elements = supplied.Where(matcher.Converts).ToList();
+      if (elements.Count == 0)
       {
-        return context.DefaultPercentageKey;
+        return false;
       }
 
-      return string.Join("$", rsiPercentageAttributes.Select(pa => context.GetAttr(pa, "<none>")));
+      // an exclusion has to hold for all of the user's values, anything else for just one of them
+      return attribute.Conditional == RolloutStrategyAttributeConditional.NOTEQUALS ||
+             attribute.Conditional == RolloutStrategyAttributeConditional.EXCLUDES
+        ? elements.All(value => matcher.Match(value, attribute))
+        : elements.Any(value => matcher.Match(value, attribute));
     }
   }
 
   public interface IStrategyMatcher
   {
+    /// <summary>
+    /// Is this a value of the matcher's type? One that is not is ignored, whatever the conditional.
+    /// </summary>
+    bool Converts(string suppliedValue);
+
     bool Match(string suppliedValue, FeatureRolloutStrategyAttribute attr);
   }
 
@@ -209,311 +230,242 @@ namespace FeatureHubSDK
 
   public class MatcherRegistry : IMatcherRepository
   {
-    public IStrategyMatcher FindMatcher(FeatureRolloutStrategyAttribute attr)
-    {
-      switch (attr.Type)
+    private static readonly Dictionary<RolloutStrategyFieldType, IStrategyMatcher> Matchers =
+      new Dictionary<RolloutStrategyFieldType, IStrategyMatcher>
       {
-        case RolloutStrategyFieldType.STRING:
-          return new StringMatcher();
-        case RolloutStrategyFieldType.SEMANTICVERSION:
-          return new SemanticVersionMatcher();
-        case RolloutStrategyFieldType.NUMBER:
-          return new NumberMatcher();
-        case RolloutStrategyFieldType.DATE:
-          return new DateMatcher();
-        case RolloutStrategyFieldType.DATETIME:
-          return new DateTimeMatcher();
-        case RolloutStrategyFieldType.BOOLEAN:
-          return new BooleanMatcher();
-        case RolloutStrategyFieldType.IPADDRESS:
-          return new IPNetworkMatcher();
-        default:
-          return new FallthroughMatcher();
-      }
-    }
+        [RolloutStrategyFieldType.STRING] = new StringMatcher(),
+        [RolloutStrategyFieldType.SEMANTICVERSION] = new SemanticVersionMatcher(),
+        [RolloutStrategyFieldType.NUMBER] = new NumberMatcher(),
+        [RolloutStrategyFieldType.DATE] = new DateMatcher(),
+        [RolloutStrategyFieldType.DATETIME] = new DateTimeMatcher(),
+        [RolloutStrategyFieldType.BOOLEAN] = new BooleanMatcher(),
+        [RolloutStrategyFieldType.IPADDRESS] = new IPNetworkMatcher()
+      };
+
+    private static readonly IStrategyMatcher Fallthrough = new FallthroughMatcher();
+
+    public IStrategyMatcher FindMatcher(FeatureRolloutStrategyAttribute attr) =>
+      Matchers.TryGetValue(attr.Type, out var matcher) ? matcher : Fallthrough;
 
     private class FallthroughMatcher : IStrategyMatcher
     {
-      public bool Match(string suppliedValue, FeatureRolloutStrategyAttribute attr)
-      {
-        return false;
-      }
+      public bool Converts(string suppliedValue) => false;
+      public bool Match(string suppliedValue, FeatureRolloutStrategyAttribute attr) => false;
     }
+  }
+
+  internal static class MatcherValues
+  {
+    public static IEnumerable<object> NonNull(FeatureRolloutStrategyAttribute attr) =>
+      attr.Values == null ? Enumerable.Empty<object>() : attr.Values.Where(v => v != null);
+
+    public static IEnumerable<string> Strings(FeatureRolloutStrategyAttribute attr) =>
+      NonNull(attr).Select(JsConvert.ToWire);
   }
 
   internal class BooleanMatcher : IStrategyMatcher
   {
+    public bool Converts(string suppliedValue) => JsConvert.ToBool(suppliedValue) != null;
+
     public bool Match(string suppliedValue, FeatureRolloutStrategyAttribute attr)
     {
-      var val = "true".Equals(suppliedValue);
+      var supplied = JsConvert.ToBool(suppliedValue);
+      // only the first value counts
+      var value = MatcherValues.NonNull(attr).Select(JsConvert.ToBool).FirstOrDefault(v => v != null);
 
-      if (suppliedValue == null)
+      if (supplied == null || value == null)
       {
         return false;
       }
 
-      if (attr.Conditional == RolloutStrategyAttributeConditional.EQUALS)
+      switch (attr.Conditional)
       {
-        return val == (attr.Values[0] is bool ? (bool) attr.Values[0] : bool.Parse(attr.Values[0].ToString()));
+        case RolloutStrategyAttributeConditional.EQUALS:
+          return supplied == value;
+        case RolloutStrategyAttributeConditional.NOTEQUALS:
+          return supplied != value;
+        default:
+          return false;
       }
-
-      if (attr.Conditional == RolloutStrategyAttributeConditional.NOTEQUALS)
-      {
-        return val != (attr.Values[0] is bool ? ((bool) attr.Values[0]) : bool.Parse(attr.Values[0].ToString()));
-      }
-
-      return false;
     }
   }
 
   internal class StringMatcher : IStrategyMatcher
   {
+    public virtual bool Converts(string suppliedValue) => suppliedValue != null;
+
+    /// <summary>
+    /// The supplied value in the form it is compared in. Only called with one that Converts.
+    /// </summary>
+    protected virtual string Supplied(string suppliedValue) => suppliedValue;
+
+    protected virtual string Value(object value) => JsConvert.ToWire(value);
+
     public bool Match(string suppliedValue, FeatureRolloutStrategyAttribute attr)
     {
-      var vals = attr.Values.Where(v => v != null).Select(v => v.ToString()).ToList();
+      if (!Converts(suppliedValue))
+      {
+        return false;
+      }
+
+      var supplied = Supplied(suppliedValue);
+      var vals = MatcherValues.NonNull(attr).Select(Value);
 
       switch (attr.Conditional)
       {
         case RolloutStrategyAttributeConditional.EQUALS:
-          return vals.Any(v => v.Equals(suppliedValue));
-        case RolloutStrategyAttributeConditional.ENDSWITH:
-          return vals.Any(suppliedValue.EndsWith);
-        case RolloutStrategyAttributeConditional.STARTSWITH:
-          return vals.Any(suppliedValue.StartsWith);
-        case RolloutStrategyAttributeConditional.GREATER:
-          return vals.Any(v => string.Compare(suppliedValue, v, StringComparison.Ordinal) > 0);
-        case RolloutStrategyAttributeConditional.GREATEREQUALS:
-          return vals.Any(v => string.Compare(suppliedValue, v, StringComparison.Ordinal) >= 0);
-        case RolloutStrategyAttributeConditional.LESS:
-          return vals.Any(v => string.Compare(suppliedValue, v, StringComparison.Ordinal) < 0);
-        case RolloutStrategyAttributeConditional.LESSEQUALS:
-          return vals.Any(v => string.Compare(suppliedValue, v, StringComparison.Ordinal) <= 0);
+          return vals.Any(v => v == supplied);
         case RolloutStrategyAttributeConditional.NOTEQUALS:
-          return !vals.Any(v => v.Equals(suppliedValue));
+          return vals.All(v => v != supplied);
+        case RolloutStrategyAttributeConditional.ENDSWITH:
+          return vals.Any(v => supplied.EndsWith(v, StringComparison.Ordinal));
+        case RolloutStrategyAttributeConditional.STARTSWITH:
+          return vals.Any(v => supplied.StartsWith(v, StringComparison.Ordinal));
+        case RolloutStrategyAttributeConditional.GREATER:
+          return vals.Any(v => string.CompareOrdinal(supplied, v) > 0);
+        case RolloutStrategyAttributeConditional.GREATEREQUALS:
+          return vals.Any(v => string.CompareOrdinal(supplied, v) >= 0);
+        case RolloutStrategyAttributeConditional.LESS:
+          return vals.Any(v => string.CompareOrdinal(supplied, v) < 0);
+        case RolloutStrategyAttributeConditional.LESSEQUALS:
+          return vals.Any(v => string.CompareOrdinal(supplied, v) <= 0);
         case RolloutStrategyAttributeConditional.INCLUDES:
-          return vals.Any(suppliedValue.Contains);
+          return vals.Any(supplied.Contains);
         case RolloutStrategyAttributeConditional.EXCLUDES:
-          return !vals.Any(suppliedValue.Contains);
+          return !vals.Any(supplied.Contains);
         case RolloutStrategyAttributeConditional.REGEX:
-          return vals.Any(v => Regex.IsMatch(suppliedValue, v));
+          return vals.Any(v => JsRegex.IsMatch(supplied, v));
         default:
           return false;
       }
     }
   }
 
-  internal class DateMatcher : IStrategyMatcher
+  internal class DateMatcher : StringMatcher
   {
-    public bool Match(string suppliedValue, FeatureRolloutStrategyAttribute attr)
-    {
-      var suppliedDate = LocalDate.FromDateTime(DateTime.Parse(suppliedValue));
-      var vals = attr.Values.Where(v => v != null).Select(v => v.ToString()).ToList();
+    public override bool Converts(string suppliedValue) => JsConvert.ParseIsoDateTime(suppliedValue) != null;
 
-      switch (attr.Conditional)
-      {
-        case RolloutStrategyAttributeConditional.EQUALS:
-        case RolloutStrategyAttributeConditional.INCLUDES:
-          return vals.Any(v => suppliedDate.Equals(LocalDate.FromDateTime(DateTime.Parse(v))));
-        case RolloutStrategyAttributeConditional.ENDSWITH:
-          return vals.Any(suppliedValue.EndsWith);
-        case RolloutStrategyAttributeConditional.STARTSWITH:
-          return vals.Any(suppliedValue.StartsWith);
-        case RolloutStrategyAttributeConditional.GREATER:
-          return vals.Any(v => suppliedDate.CompareTo(LocalDate.FromDateTime(DateTime.Parse(v))) > 0);
-        case RolloutStrategyAttributeConditional.GREATEREQUALS:
-          return vals.Any(v => suppliedDate.CompareTo(LocalDate.FromDateTime(DateTime.Parse(v))) >= 0);
-        case RolloutStrategyAttributeConditional.LESS:
-          return vals.Any(v => suppliedDate.CompareTo(LocalDate.FromDateTime(DateTime.Parse(v))) < 0);
-        case RolloutStrategyAttributeConditional.LESSEQUALS:
-          return vals.Any(v => suppliedDate.CompareTo(LocalDate.FromDateTime(DateTime.Parse(v))) <= 0);
-        case RolloutStrategyAttributeConditional.EXCLUDES:
-        case RolloutStrategyAttributeConditional.NOTEQUALS:
-          return !vals.Any(v => suppliedDate.Equals(LocalDate.FromDateTime(DateTime.Parse(v.ToString()))));
-        case RolloutStrategyAttributeConditional.REGEX:
-          return vals.Any(v => Regex.IsMatch(suppliedValue, v));
-        default:
-          return false;
-      }
-    }
+    protected override string Supplied(string suppliedValue) =>
+      JsConvert.DateToString(JsConvert.ParseIsoDateTime(suppliedValue).Value);
   }
 
-  internal class DateTimeMatcher : IStrategyMatcher
+  internal class DateTimeMatcher : StringMatcher
   {
-    public bool Match(string suppliedValue, FeatureRolloutStrategyAttribute attr)
-    {
-      var suppliedDate = LocalDateTime.FromDateTime(DateTime.Parse(suppliedValue));
-      var vals = attr.Values.Where(v => v != null).Select(v => v.ToString()).ToList();
+    public override bool Converts(string suppliedValue) => JsConvert.ParseIsoDateTime(suppliedValue) != null;
 
-      switch (attr.Conditional)
-      {
-        case RolloutStrategyAttributeConditional.EQUALS:
-        case RolloutStrategyAttributeConditional.INCLUDES:
-          return vals.Any(v => suppliedDate.Equals(LocalDateTime.FromDateTime(DateTime.Parse(v))));
-        case RolloutStrategyAttributeConditional.ENDSWITH:
-          return vals.Any(suppliedValue.EndsWith);
-        case RolloutStrategyAttributeConditional.STARTSWITH:
-          return vals.Any(suppliedValue.StartsWith);
-        case RolloutStrategyAttributeConditional.GREATER:
-          return vals.Any(v => suppliedDate.CompareTo(LocalDateTime.FromDateTime(DateTime.Parse(v))) > 0);
-        case RolloutStrategyAttributeConditional.GREATEREQUALS:
-          return vals.Any(v => suppliedDate.CompareTo(LocalDateTime.FromDateTime(DateTime.Parse(v))) >= 0);
-        case RolloutStrategyAttributeConditional.LESS:
-          return vals.Any(v => suppliedDate.CompareTo(LocalDateTime.FromDateTime(DateTime.Parse(v))) < 0);
-        case RolloutStrategyAttributeConditional.LESSEQUALS:
-          return vals.Any(v => suppliedDate.CompareTo(LocalDateTime.FromDateTime(DateTime.Parse(v))) <= 0);
-        case RolloutStrategyAttributeConditional.EXCLUDES:
-        case RolloutStrategyAttributeConditional.NOTEQUALS:
-          return !vals.Any(v => suppliedDate.Equals(LocalDateTime.FromDateTime(DateTime.Parse(v.ToString()))));
-        case RolloutStrategyAttributeConditional.REGEX:
-          return vals.Any(v => Regex.IsMatch(suppliedValue, v));
-        default:
-          return false;
-      }
+    protected override string Supplied(string suppliedValue) =>
+      JsConvert.DateTimeToString(JsConvert.ParseIsoDateTime(suppliedValue).Value);
+
+    protected override string Value(object value)
+    {
+      var text = JsConvert.ToWire(value);
+      var parsed = JsConvert.ParseIsoDateTime(text);
+      return parsed == null ? text : JsConvert.DateTimeToString(parsed.Value);
     }
   }
 
   internal class NumberMatcher : IStrategyMatcher
   {
-    private FeatureRolloutStrategyAttribute _attr;
-
-    private IEnumerable<decimal> DVals =>
-      _attr.Values.Where(v => v != null).Select(v => decimal.Parse(v.ToString())).ToList();
+    public bool Converts(string suppliedValue) => JsConvert.StrictNumber(suppliedValue) != null;
 
     public bool Match(string suppliedValue, FeatureRolloutStrategyAttribute attr)
     {
-      _attr = attr;
-      var dec = decimal.Parse(suppliedValue);
+      if (!(JsConvert.StrictNumber(suppliedValue) is double supplied))
+      {
+        return false;
+      }
+
+      var vals = MatcherValues.NonNull(attr).Select(JsConvert.StrictNumber).Where(v => v != null)
+        .Select(v => v.Value);
 
       switch (attr.Conditional)
       {
         case RolloutStrategyAttributeConditional.EQUALS:
-        case RolloutStrategyAttributeConditional.INCLUDES:
-          return DVals.Any(v => dec.Equals(v));
-        case RolloutStrategyAttributeConditional.ENDSWITH:
-          return attr.Values.Where(v => v != null).Any(v => suppliedValue.EndsWith(v.ToString()));
-        case RolloutStrategyAttributeConditional.STARTSWITH:
-          return attr.Values.Where(v => v != null).Any(v => suppliedValue.StartsWith(v.ToString()));
-        case RolloutStrategyAttributeConditional.GREATER:
-          return DVals.Any(v => dec.CompareTo(v) > 0);
-        case RolloutStrategyAttributeConditional.GREATEREQUALS:
-          return DVals.Any(v => dec.CompareTo(v) >= 0);
-        case RolloutStrategyAttributeConditional.LESS:
-          return DVals.Any(v => dec.CompareTo(v) < 0);
-        case RolloutStrategyAttributeConditional.LESSEQUALS:
-          return DVals.Any(v => dec.CompareTo(v) <= 0);
+          return vals.Any(v => supplied == v);
         case RolloutStrategyAttributeConditional.NOTEQUALS:
-        case RolloutStrategyAttributeConditional.EXCLUDES:
-          return !DVals.Any(v => dec.Equals(v));
-        case RolloutStrategyAttributeConditional.REGEX:
-          break;
+          return vals.All(v => supplied != v);
+        case RolloutStrategyAttributeConditional.GREATER:
+          return vals.Any(v => supplied > v);
+        case RolloutStrategyAttributeConditional.GREATEREQUALS:
+          return vals.Any(v => supplied >= v);
+        case RolloutStrategyAttributeConditional.LESS:
+          return vals.Any(v => supplied < v);
+        case RolloutStrategyAttributeConditional.LESSEQUALS:
+          return vals.Any(v => supplied <= v);
         default:
-          return false;
+          return false; // the string conditionals mean nothing for a number
       }
-
-      return false;
     }
   }
 
   internal class SemanticVersionMatcher : IStrategyMatcher
   {
+    public bool Converts(string suppliedValue) => SemVer.TryParse(suppliedValue) != null;
+
     public bool Match(string suppliedValue, FeatureRolloutStrategyAttribute attr)
     {
-      var vals = attr.Values.Where(v => v != null).Select(v => new SemanticVersioning.Version(v.ToString())).ToList();
-      var version = new SemanticVersioning.Version(suppliedValue);
+      var supplied = SemVer.TryParse(suppliedValue);
+      if (supplied == null)
+      {
+        return false;
+      }
+
+      // values that are not versions, or ranges for INCLUDES and EXCLUDES, are ignored
+      var compared = MatcherValues.Strings(attr).Select(SemVer.TryParse).Where(v => v != null)
+        .Select(v => supplied.CompareTo(v));
+      var included = MatcherValues.Strings(attr).Select(SemVerRange.TryParse).Where(r => r != null)
+        .Select(r => r.Includes(supplied));
 
       switch (attr.Conditional)
       {
         case RolloutStrategyAttributeConditional.EQUALS:
-        case RolloutStrategyAttributeConditional.INCLUDES:
-          return vals.Any(v => version.Equals(v));
-        case RolloutStrategyAttributeConditional.ENDSWITH:
-          break;
-        case RolloutStrategyAttributeConditional.STARTSWITH:
-          break;
-        case RolloutStrategyAttributeConditional.GREATER:
-          return vals.Any(v => version.CompareTo(v) > 0);
-        case RolloutStrategyAttributeConditional.GREATEREQUALS:
-          return vals.Any(v => version.CompareTo(v) >= 0);
-        case RolloutStrategyAttributeConditional.LESS:
-          return vals.Any(v => version.CompareTo(v) < 0);
-        case RolloutStrategyAttributeConditional.LESSEQUALS:
-          return vals.Any(v => version.CompareTo(v) <= 0);
+          return compared.Any(c => c == 0);
         case RolloutStrategyAttributeConditional.NOTEQUALS:
+          return compared.All(c => c != 0);
+        case RolloutStrategyAttributeConditional.GREATER:
+          return compared.Any(c => c > 0);
+        case RolloutStrategyAttributeConditional.GREATEREQUALS:
+          return compared.Any(c => c >= 0);
+        case RolloutStrategyAttributeConditional.LESS:
+          return compared.Any(c => c < 0);
+        case RolloutStrategyAttributeConditional.LESSEQUALS:
+          return compared.Any(c => c <= 0);
+        case RolloutStrategyAttributeConditional.INCLUDES:
+          return included.Any(i => i);
         case RolloutStrategyAttributeConditional.EXCLUDES:
-          return !vals.Any(v => version.Equals(v));
-        case RolloutStrategyAttributeConditional.REGEX:
-          break;
+          return !included.Any(i => i);
         default:
           return false;
       }
-
-      return false;
     }
   }
 
   internal class IPNetworkMatcher : IStrategyMatcher
   {
+    public bool Converts(string suppliedValue) => suppliedValue != null && Netmask.TryParse(suppliedValue) != null;
+
     public bool Match(string suppliedValue, FeatureRolloutStrategyAttribute attr)
     {
-      var vals = attr.Values.Where(v => v != null).Select(v => new IPNetworkProxy(v.ToString())).ToList();
-      var ip = new IPNetworkProxy(suppliedValue);
+      if (!Converts(suppliedValue))
+      {
+        return false;
+      }
+
+      var supplied = Netmask.TryParse(suppliedValue);
+      var blocks = MatcherValues.Strings(attr).Select(Netmask.TryParse).ToList();
 
       switch (attr.Conditional)
       {
         case RolloutStrategyAttributeConditional.EQUALS:
         case RolloutStrategyAttributeConditional.INCLUDES:
-          return vals.Any(v => v.Contains(ip));
+          return blocks.Any(b => b != null && b.Contains(supplied));
         case RolloutStrategyAttributeConditional.NOTEQUALS:
         case RolloutStrategyAttributeConditional.EXCLUDES:
-          return !vals.Any(v => v.Contains(ip));
-        case RolloutStrategyAttributeConditional.REGEX:
-          return false;
+          // an address cannot be said to be outside a block that cannot be read
+          return blocks.All(b => b != null && !b.Contains(supplied));
         default:
           return false;
       }
-    }
-  }
-
-  internal class IPNetworkProxy
-  {
-    private IPAddress _address;
-    private IPNetwork2 _network;
-    private bool _isAddress;
-
-    public IPNetworkProxy(string addr)
-    {
-      if (addr.Contains("/"))
-      {
-        // it is a CIDR
-        _isAddress = false;
-        _network = IPNetwork2.Parse(addr);
-      }
-      else
-      {
-        _isAddress = true;
-        _address = IPAddress.Parse(addr);
-      }
-    }
-
-    public bool Contains(IPNetworkProxy proxy)
-    {
-      if (proxy._isAddress && _isAddress)
-      {
-        return  _address.Equals(proxy._address);
-      }
-
-      if (!proxy._isAddress && !_isAddress)
-      {
-        return _network.Equals(this._network);
-      }
-
-      // they are an address and we are a network
-      if (proxy._isAddress && !_isAddress)
-      {
-        return _network.Contains(proxy._address);
-      }
-
-      return false; // an ip address cannot contain a network
     }
   }
 }

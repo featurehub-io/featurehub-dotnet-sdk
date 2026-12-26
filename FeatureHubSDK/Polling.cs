@@ -1,305 +1,562 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
-using System.Net;
-using System.Text;
-using System.Text.RegularExpressions;
+using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
-using IO.FeatureHub.SSE.Api;
-using IO.FeatureHub.SSE.Client;
 using IO.FeatureHub.SSE.Model;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 
 /*
- * The purpose of this set of functionality is to allow the system to poll rather that use event streaming. It's
- * default behaviour is to poll after an expiry timeout if a request is made for feature values. It will not poll if
- * that does not happen.
+ * The purpose of this set of functionality is to allow the system to poll rather that use event streaming. Passive
+ * polling asks again when features are used and are older than the interval; active polling asks in the background.
  */
 namespace FeatureHubSDK
 {
-    public class EdgeClientPoll : IEdgeService
+  /// <summary>
+  /// What is the same for polling FeatureHub and your own server: one request at a time, and when the next one is.
+  /// </summary>
+  public abstract class PollingEdgeService : IEdgeService
+  {
+    private readonly IFeatureRepositoryContext _repository;
+    private readonly bool _active;
+    private readonly TimeSpan _configuredInterval;
+    private readonly TimeSpan _requestTimeout;
+    private readonly HttpClient _http;
+
+    private readonly object _lock = new object();
+    private readonly SemaphoreSlim _requests = new SemaphoreSlim(1);
+    private readonly CancellationTokenSource _closing = new CancellationTokenSource();
+    private CancellationTokenSource _context = new CancellationTokenSource();
+
+    private readonly Stopwatch _clock = Stopwatch.StartNew();
+    private TimeSpan _interval;
+    private TimeSpan _nextAllowed; // by _clock
+    private TimeSpan _lastFinished; // by _clock
+    private Task _start;
+    private Task _refresh = Task.CompletedTask;
+    private Task _firstRequest = Task.CompletedTask;
+    private Task _contextRequest = Task.CompletedTask;
+    private bool _contextFetched;
+    private bool _contextAsked; // a request for the context has finished, whether or not it worked
+    private string _header;
+    private string _etag;
+    private string _etagRequest;
+    private bool _closed;
+    private bool _closedForGood;
+    private bool _stale;
+    private bool _dead;
+
+    private protected PollingEdgeService(IFeatureRepositoryContext repository, bool active, TimeSpan interval,
+      ConnectionOptions options)
     {
-        private readonly IFeatureRepositoryContext _repositoryContext;
-        private readonly IFeatureHubConfig _config;
+      PollingLimits.Validate(interval);
 
-        /// <summary>
-        /// This represents the user having closed the connection or receipt of a 236 from the server
-        /// </summary>
-        private bool _stopped;
-
-        /// <summary>
-        ///  this represents a misconfiguration
-        /// </summary>
-        private bool _deadConnection;
-
-        private int _timeoutInSeconds;
-        private readonly Configuration _configuration;
-        private IFeatureServiceApi _api;
-        private string _contextSha = "0";
-        private bool _headerChanged;
-        private bool _busy;
-        private DateTime _cacheTimeout;
-        private string _oldHeader;
-
-        public EdgeClientPoll(IFeatureRepositoryContext repositoryContext, IFeatureHubConfig config, int timeout = 360)
-        {
-            _repositoryContext = repositoryContext;
-            _config = config;
-            _timeoutInSeconds = timeout;
-
-            if (FeatureLogging.InfoLogger != null)
-            {
-                FeatureLogging.InfoLogger(this, $"[featurehub] using polling, timeout is {timeout}s");
-            }
-            
-            _configuration = new Configuration
-            {
-                BasePath = config.EdgeUrl
-            };
-            
-            ReloadApi();
-            
-            // ensure we poll straight away
-            _cacheTimeout = DateTime.Now.Subtract(TimeSpan.FromSeconds(1));
-        }
-
-        // every time we change the config, we have to recreate the API client as it merges the config we provide.
-        private void ReloadApi()
-        {
-            _api = new FeatureServiceApi(_configuration);
-        }
-
-        /// <summary>
-        /// testing method, do not use
-        /// </summary>
-        /// <param name="api"></param>
-        public void SideloadApi(IFeatureServiceApi api)
-        {
-            _api = api;
-        }
-
-        public async Task ContextChange(string header)
-        {
-            if (_stopped || _deadConnection) return;
-
-            if (header != _oldHeader)
-            {
-                if (header == null)
-                {
-                    _configuration.DefaultHeaders.Remove("x-featurehub");
-                    _contextSha = "0";
-                }
-                else
-                {
-                    _configuration.DefaultHeaders["x-featurehub"] = header;
-                    _contextSha = Sha256(header);
-                }
-
-                _configuration.DefaultHeaders.Remove("if-none-match");
-                
-                ReloadApi();
-
-                _oldHeader = header;
-                _headerChanged = true;
-
-                await Poll();
-            }
-        }
-        
-        public static string Sha256(string shaString)
-        {
-            var crypt = new System.Security.Cryptography.SHA256Managed();
-            var hash = new StringBuilder();
-            byte[] crypto = crypt.ComputeHash(Encoding.UTF8.GetBytes(shaString));
-            foreach (byte theByte in crypto)
-            {
-                hash.Append(theByte.ToString("x2"));
-            }
-            return hash.ToString();
-        }
-
-        public async Task Poll()
-        {
-            if (_deadConnection || _stopped) return;
-            var breakCache = _timeoutInSeconds == 0 || _headerChanged || (_cacheTimeout.CompareTo(DateTime.Now) < 0);
-
-            // we can only actually ask for state if we aren't already asking, we aren't stopped => it is time to break the cache
-            var ask = !_busy && !_stopped && breakCache;
-
-            if (ask)
-            {
-                try
-                {
-                    if (FeatureLogging.TraceLogger != null)
-                    {
-                        var keys = String.Join(",", _config.SdkKeys.ToArray());
-                        FeatureLogging.TraceLogger(this,
-                            $"featurehub: polling for {_configuration.BasePath} with keys {keys}");
-                    }
-
-
-                    _busy = true;
-                    _headerChanged = false;
-                    var result = await _api.GetFeatureStatesWithHttpInfoAsync(_config.SdkKeys, _contextSha);
-
-                    DecodeResponse(result);
-                }
-                catch (ApiException ae)
-                {
-                    if (ae.ErrorCode == 400 || ae.ErrorCode == 404 || ae.ErrorCode == 403)
-                    {
-                        ApiKeyInvalid();
-                    }
-                    else
-                    {
-                        RefreshCacheTimeout();
-                    }
-                }
-                finally
-                {
-                    _busy = false;
-                }
-            }
-        }
-        
-        public void DecodeResponse(ApiResponse<List<FeatureEnvironmentCollection>> response)
-        {
-            var statusCodeAsInt = (int)response.StatusCode;
-            switch (statusCodeAsInt)
-            {
-                case 200:
-                case 236:
-                {
-                    CheckForCacheControl(response);
-                    CheckForEtag(response);
-
-                    UpdateRepository(response.Data);
-
-                    if (statusCodeAsInt == 236)
-                    {
-                        FeatureLogging.InfoLogger(this,
-                            "featurehub: this environment has gone stale and will not receive any further updates");
-                        _stopped = true;
-                    }
-
-                    break;
-                }
-                case 304:
-                {
-                    if (FeatureLogging.TraceLogger != null)
-                    {
-                        FeatureLogging.TraceLogger(this, "[featurehub] received 304, no state updates");
-                    }
-                    break;
-                }
-                case 400:
-                case 403:
-                case 404:
-                    ApiKeyInvalid();
-                    break;
-                default:
-                    FeatureLogging.WarnLogger(this, $"featurehub: unexpected result from server: {statusCodeAsInt}");
-                    break;
-            }
-            
-            RefreshCacheTimeout();
-        }
-
-        public void CheckForEtag(ApiResponse<List<FeatureEnvironmentCollection>> response)
-        {
-            if (response.Headers.TryGetValue("ETag", out var etag))
-            {
-                FeatureLogging.TraceLogger(this, $"[featurehub] using etag to cache is {etag.First()}");
-                _configuration.DefaultHeaders["if-none-match"] = etag.First();
-                ReloadApi();
-            }
-        }
-
-        private void ApiKeyInvalid()
-        {
-            FeatureLogging.ErrorLogger(this, "featurehub: there is a problem with the API key or configuration");
-            _repositoryContext.Notify(SSEResultState.Failure, null);
-            _deadConnection = true;
-        }
-
-        private void RefreshCacheTimeout()
-        {
-            if (_timeoutInSeconds > 0)
-            {
-                _cacheTimeout = DateTime.Now.Add(TimeSpan.FromSeconds(_timeoutInSeconds));
-            }
-        }
-
-        public void CheckForCacheControl(ApiResponse<List<FeatureEnvironmentCollection>> response)
-        {
-            if (response.Headers.TryGetValue("Cache-Control", out var header))
-            {
-                DecodeCacheControl(header);
-            }
-        }
-
-        /// <summary>
-        /// This allows the server to override the polling interval
-        /// </summary>
-        /// <param name="cacheControlHeader"></param>
-        public void DecodeCacheControl(IList<string> cacheControlHeader)
-        {
-            var reg = new Regex("max-age=(\\d+)", RegexOptions.IgnoreCase);
-            foreach (var header in cacheControlHeader)
-            {
-                var match = reg.Match(header);
-                if (match.Success && match.Groups.Count > 0)
-                {
-                    try
-                    {
-                        var cacheAge = int.Parse(match.Groups[0].Value.Substring(8));
-                        if (cacheAge > 0)
-                        {
-                            if (FeatureLogging.InfoLogger != null)
-                                FeatureLogging.InfoLogger(this, $"Server requested cache age to change to {cacheAge}s");
-                            
-                            _timeoutInSeconds = cacheAge;
-                        }
-                    }
-                    catch (Exception)
-                    {
-                        // do nothing
-                    }
-                }
-            }
-        }
-
-        private void UpdateRepository(List<FeatureEnvironmentCollection> envs)
-        {
-            List<FeatureState> states = new List<FeatureState>();
-
-            envs.ForEach(e =>
-            {
-                e.Features.ForEach(f =>
-                {
-                    f.EnvironmentId = e.Id;
-                    states.Add(f);
-                });
-            });
-
-            _repositoryContext.UpdateFeatures(states);
-        }
-
-
-        public bool ClientEvaluation => !_config.ServerEvaluation;
-
-        public bool IsRequiresReplacementOnHeaderChange => false;
-        public int TimeoutSeconds => _timeoutInSeconds;
-        public string Etag => _configuration.DefaultHeaders.ContainsKey("if-none-match") ? _configuration.DefaultHeaders["if-none-match"] : null;
-
-        public bool Stopped => _stopped;
-
-        public bool DeadConnection => _deadConnection;
-
-        public DateTime CacheTimeout => _cacheTimeout;
-
-        public void Close()
-        {
-            _stopped = true;
-        }
+      _repository = repository;
+      _active = active;
+      _configuredInterval = _interval = interval;
+      Options = options;
+      _requestTimeout = options.PollingRequestTimeout ??
+                        EnvironmentSettings.Duration("FEATUREHUB_POLLING_REQ_TIMEOUT") ?? TimeSpan.FromSeconds(30);
+      _http = options.HttpClient ?? SdkHttp.Polling;
+      Log.Info(this, $"[featurehub] using polling, interval is {interval.TotalSeconds}s");
     }
+
+    private protected ConnectionOptions Options { get; }
+    private protected abstract bool SendsContext { get; }
+    internal OneUser User { get; set; } = new OneUser();
+
+    /// <summary>
+    /// The attributes behind the header the next ContextChange is given.
+    /// </summary>
+    internal virtual void SetContext(EvaluationAttributes context)
+    {
+    }
+
+    /// <summary>
+    /// What SetContext was given, if it is used.
+    /// </summary>
+    internal virtual EvaluationAttributes Context => null;
+
+    private protected abstract string Url(string header);
+    private protected abstract void Prepare(HttpRequestMessage request, string header);
+
+    /// <summary>
+    /// The features in a response's body, or an UnusableAnswerException.
+    /// </summary>
+    private protected abstract Body Decode(string body);
+
+    private protected abstract bool IsRejection(int status);
+    private protected abstract bool IsStale(int status);
+
+    private protected sealed class Body
+    {
+      public List<FeatureState> Features;
+      public string Etag;
+      public TimeSpan? Interval;
+    }
+
+    public bool ClientEvaluation => !SendsContext;
+
+    public bool IsRequiresReplacementOnHeaderChange => false;
+
+    public int TimeoutSeconds
+    {
+      get
+      {
+        lock (_lock) return (int) _interval.TotalSeconds;
+      }
+    }
+
+    public string Etag
+    {
+      get
+      {
+        lock (_lock) return _etag;
+      }
+    }
+
+    /// <summary>
+    /// The current context's request, if there is only one as the interval is 0. Otherwise null.
+    /// </summary>
+    internal Task OnlyRequest
+    {
+      get
+      {
+        lock (_lock) return _configuredInterval > TimeSpan.Zero ? null : Task.WhenAll(_firstRequest, _contextRequest);
+      }
+    }
+
+    /// <summary>
+    /// True once closed, or the environment is stale.
+    /// </summary>
+    public bool Stopped
+    {
+      get
+      {
+        lock (_lock) return _closed || _stale;
+      }
+    }
+
+    /// <summary>
+    /// True once the server has rejected us. We do not ask again.
+    /// </summary>
+    public bool DeadConnection
+    {
+      get
+      {
+        lock (_lock) return _dead;
+      }
+    }
+
+    /// <summary>
+    /// When the features become old enough to ask for again.
+    /// </summary>
+    public DateTime CacheTimeout
+    {
+      get
+      {
+        lock (_lock) return DateTime.Now + (_nextAllowed - _clock.Elapsed);
+      }
+    }
+
+    private bool Finished => _dead || _stale;
+
+    /// <summary>
+    /// Starts polling the first time. After that, when polling passively, polls again if the features are old.
+    /// </summary>
+    public Task Poll()
+    {
+      lock (_lock)
+      {
+        if (_closed || Finished) return Task.CompletedTask;
+
+        if (_start == null)
+        {
+          // a flag can be read before we are told of the context, and so can one with a connection that we replaced
+          if (SendsContext && _header == null) _header = (_repository as FeatureHubRepository)?.HeaderToAskFor;
+          _firstRequest = Task.Run(() => Request(true));
+          _start = Start(_firstRequest);
+          return _start;
+        }
+
+        // an application that has just started waits for the features, whoever asked for them
+        if (!_start.IsCompleted) return _start;
+
+        if (_active || _configuredInterval == TimeSpan.Zero || _clock.Elapsed < _nextAllowed)
+        {
+          return Task.CompletedTask;
+        }
+
+        return _refresh.IsCompleted ? _refresh = Task.Run(() => Request(false)) : _refresh;
+      }
+    }
+
+    private Task Start(Task first)
+    {
+      if (_active && _configuredInterval > TimeSpan.Zero)
+      {
+        Task.Run(() => PollActively(first));
+      }
+
+      // features from a store are good enough to start with
+      return _repository.Readyness == Readyness.Ready ? Task.CompletedTask : first;
+    }
+
+    private async Task PollActively(Task first)
+    {
+      await first.ConfigureAwait(false);
+
+      while (true)
+      {
+        TimeSpan wait;
+        lock (_lock)
+        {
+          if (_closed || Finished) return;
+          wait = _lastFinished + _interval - _clock.Elapsed;
+        }
+
+        if (wait <= TimeSpan.Zero)
+        {
+          await Request(false).ConfigureAwait(false);
+          continue;
+        }
+
+        try
+        {
+          await Task.Delay(wait + TimeSpan.FromMilliseconds(1), _closing.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+          return;
+        }
+      }
+    }
+
+    /// <summary>
+    /// Fetches the features for a new context. Once closed this makes one request, and no more. If another context
+    /// replaces it meanwhile, waits for that one's request, as this one's features are not kept.
+    /// </summary>
+    public Task ContextChange(string header)
+    {
+      if (SendsContext)
+      {
+        try
+        {
+          User.Check(header);
+        }
+        catch (AnotherUserException e)
+        {
+          return Task.FromException(e);
+        }
+
+        (_repository as FeatureHubRepository)?.ContextChanging(header);
+      }
+
+      var change = Change(header);
+      return change.IsCompleted ? change : UntilNewest(change);
+    }
+
+    private async Task UntilNewest(Task change)
+    {
+      while (true)
+      {
+        await change.ConfigureAwait(false);
+        lock (_lock) change = _contextRequest;
+        if (change.IsCompleted) return;
+      }
+    }
+
+    private Task Change(string header)
+    {
+      header = header ?? "";
+
+      lock (_lock)
+      {
+        if (Finished || _closedForGood) return Task.CompletedTask;
+
+        if (!_contextRequest.IsCompleted && header == (_header ?? "")) return _contextRequest;
+
+        // the application asking again for a context whose request failed is a reason to try again
+        if (SendsContext && (header != (_header ?? "") ||
+                             _start != null && _firstRequest.IsCompleted && !_contextFetched))
+        {
+          _header = header;
+          _contextFetched = _contextAsked = false;
+          // even if this context comes back, its features have to be sent again
+          _etag = _etagRequest = null;
+          _context.Cancel(); // what is being fetched is no longer wanted
+          _context = new CancellationTokenSource();
+          var request = _contextRequest = Task.Run(() => Request(true, true));
+
+          if (_start == null)
+          {
+            if (!_closed) Start(request);
+            _start = request;
+          }
+
+          return request;
+        }
+      }
+
+      return Poll();
+    }
+
+    /// <summary>
+    /// Makes a request, after any already being made. Never fails: errors are logged, and the next poll tries again.
+    /// </summary>
+    /// <param name="initial">it is the first for this context, so is not needed if another has asked by the time it
+    /// can run. Otherwise it is not needed until the interval has passed</param>
+    private async Task Request(bool initial, bool evenIfClosed = false)
+    {
+      await _requests.WaitAsync().ConfigureAwait(false);
+      try
+      {
+        string header;
+        CancellationToken context;
+        TimeSpan started;
+        lock (_lock)
+        {
+          started = _clock.Elapsed;
+          if (Finished || _closedForGood || _closed && !evenIfClosed) return;
+          if (initial ? _contextAsked : started < _nextAllowed) return;
+          header = _header ?? "";
+          context = _context.Token;
+        }
+
+        var succeeded = false;
+        var abandoned = false;
+        try
+        {
+          using (var cancel = CancellationTokenSource.CreateLinkedTokenSource(context,
+                   evenIfClosed ? CancellationToken.None : _closing.Token))
+          {
+            if (_requestTimeout > TimeSpan.Zero) cancel.CancelAfter(_requestTimeout);
+            await Fetch(header, context, cancel.Token).ConfigureAwait(false);
+          }
+
+          succeeded = true;
+        }
+        catch (Exception e)
+        {
+          abandoned = context.IsCancellationRequested || _closing.IsCancellationRequested && !evenIfClosed;
+          if (!abandoned)
+          {
+            Log.Warn(this,
+              $"featurehub: polling failed: {(e is OperationCanceledException ? "the request took too long" : SdkHttp.Describe(e))}");
+          }
+        }
+
+        lock (_lock)
+        {
+          _lastFinished = _clock.Elapsed;
+          // after a failure, wait as long again before trying
+          if (context == _context.Token)
+          {
+            _contextAsked |= !abandoned;
+            _nextAllowed = (succeeded ? started : _lastFinished) + _interval;
+            _contextFetched |= succeeded;
+          }
+        }
+      }
+      finally
+      {
+        _requests.Release();
+      }
+    }
+
+    private async Task Fetch(string header, CancellationToken context, CancellationToken cancel)
+    {
+      var receiver = new FeatureReceiver(_repository, SendsContext ? header : null, context);
+      var url = Url(header);
+      using (var request = SdkHttp.Request(HttpMethod.Get, url))
+      {
+        request.Headers.TryAddWithoutValidation("Accept", "application/json");
+        Prepare(request, header);
+
+        lock (_lock)
+        {
+          // an ETag is only good for the context it came with
+          if (_etag != null && _etagRequest == url)
+          {
+            request.Headers.Remove("If-None-Match");
+            request.Headers.TryAddWithoutValidation("If-None-Match", _etag);
+          }
+        }
+
+        using (var response = await _http.SendAsync(request, cancel).ConfigureAwait(false))
+        {
+          var status = (int) response.StatusCode;
+          if (status == 304)
+          {
+            Log.Trace(this, "[featurehub] received 304, no state updates");
+          }
+          else if (status == 200 || IsStale(status))
+          {
+            var body = Decode(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
+            cancel.ThrowIfCancellationRequested();
+            Apply(response, body, url, context, receiver, IsStale(status));
+          }
+          else if (IsRejection(status))
+          {
+            // for an earlier context it means nothing: the new one's request finds out for itself
+            if (receiver.Fail(() =>
+            {
+              lock (_lock) _dead = true;
+            }))
+            {
+              Log.Error(this, $"featurehub: the server answered {status}: there is a problem with the API key or configuration, and it will not be asked again");
+            }
+          }
+          else
+          {
+            throw new UnusableAnswerException($"the server answered {status}");
+          }
+        }
+      }
+    }
+
+    private void Apply(HttpResponseMessage response, Body body, string url, CancellationToken context, FeatureReceiver receiver,
+      bool stale)
+    {
+      lock (_lock)
+      {
+        if (context.IsCancellationRequested) return; // it has changed
+
+        _etag = response.Headers.TryGetValues("ETag", out var etags) ? etags.First() : body.Etag;
+        _etagRequest = url;
+        _interval = body.Interval ?? _configuredInterval;
+      }
+
+      receiver.UpdateFeatures(body.Features);
+      if (stale)
+      {
+        receiver.MarkEnvironmentStale(() =>
+        {
+          lock (_lock) _stale = true;
+        });
+      }
+    }
+
+    public void Close()
+    {
+      lock (_lock)
+      {
+        if (_closed) return;
+        _closed = true;
+      }
+
+      _closing.Cancel();
+    }
+
+    /// <summary>
+    /// Closes, as the configuration has been or another connection is used from now on: not even a new context's features
+    /// are fetched after this, and what is still being fetched is not used.
+    /// </summary>
+    internal void CloseForGood()
+    {
+      CancellationTokenSource context;
+      lock (_lock)
+      {
+        _closedForGood = true;
+        context = _context;
+      }
+
+      context.Cancel();
+      Close();
+    }
+  }
+
+  /// <summary>
+  /// Polls FeatureHub.
+  /// </summary>
+  public class EdgeClientPoll : PollingEdgeService
+  {
+    private const int StaleEnvironment = 236;
+
+    private readonly EdgeHost _host;
+    private readonly IFeatureHubConfig _config;
+
+    /// <summary>
+    /// Polls passively: when features are used and are older than the timeout, in seconds.
+    /// </summary>
+    public EdgeClientPoll(IFeatureRepositoryContext repositoryContext, IFeatureHubConfig config, int timeout = 360) :
+      this(repositoryContext, config, false, TimeSpan.FromSeconds(timeout))
+    {
+    }
+
+    public EdgeClientPoll(IFeatureRepositoryContext repositoryContext, IFeatureHubConfig config, bool active,
+      TimeSpan interval) : base(repositoryContext, active, interval, EdgeFeatureHubConfig.OptionsOf(config))
+    {
+      _config = config;
+      _host = EdgeHost.Of(config);
+      User = ServerEvalFeatureContext.OneUserOf(config);
+      Options.CheckHttpClient();
+      repositoryContext.ServerSideEvaluation = config.ServerEvaluation;
+    }
+
+    [Obsolete("use ContextHeader.ContextSha, which also gives 0 for an empty header")]
+    public static string Sha256(string shaString) => ContextHeader.ContextSha(shaString);
+
+    private protected override bool SendsContext => _config.ServerEvaluation;
+
+    private protected override string Url(string header) => _host.PollUrl(_config.SdkKeys, header);
+
+    private protected override void Prepare(HttpRequestMessage request, string header)
+    {
+      Options.AddHeaders(request);
+      if (header != "") request.Headers.TryAddWithoutValidation("x-featurehub", header);
+    }
+
+    private protected override bool IsRejection(int status) => status >= 400 && status < 500;
+    private protected override bool IsStale(int status) => status == StaleEnvironment;
+
+    /// <summary>
+    /// A list of environments, whose features together are one full set.
+    /// </summary>
+    private protected override Body Decode(string json)
+    {
+      JToken body;
+      try
+      {
+        body = FeatureStateJson.Parse(json);
+      }
+      catch (JsonException e)
+      {
+        throw new UnusableAnswerException("the response is not JSON", e);
+      }
+
+      if (!(body is JArray environments)) throw new UnusableAnswerException("the response is not a list of environments");
+
+      var features = new List<FeatureState>();
+      TimeSpan? interval = null;
+
+      foreach (var entry in environments.Where(e => e.Type != JTokenType.Null))
+      {
+        if (!(entry is JObject environment)) throw new UnusableAnswerException("the response has something not an environment");
+
+        var list = environment["features"];
+        if (list != null && list.Type != JTokenType.Null)
+        {
+          if (!(list is JArray array)) throw new UnusableAnswerException("an environment's features are not a list");
+          features.AddRange(FeatureStateJson.ReadValid(array,
+            environment["id"]?.Type == JTokenType.String ? (string) environment["id"] : null));
+        }
+
+        // the most frequent polling any of the environments wants
+        var wanted = environment["pollInterval"];
+        if ((wanted?.Type == JTokenType.Integer || wanted?.Type == JTokenType.Float) &&
+            (double) wanted is double seconds && Math.Floor(seconds) == seconds &&
+            seconds >= PollingLimits.MinServerInterval && seconds * 1000 < int.MaxValue &&
+            (interval == null || seconds < interval.Value.TotalSeconds))
+        {
+          interval = TimeSpan.FromSeconds(seconds);
+        }
+      }
+
+      return new Body {Features = features, Interval = interval};
+    }
+  }
 }
