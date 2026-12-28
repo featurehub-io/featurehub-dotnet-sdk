@@ -67,6 +67,7 @@ namespace FeatureHubSDK
     private protected ConnectionOptions Options { get; }
     private protected abstract bool SendsContext { get; }
     internal OneUser User { get; set; } = new OneUser();
+    internal FeatureHubRepository.Replacement Replacement { get; } = new FeatureHubRepository.Replacement();
 
     /// <summary>
     /// The attributes behind the header the next ContextChange is given.
@@ -369,7 +370,7 @@ namespace FeatureHubSDK
 
     private async Task Fetch(string header, CancellationToken context, CancellationToken cancel)
     {
-      var receiver = new FeatureReceiver(_repository, SendsContext ? header : null, context);
+      var receiver = new FeatureReceiver(_repository, SendsContext ? header : null, context, Replacement);
       var url = Url(header);
       using (var request = SdkHttp.Request(HttpMethod.Get, url))
       {

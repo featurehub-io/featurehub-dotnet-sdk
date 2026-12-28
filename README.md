@@ -228,8 +228,9 @@ special header (`x-featurehub`), get the features for the new context, and wait 
 >
 > The SDK enforces this. The first context you build says who the user is, and `Build()` with another user key then throws an
 > `AnotherUserException`: nothing is fetched, and the context goes back to what it was. Having no user key counts as a user of
-> its own, so signing in and signing out are refused too. Close the configuration and create a new one for the new user. The
-> user's other attributes, such as their country, can change.
+> its own, so signing in and signing out are refused too. Close the configuration and create a new one for the new user:
+> closing it, or replacing its connection, does not make it anyone else's. The user's other attributes, such as their
+> country, can change.
 >
 > When you change that context's attributes, reading a feature gives its _previous_ value until the new features arrive.
 > That is so while `Build()` is running, and also after it returns if the features did not arrive, as `Build()` does not

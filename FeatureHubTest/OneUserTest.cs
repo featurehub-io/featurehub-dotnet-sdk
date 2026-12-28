@@ -20,7 +20,7 @@ namespace FeatureHubTest
       Server.Handler = async r =>
       {
         var features = Feature(value: $"\"{r.Header("x-featurehub")}\"");
-        if (mode != ConnectionMode.Streaming)
+        if (r.Header("Accept") != "text/event-stream")
         {
           await r.Answer(200, Environment(features));
           return;
@@ -208,6 +208,87 @@ namespace FeatureHubTest
       Assert.That(await Read(provider, "ling"), Is.EqualTo("userkey=ling"));
       Assert.That(Server.Requests.Length, Is.EqualTo(1));
       await provider.ShutdownAsync();
+    }
+
+    // another-user-after-restart
+    [Test]
+    public async Task AnotherUserIsRefusedAfterARestart([Values] ConnectionMode mode, [Values] bool setToNull, [Values] bool newContext)
+    {
+      var config = Connect(mode);
+      var context = await config.NewContext().UserKey("ling").Attr("plan", "uni").Build();
+      IClientContext Other() => newContext ? config.NewContext() : context;
+      async Task OthersAreRefused(string held)
+      {
+        var before = Server.Requests.Length;
+        foreach (var other in new[] {"orm", null, ""}) IsRefused(() => As(Other(), other).Build());
+        IsRefused(() => config.EdgeService.ContextChange("userkey=orm"));
+        IsRefused(() => config.EdgeService.ContextChange(""));
+        await Task.Delay(20);
+        Assert.That((Server.Requests.Length, config.Repository["pastry"].StringValue), Is.EqualTo((before, held)));
+      }
+
+      config.EdgeService.Close();
+      await OthersAreRefused("plan=uni,userkey=ling");
+
+      if (setToNull) config.EdgeService = null;
+      else if (mode == ConnectionMode.PassivePolling) config.UseActivePolling(TimeSpan.FromMinutes(1));
+      else config.UsePassivePolling(TimeSpan.FromMinutes(1));
+      foreach (var other in new[] {"orm", null}) IsRefused(() => As(Other(), other).Build());
+      Assert.That(Server.Requests.Length, Is.EqualTo(1), "it has not been started again");
+
+      await context.Attr("plan", "fwend").Build();
+      Assert.That(context["pastry"].StringValue, Is.EqualTo("plan=fwend,userkey=ling"));
+      await OthersAreRefused("plan=fwend,userkey=ling");
+
+      await config.Close();
+      await OthersAreRefused("plan=fwend,userkey=ling");
+      await context.Attr("plan", "uni").Build();
+
+      var another = await Connect(mode).NewContext().UserKey("orm").Build();
+      Assert.That(another["pastry"].StringValue, Is.EqualTo("userkey=orm"));
+    }
+
+    // a provider cannot be started again, but its configuration can be given to another
+    [Test]
+    public async Task AnotherUserIsRefusedByTheNextProvider([Values] ConnectionMode mode, [Values("ling", "orm", null)] string initial,
+      [Values] bool restarts)
+    {
+      var config = Connect(mode);
+      var options = new FeatureHubProviderOptions {CloseConfigOnShutdown = false};
+      var provider = new FeatureHubProvider(config, options);
+      await provider.InitializeAsync(User("ling"));
+      Assert.That(await Read(provider, "ling"), Is.EqualTo("userkey=ling"));
+      await provider.ShutdownAsync();
+      if (restarts) config.EdgeService = null;
+
+      provider = new FeatureHubProvider(config, options);
+      await provider.InitializeAsync(User(initial));
+      Assert.That(await Read(provider, "orm"), Is.EqualTo("x InvalidContext"));
+      Assert.That(await Read(provider, null), Is.EqualTo("x InvalidContext"));
+      Assert.That(await Read(provider, "ling"), Is.EqualTo("userkey=ling"));
+      Assert.That(await Read(provider, "ling", "fwend"), Is.EqualTo("plan=fwend,userkey=ling"));
+      Assert.That(Server.Requests.Select(r => r.Header("x-featurehub")).Distinct(),
+        Is.EqualTo(new[] {"userkey=ling", "plan=fwend,userkey=ling"}));
+      await provider.ShutdownAsync();
+    }
+
+    [Test]
+    public async Task AClientEvaluatedKeyIsForAnyNumberOfUsersAfterARestart([Values] ConnectionMode mode)
+    {
+      var config = Connect(mode, ClientKey);
+      await config.Init();
+      async Task AllAreAccepted()
+      {
+        foreach (var user in new[] {"ling", "orm", null}) await As(config.NewContext(), user).Build();
+      }
+
+      await AllAreAccepted();
+      config.EdgeService.Close();
+      await AllAreAccepted();
+      config.EdgeService = null;
+      await AllAreAccepted();
+      await config.EdgeService.Poll();
+      await AllAreAccepted();
     }
 
     [Test]

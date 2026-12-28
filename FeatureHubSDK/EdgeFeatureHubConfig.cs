@@ -288,14 +288,28 @@ namespace FeatureHubSDK
       {
         _mode = mode;
         _interval = interval;
-        replaced = _edgeService;
-        _replacedContext = (replaced as PollingEdgeService)?.Context ?? _replacedContext;
-        _edgeService = null;
-        _edgeServiceGiven = false;
+        replaced = Replace();
       }
 
       replaced?.CloseForGood();
       return this;
+    }
+
+    /// <summary>
+    /// Has another connection made when it is next needed. Called with the lock, so that nothing the last one still
+    /// brings is used once there is another.
+    /// </summary>
+    /// <returns>the last one, to be closed without the lock. Null if there was none</returns>
+    private IEdgeService Replace()
+    {
+      var replaced = _edgeService;
+      _replacedContext = (replaced as PollingEdgeService)?.Context ?? _replacedContext;
+      _edgeService = null;
+      _edgeServiceGiven = false;
+
+      var replacement = EdgeServices.ReplacementOf(replaced);
+      if (replacement != null) (_repository as FeatureHubRepository)?.Replaced(replacement);
+      return replaced;
     }
 
     private IEdgeService CreateEdgeService(IFeatureRepositoryContext repository)
@@ -403,6 +417,7 @@ namespace FeatureHubSDK
 
     /// <summary>
     /// The connection, made when it is first needed. Every context shares it, and uses the new one if it is replaced.
+    /// Setting it to null closes it, and has another made.
     /// </summary>
     public IEdgeService EdgeService
     {
@@ -422,11 +437,22 @@ namespace FeatureHubSDK
       }
       set
       {
+        IEdgeService replaced = null;
         lock (_lock)
         {
-          _edgeService = value;
-          _edgeServiceGiven = value != null;
+          if (value == null)
+          {
+            replaced = Replace();
+          }
+          else
+          {
+            // which can be one that uses the last one, so that stays open
+            _edgeService = value;
+            _edgeServiceGiven = true;
+          }
         }
+
+        replaced?.CloseForGood();
       }
     }
 

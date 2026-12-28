@@ -91,6 +91,20 @@ namespace FeatureHubTest
       Received("GET", Server.Url + sent + "?apiKey=kwong%2Fling*orm&contextSha=0&sdk_version=2", Server.Url, null);
     }
 
+    // request-urls.path-escapes
+    [Test]
+    public async Task TheEscapesInTheHostsPathAreSentAsGiven()
+    {
+      var host = Server.Url + "/a%7eb%7E%2d";
+      EdgeFeatureHubConfig NewConfig() => Track(new EdgeFeatureHubConfig(host, ClientKey));
+      await NewConfig().UsePassivePolling(TimeSpan.FromMinutes(1)).Init();
+      Received("GET", host + "/features?apiKey=kwong%2Fling*orm&contextSha=0&sdk_version=2", Server.Url, null);
+      await NewConfig().UseStreaming().Init();
+      Received("GET", host + "/features/kwong/ling*orm?contextSha=0&sdk_version=2", Server.Url, null);
+      await new FeatureHubFeatureUpdater(NewConfig()).SetValue("pastry", "tofu");
+      Received("PUT", host + "/features/kwong/ling*orm/pastry", Server.Url, null);
+    }
+
     // what a URL cannot have is encoded, and the rest is left as it is
     [TestCase("/edge?shop=ร้าน %7e%e0", "/edge?shop=%E0%B8%A3%E0%B9%89%E0%B8%B2%E0%B8%99%20%7e%e0")]
     [TestCase("/edge?shop=%7e\u212A", "/edge?shop=%7e%E2%84%AA")]

@@ -714,7 +714,10 @@ namespace FeatureHubTest
     [TestCase("flagValues:\n  ling: *always-wonder\n", "AnchorNotFoundException")]
     [TestCase("flagValues:\n  always-wonder: 1\n  always-wonder: 2\n", "")]
     [TestCase("flagValues:\n  ling: \"always-wonder\n", "line")]
-    [TestCase("flagValues:\n  ling: @always-wonder\n", "line 2")]
+    [TestCase("flagValues:\n  chago: @always-wonder\n", "line 2")]
+    [TestCase("flagValues:\n  chago: !always-wonder 1\n", null)]
+    [TestCase("always-wonder", null)]
+    [TestCase("flagValues: always-wonder\n", null)]
     [TestCase("flagValues:\n  ling: !<always-wonder\n", "line 2")]
     public async Task WhatIsInAYamlFileThatCannotBeReadIsNotLogged(string yaml, string line)
     {
@@ -729,6 +732,7 @@ namespace FeatureHubTest
           return "" + interceptor;
         });
         Assert.That(logged.Where(l => l.Contains("wonder")), Is.Empty);
+        if (line == null) return; // the parser accepts it
         Assert.That(logged.Count(l => l.Contains("cannot be read") && l.Contains(line)), Is.EqualTo(2), string.Join("\n", logged));
         if (line.StartsWith("Anchor")) Assert.That(logged.Where(l => l.Contains("line")), Is.Empty, "it is not known");
       }

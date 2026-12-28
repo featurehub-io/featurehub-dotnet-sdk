@@ -65,6 +65,12 @@ namespace FeatureHubSDK
       else edge.Close();
     }
 
+    /// <summary>
+    /// Null for a connection of the application's own.
+    /// </summary>
+    internal static FeatureHubRepository.Replacement ReplacementOf(IEdgeService edge) =>
+      (edge as PollingEdgeService)?.Replacement ?? (edge as EventServiceListener)?.Replacement;
+
     private static void Failed(IEdgeService edge, Exception e) =>
       Log.Exception(edge, "featurehub: the features could not be refreshed", e);
   }
@@ -122,6 +128,7 @@ namespace FeatureHubSDK
     }
 
     internal TimeSpan ReadTimeout { get; }
+    internal FeatureHubRepository.Replacement Replacement { get; } = new FeatureHubRepository.Replacement();
 
     private static TaskCompletionSource<bool> NewSignal() =>
       new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -269,7 +276,8 @@ namespace FeatureHubSDK
         _header = header;
         _arrived = arrived;
         _cancel = cancel;
-        _receiver = new FeatureReceiver(owner._repository, owner._config.ServerEvaluation ? header : null, cancel);
+        _receiver = new FeatureReceiver(owner._repository, owner._config.ServerEvaluation ? header : null, cancel,
+          owner.Replacement);
         // until this context's features arrive we have none of its events, and an id would say that we do
         _missedAnEvent = owner._config.ServerEvaluation;
       }

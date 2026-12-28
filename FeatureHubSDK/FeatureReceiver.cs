@@ -30,12 +30,14 @@ namespace FeatureHubSDK
     private readonly FeatureHubRepository.Sender _from;
 
     /// <param name="header">null if the context is not sent, so that everything is used</param>
-    /// <param name="replaced">cancelled once what it receives is no longer wanted, though the context is the same</param>
-    internal FeatureReceiver(IFeatureRepositoryContext repository, string header, CancellationToken replaced = default)
+    /// <param name="unwanted">cancelled once what it receives is no longer wanted, though the context is the same</param>
+    /// <param name="replacement">whether another connection has replaced the one it is for</param>
+    internal FeatureReceiver(IFeatureRepositoryContext repository, string header, CancellationToken unwanted = default,
+      FeatureHubRepository.Replacement replacement = null)
     {
       _repository = repository;
       _own = repository as FeatureHubRepository;
-      _from = new FeatureHubRepository.Sender(header == null ? null : _own?.ContextFor(header), replaced);
+      _from = new FeatureHubRepository.Sender(header == null ? null : _own?.ContextFor(header), unwanted, replacement);
     }
 
     /// <summary>
@@ -44,7 +46,7 @@ namespace FeatureHubSDK
     public bool UpdateFeatures(IEnumerable<FeatureState> features)
     {
       if (_own != null) return _own.UpdateFeatures(features, FeatureSources.Edge, _from);
-      if (_from.Replaced.IsCancellationRequested) return false;
+      if (_from.IsUnwanted) return false;
       _repository.UpdateFeatures(features);
       return true;
     }
@@ -69,7 +71,7 @@ namespace FeatureHubSDK
     public bool Notify(SSEResultState state, string data)
     {
       if (_own != null) return _own.Notify(state, data, _from);
-      if (_from.Replaced.IsCancellationRequested) return false;
+      if (_from.IsUnwanted) return false;
       _repository.Notify(state, data);
       return true;
     }
@@ -83,7 +85,7 @@ namespace FeatureHubSDK
     internal bool MarkEnvironmentStale(Action stopping)
     {
       if (_own != null) return _own.MarkEnvironmentStale(_from, stopping);
-      if (_from.Replaced.IsCancellationRequested) return false;
+      if (_from.IsUnwanted) return false;
       stopping?.Invoke();
       return true;
     }
@@ -92,7 +94,7 @@ namespace FeatureHubSDK
     internal bool Fail(Action stopping)
     {
       if (_own != null) return _own.Fail(_from, stopping);
-      if (_from.Replaced.IsCancellationRequested) return false;
+      if (_from.IsUnwanted) return false;
       stopping?.Invoke();
       _repository.Notify(SSEResultState.Failure, null);
       return true;

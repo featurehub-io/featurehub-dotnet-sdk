@@ -1210,6 +1210,21 @@ namespace FeatureHubTest
       await store.Close();
     }
 
+    // store-first-write-given-up, which is for a full set only
+    [Test]
+    public async Task StoredFeaturesAreLoadedThoughASingleFeaturesFirstWriteIsGivenUp([Values] bool isCache)
+    {
+      _server.Set(Json("ling:1 tofu:1"));
+      var store = await StartsOutOfReach(isCache, () => _repository.UpdateFeature(Features("ling:2")[0]));
+      store.BeforeWrite = () => throw new InvalidOperationException("always wonder");
+      store.Refresh();
+      await ServerTest.Eventually(() => Held == "ling:2 tofu:1", "loaded");
+      await Refreshed(store);
+      Assert.That(Held, Is.EqualTo("ling:2 tofu:1"));
+      Assert.That(Stored, Is.EqualTo("ling:1 tofu:1"));
+      await store.Close();
+    }
+
     [Test]
     public async Task AFirstWriteThatIsTooLargeIsNotOwed([Values] bool isCache)
     {

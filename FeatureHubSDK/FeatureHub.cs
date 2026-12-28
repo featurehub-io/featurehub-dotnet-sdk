@@ -679,6 +679,22 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
+    /// Whether another connection has replaced this one.
+    /// </summary>
+    internal sealed class Replacement
+    {
+      public volatile bool Made;
+    }
+
+    /// <summary>
+    /// From now on nothing its connection brings is used. It waits for what is being used already.
+    /// </summary>
+    internal void Replaced(Replacement replacement)
+    {
+      lock (_lock) replacement.Made = true;
+    }
+
+    /// <summary>
     /// A request or stream of a connection.
     /// </summary>
     internal sealed class Sender
@@ -689,14 +705,18 @@ namespace FeatureHubSDK
       public readonly ContextOf Context;
 
       /// <summary>
-      /// Cancelled once nothing it brings is wanted, as its connection has been replaced or closed.
+      /// Is nothing it brings wanted, as its connection has been replaced or closed?
       /// </summary>
-      public readonly CancellationToken Replaced;
+      public bool IsUnwanted => _unwanted.IsCancellationRequested || _replacement?.Made == true;
 
-      public Sender(ContextOf context, CancellationToken replaced)
+      private readonly CancellationToken _unwanted;
+      private readonly Replacement _replacement;
+
+      public Sender(ContextOf context, CancellationToken unwanted, Replacement replacement)
       {
         Context = context;
-        Replaced = replaced;
+        _unwanted = unwanted;
+        _replacement = replacement;
       }
     }
 
@@ -732,7 +752,7 @@ namespace FeatureHubSDK
     /// As IsCurrent, for what does not bring features, so does not decide whose they are.
     /// </summary>
     private bool IsNotSuperseded(Sender from) => from == null ||
-      !from.Replaced.IsCancellationRequested && (from.Context == null || _context == from.Context);
+      !from.IsUnwanted && (from.Context == null || _context == from.Context);
 
     private sealed class Incoming
     {
