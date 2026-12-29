@@ -59,7 +59,7 @@ if (await client.GetBooleanValueAsync("new-checkout", false, context)) {
 - If the features do not arrive while initialising, you can initialise the same provider again. With a server-evaluated key
   that is for the same user: once the provider knows who that is, from its context or the first evaluation, initialising it
   with no targeting key, or another one, fails and makes no request. Once it is running, initialising it with no targeting key
-  changes nothing.
+  changes nothing, and nor does doing so with the same user's changed attributes: the next evaluation fetches their features.
 - With a server-evaluated key, a configuration you have already built a context with is for that user. The provider then starts
   with that context if you give it no targeting key, and fails to initialise with another user's.
 
@@ -478,8 +478,9 @@ So a full diagnostic, as we have in our ASP.NET example looks like this:
 
 You can connect it to the logger of your choice.
 
-The SDK keeps API keys, the user's context, passwords and URLs with any of these out of what it logs. It cannot do so for a library
-that you give a logger of your own:
+The SDK keeps API keys, the user's context, passwords and URLs with any of these out of what it logs. It cannot do so for a client
+that you give it. What that logs, and what an error's stack trace or a trace can reach through it, is your application's
+responsibility:
 
 - `HttpClient`: one from `IHttpClientFactory` logs the URL of each request, and tracing (OpenTelemetry's, say) records it.
   FeatureHub's URLs have the API key in them, in the path when streaming and in the query when polling. Filter these out, or

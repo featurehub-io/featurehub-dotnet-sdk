@@ -247,6 +247,45 @@ namespace FeatureHubTest
       if (provider) await openFeature.ShutdownAsync();
     }
 
+    // replaced-connection-carries-on: the features held are the last plan's
+    [Test]
+    public async Task ItIsStaleIfTheNewConnectionCannotGetAPlanChangedMeanwhile([Values] bool provider, [Values] bool setToNull,
+      [Values] ConnectionMode to)
+    {
+      Server.Handler = r => r.Answer(200, Environment(Feature("pastry", "\"tofu\"")));
+      var config = Config(ServerKey).UsePassivePolling(TimeSpan.FromMinutes(1));
+      OpenFeature.Model.EvaluationContext On(string plan) =>
+        OpenFeature.Model.EvaluationContext.Builder().SetTargetingKey("ling").Set("plan", plan).Build();
+      var context = await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+      var openFeature = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = Ms(200)});
+      if (provider) await openFeature.InitializeAsync(On("free"));
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.Ready));
+
+      Server.Handler = r => r.Answer(503);
+      config.EdgeService.Close();
+      if (!provider) await context.Attr("plan", "paid").Build();
+      if (setToNull) config.EdgeService = null;
+      if (to == ConnectionMode.Streaming) config.UseStreaming();
+      else if (to == ConnectionMode.ActivePolling) config.UseActivePolling(TimeSpan.FromMinutes(1));
+      else config.UsePassivePolling(TimeSpan.FromMinutes(1));
+      var before = Server.Requests.Length;
+      if (provider)
+      {
+        var read = await openFeature.ResolveStringValueAsync("pastry", "x", On("paid"));
+        Assert.That((read.Value, read.ErrorType), Is.EqualTo(("x", OpenFeature.Constant.ErrorType.ProviderNotReady)));
+      }
+      else
+      {
+        _ = config.EdgeService.Poll();
+      }
+
+      await Eventually(() => Server.Requests.Length > before);
+      await Task.Delay(50);
+      Assert.That(Server.Requests[before].Header("x-featurehub"), Is.EqualTo("plan=paid,userkey=ling"));
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.Stale));
+      if (provider) await openFeature.ShutdownAsync();
+    }
+
     // replaced_connection.what_reconnects, as the README says
     [Test]
     public async Task ReadingAFlagConnectsAfterAReplacementButNotAfterAClose([Values] ConnectionMode mode,

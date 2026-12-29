@@ -11,7 +11,7 @@ await config.Init();
 
 You can give it an `IConnectionMultiplexer` you already have instead. The store then leaves it open when it is closed.
 If you gave that connection a logger, it can write your server's address and error messages there, which can repeat a command, its
-keys or a password.
+keys or a password. Keeping those out of your logs is your application's responsibility.
 
 It needs one client-evaluated API key (one with a `*` in it): the features for one user's context cannot be shared.
 Redis Cluster is not supported.

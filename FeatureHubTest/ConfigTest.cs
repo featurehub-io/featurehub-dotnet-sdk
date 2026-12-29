@@ -342,7 +342,7 @@ namespace FeatureHubTest
     // urls-in-logs
     [Test]
     public async Task NothingLoggedHasAUrlsSecrets([Values("stream", "poll", "snapshot", "update")] string what,
-      [Values("works", "rejected", "unreachable", "tells", "refused", "malformed", "repeats", "array", "object",
+      [Values("works", "rejected", "unreachable", "tells", "refused", "malformed", "malformed host", "malformed address", "repeats", "array", "object",
         "type", "version", "id", "key", "value", "l", "key no id", "key no version", "key no type", "key no value", "key no l")] string how)
     {
       var fields = new[] {"type", "version", "id", "key", "value", "l"};
@@ -379,7 +379,8 @@ namespace FeatureHubTest
         }
       };
       var host = (how == "unreachable" ? "http://127.0.0.1:1" : how == "refused" ? "gopher://127.0.0.1:1"
-          : how == "malformed" ? "http://127.0.0.1:port" : Server.Url)
+          : how == "malformed" ? "http://127.0.0.1:port" : how == "malformed host" ? "http://omu&co ltd"
+          : how == "malformed address" ? "http://[::1" : Server.Url)
         .Replace("://", "://sirilak:charsiu@") + "/edge?token=keepsilent";
       var options = new ConnectionOptions
       {

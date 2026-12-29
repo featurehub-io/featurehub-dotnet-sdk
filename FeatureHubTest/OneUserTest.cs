@@ -305,6 +305,68 @@ namespace FeatureHubTest
       await provider.ShutdownAsync();
     }
 
+    // already-running: a needless poll is only seen once the interval has passed
+    [Test]
+    public async Task ARunningProvidersOwnUserCanInitialiseItAgain([Values] ConnectionMode mode, [Values] bool late,
+      [Values("", "closed", "replaced", "stale", "changed plan")] string since, [Values] bool clientEvaluated)
+    {
+      var interval = TimeSpan.FromMilliseconds(200);
+      var config = Connect(mode, clientEvaluated ? ClientKey : ServerKey);
+      if (mode == ConnectionMode.PassivePolling) config.UsePassivePolling(interval);
+      var answer = Server.Handler;
+      var up = new TaskCompletionSource<bool>();
+      if (!late) up.SetResult(true);
+      Server.Handler = async r =>
+      {
+        await up.Task;
+        await answer(r);
+      };
+      var options = new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(late ? 100 : 5000)};
+      var provider = new FeatureHubProvider(config, options);
+      if (late)
+      {
+        Assert.ThrowsAsync<OpenFeature.Error.GeneralException>(() => provider.InitializeAsync(User("ling", "free")));
+        options.WaitForReady = TimeSpan.FromSeconds(5);
+        up.SetResult(true);
+        await Eventually(() => config.Readyness == Readyness.Ready);
+        await Task.Delay(50); // for the provider to have seen it
+      }
+      else
+      {
+        await provider.InitializeAsync(User("ling", "free"));
+      }
+
+      if (since == "closed") config.EdgeService.Close();
+      if (since == "replaced") config.EdgeService = null;
+      if (since == "stale") ((FeatureHubRepository) config.Repository).MarkEnvironmentStale();
+      if (since == "changed plan")
+      {
+        Server.Handler = r => r.Answer(503);
+        options.WaitForReady = TimeSpan.FromMilliseconds(100);
+        await Read(provider, "ling", "uni");
+        options.WaitForReady = TimeSpan.FromSeconds(5);
+        Server.Handler = answer;
+        if (mode == ConnectionMode.Streaming) config.EdgeService.Close(); // or it reconnects by itself
+      }
+
+      await Task.Delay(interval + TimeSpan.FromMilliseconds(50));
+      var before = Server.Requests.Length;
+      await provider.InitializeAsync(User(null));
+      await provider.InitializeAsync(User("ling", "free"));
+      await provider.InitializeAsync(User("ling", "paid"));
+      if (!clientEvaluated) IsRefused(provider, "orm");
+      await Task.Delay(50);
+      Assert.That(Server.Requests.Length, Is.EqualTo(before));
+
+      if (since == "" && !clientEvaluated)
+      {
+        Assert.That(await Read(provider, "ling", "paid"), Is.EqualTo("plan=paid,userkey=ling"));
+        Assert.That(Server.Requests.Length, Is.EqualTo(before + 1), "the read asked for it");
+      }
+
+      await provider.ShutdownAsync();
+    }
+
     // another-user-after-restart
     [Test]
     public async Task AnotherUserIsRefusedAfterARestart([Values] ConnectionMode mode, [Values] bool setToNull, [Values] bool newContext)

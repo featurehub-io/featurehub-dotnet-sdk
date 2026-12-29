@@ -55,6 +55,7 @@ namespace FeatureHubSDK
     private Task _initialised;
     private bool _refused; // its first context was another user's, so it has yet to be initialised
     private volatile bool _started;
+    private volatile bool _becameReady; // after its initialisation had failed. From then on it is running
     private IDisposable _connectionEvents;
     private int _stale;
 
@@ -84,22 +85,26 @@ namespace FeatureHubSDK
           return _initialised = Initialise(context, cancellationToken);
         }
 
+        var failed = _initialised.IsFaulted || _initialised.IsCanceled;
+        if (failed && _started && _repository.Readyness == Readyness.Ready) _becameReady = true;
+        var running = !failed || _becameReady; // or about to be
+
         EvaluationAttributes attributes = null;
         if (_config.ServerEvaluation)
         {
           attributes = InitialAttributes(context) ?? EvaluationAttributes.Empty;
-          var failed = _initialised.IsFaulted || _initialised.IsCanceled;
-          if ((!failed || _started && _repository.Readyness == Readyness.Ready) && !OneUser.IsIn(attributes.Header))
+          // one that is running, and is registered for another domain, say, stays its own user's
+          if (!(running && !OneUser.IsIn(attributes.Header)) && _config.User.Refuses(attributes.Header))
           {
-            // it is running, or about to: registered for another domain, say. It stays its own user's
-            return failed ? Task.CompletedTask : _initialised;
+            return Task.FromException(Refusal(new AnotherUserException()));
           }
-
-          if (_config.User.Refuses(attributes.Header)) return Task.FromException(Refusal(new AnotherUserException()));
         }
 
-        // one that has not finished, has succeeded or never can is not started again
-        if (!_initialised.IsFaulted && !_initialised.IsCanceled || !_started || _repository.Readyness == Readyness.Failed)
+        // the next flag used asks for the features of a context that differs
+        if (running) return failed ? Task.CompletedTask : _initialised;
+
+        // one that never can is not started again
+        if (!_started || _repository.Readyness == Readyness.Failed)
         {
           return _initialised;
         }
@@ -313,6 +318,7 @@ namespace FeatureHubSDK
         return;
       }
 
+      _becameReady = true;
       Emit(ProviderEventTypes.ProviderReady, "FeatureHub has become ready");
       FollowEvents();
     });
