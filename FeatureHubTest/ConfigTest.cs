@@ -508,7 +508,7 @@ namespace FeatureHubTest
     }
 
     /// <summary>
-    /// Everything that is logged meanwhile, and what the action returns.
+    /// Everything that is logged meanwhile, what the action returns, and what libraries write themselves.
     /// </summary>
     private static async Task<List<string>> Logged(Func<ConcurrentQueue<string>, Task<string>> action)
     {
@@ -521,12 +521,22 @@ namespace FeatureHubTest
       FeatureLogging.WarnLogger += log;
       FeatureLogging.ErrorLogger += log;
       FeatureLogging.ExceptionLogger += logException;
+      var (output, error) = (Console.Out, Console.Error);
+      var written = System.IO.TextWriter.Synchronized(new System.IO.StringWriter());
+      var listener = new System.Diagnostics.TextWriterTraceListener(written);
+      Console.SetOut(written);
+      Console.SetError(written);
+      System.Diagnostics.Trace.Listeners.Add(listener);
       try
       {
         logged.Enqueue(await action(logged));
       }
       finally
       {
+        System.Diagnostics.Trace.Listeners.Remove(listener);
+        Console.SetOut(output);
+        Console.SetError(error);
+        logged.Enqueue(written.ToString());
         FeatureLogging.TraceLogger -= log;
         FeatureLogging.DebugLogger -= log;
         FeatureLogging.InfoLogger -= log;
@@ -718,6 +728,7 @@ namespace FeatureHubTest
     [TestCase("flagValues:\n  chago: !always-wonder 1\n", null)]
     [TestCase("always-wonder", null)]
     [TestCase("flagValues: always-wonder\n", null)]
+    [TestCase("%always-wonder 1\n---\nflagValues:\n  ling: 1\n", null)]
     [TestCase("flagValues:\n  ling: !<always-wonder\n", "line 2")]
     public async Task WhatIsInAYamlFileThatCannotBeReadIsNotLogged(string yaml, string line)
     {

@@ -189,7 +189,7 @@ namespace FeatureHubTest
     // replaced-connection-carries-on
     [Test]
     public async Task ContextsAndProvidersCarryOnWithTheNewConnection([Values("read", "change", "change between", "read, with a client-evaluated key")] string then,
-      [Values] bool provider, [Values] bool setToNull)
+      [Values] bool provider, [Values] bool setToNull, [Values] bool closed)
     {
       var key = then.EndsWith("client-evaluated key") ? ClientKey : ServerKey;
       Server.Handler = r => r.Answer(200, Environment(Feature("pastry", $"\"{r.Number} {r.Header("x-featurehub")}\"")));
@@ -216,7 +216,7 @@ namespace FeatureHubTest
       string Answer(int number, string plan) => $"{number} {(key == ServerKey ? $"plan={plan},userkey=ling" : "")}";
       Assert.That(await Read("free"), Is.EqualTo(Answer(1, "free")));
 
-      config.EdgeService.Close();
+      if (closed) config.EdgeService.Close();
       if (setToNull) config.EdgeService = null;
       else config.UsePassivePolling(interval);
       var now = then == "change between" ? "paid" : "free";
@@ -245,6 +245,112 @@ namespace FeatureHubTest
       }
 
       if (provider) await openFeature.ShutdownAsync();
+    }
+
+    // replaced_connection.what_reconnects, as the README says
+    [Test]
+    public async Task ReadingAFlagConnectsAfterAReplacementButNotAfterAClose([Values] ConnectionMode mode,
+      [Values(ClientKey, ServerKey)] string key, [Values] bool provider)
+    {
+      Server.Handler = async r =>
+      {
+        if (r.Header("Accept") != "text/event-stream")
+        {
+          await r.Answer(200, Environment(Feature()));
+          return;
+        }
+
+        await r.OpenStream();
+        await r.Event("features", $"[{Feature()}]");
+        await r.Hold();
+      };
+      var config = Config(key);
+      if (mode == ConnectionMode.Streaming) config.UseStreaming();
+      else if (mode == ConnectionMode.ActivePolling) config.UseActivePolling(Ms(50));
+      else config.UsePassivePolling(Ms(50));
+      var user = OpenFeature.Model.EvaluationContext.Builder().SetTargetingKey("ling").Build();
+      var openFeature = new FeatureHubProvider(config);
+      IClientContext context = null;
+      if (provider)
+      {
+        await openFeature.InitializeAsync(user);
+      }
+      else
+      {
+        if (key == ClientKey) await config.Init();
+        context = await config.NewContext().UserKey("ling").Build();
+      }
+
+      async Task Read() => Assert.That(provider
+        ? (await openFeature.ResolveStringValueAsync("pastry", "x", user)).Value
+        : context["pastry"].StringValue, Is.EqualTo("tofu"));
+
+      config.EdgeService.Close();
+      await Task.Delay(100);
+      var before = Server.Requests.Length;
+      await Read();
+      await Task.Delay(100);
+      Assert.That(Server.Requests.Length, Is.EqualTo(before), "it stays closed");
+
+      config.EdgeService = null;
+      await Task.Delay(100);
+      Assert.That(Server.Requests.Length, Is.EqualTo(before), "nothing has needed it");
+      await Read();
+      await Eventually(() => Server.Requests.Length > before, "a read connects");
+
+      if (provider) await openFeature.ShutdownAsync();
+      await config.Close();
+    }
+
+    // early-context-features: changing the context and marking it as Stale are one step, so no read comes between them
+    [Test]
+    public async Task ReadsDuringAChangeDoNotAskTwice([Values] bool replaced)
+    {
+      Server.Handler = r => r.Answer(200, Environment(Feature("pastry", $"\"{r.Header("x-featurehub")}\"")));
+      var config = Config(ServerKey).UsePassivePolling(TimeSpan.FromMinutes(1));
+      var context = await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+      using var stop = new CancellationTokenSource();
+      var reading = Enumerable.Range(0, 4).Select(reader => Task.Run(() =>
+      {
+        while (!stop.IsCancellationRequested) _ = context["pastry"].StringValue;
+      })).ToArray();
+      for (var i = 0; i < 100; i++)
+      {
+        if (replaced)
+        {
+          // so that a read is what makes the first request
+          config.EdgeService = null;
+        }
+
+        await context.Attr("plan", "paid" + i).Build().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo($"plan=paid{i},userkey=ling"));
+        Assert.That(config.Readyness, Is.EqualTo(Readyness.Ready));
+      }
+
+      stop.Cancel();
+      await Task.WhenAll(reading);
+      for (var i = 0; i < 100; i++)
+      {
+        Assert.That(Server.Requests.Count(r => r.Header("x-featurehub") == $"plan=paid{i},userkey=ling"),
+          Is.EqualTo(1), "" + i);
+      }
+    }
+
+    // the same, made to happen: a read asks a new connection, and is answered, before the change reaches it
+    [Test]
+    public async Task AnAnswerBeforeTheChangeReachesTheConnectionCounts()
+    {
+      Server.Handler = r => r.Answer(200, Environment(Feature("pastry", $"\"{r.Header("x-featurehub")}\"")));
+      var config = Config(ServerKey).UsePassivePolling(TimeSpan.FromMinutes(1));
+      var context = await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+      config.EdgeService = null;
+      ((FeatureHubRepository) config.Repository).ContextChanging("plan=paid,userkey=ling");
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.Stale), "one step");
+      _ = context["pastry"].StringValue;
+      await Eventually(() => config.Readyness == Readyness.Ready);
+      await context.Attr("plan", "paid").Build().WaitAsync(TimeSpan.FromSeconds(5));
+      Assert.That((context["pastry"].StringValue, config.Readyness), Is.EqualTo(("plan=paid,userkey=ling", Readyness.Ready)));
+      Assert.That(Server.Requests.Length, Is.EqualTo(2));
     }
 
     // replaced-connection, where the application closes it and has the configuration make another

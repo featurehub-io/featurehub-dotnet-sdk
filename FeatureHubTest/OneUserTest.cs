@@ -272,6 +272,117 @@ namespace FeatureHubTest
       await provider.ShutdownAsync();
     }
 
+    private static void IsRefused(FeatureHubProvider provider, string user)
+    {
+      var refused = Assert.CatchAsync<OpenFeature.Error.FeatureProviderException>(() => provider.InitializeAsync(User(user)));
+      Assert.That(refused.ErrorType, Is.EqualTo(ErrorType.InvalidContext));
+      Assert.That(refused.Message, Does.Contain("create a new one").And.Not.Contain("ling").And.Not.Contain("orm"));
+    }
+
+    // one_user_enforced.afterwards.no_user_key, where the features never came
+    [Test]
+    public async Task InitialisingAgainIsForTheSameUser([Values] ConnectionMode mode, [Values("ling", null)] string initial,
+      [Values] bool resolved)
+    {
+      var config = Connect(mode);
+      var answer = Server.Handler;
+      Server.Handler = r => r.Hold();
+      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(200)});
+      Assert.ThrowsAsync<OpenFeature.Error.GeneralException>(() => provider.InitializeAsync(User(initial)));
+      if (resolved) Assert.That(await Read(provider, "ling"), Is.EqualTo("x ProviderNotReady"));
+      Server.Handler = answer;
+
+      var known = initial != null || resolved;
+      if (known)
+      {
+        await Task.Delay(20);
+        var before = Server.Requests.Length;
+        foreach (var other in new[] {null, "", "orm"}) IsRefused(provider, other);
+        await Task.Delay(20);
+        Assert.That(Server.Requests.Length, Is.EqualTo(before));
+      }
+
+      await provider.InitializeAsync(User("ling", "uni"));
+      Assert.That(await Read(provider, "ling", "uni"), Is.EqualTo("plan=uni,userkey=ling"));
+      Assert.That(await Read(provider, "orm"), Is.EqualTo("x InvalidContext"));
+      await provider.ShutdownAsync();
+    }
+
+    [Test]
+    public async Task InitialisingAgainWithNoUserKeyIsNobodysYet([Values] ConnectionMode mode)
+    {
+      var config = Connect(mode);
+      var answer = Server.Handler;
+      var up = new TaskCompletionSource<bool>();
+      Server.Handler = async r =>
+      {
+        await up.Task;
+        await answer(r);
+      };
+      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(200)});
+      Assert.ThrowsAsync<OpenFeature.Error.GeneralException>(() => provider.InitializeAsync(User(null)));
+      up.SetResult(true);
+      await provider.InitializeAsync(User(null));
+      Assert.That(await Read(provider, "ling"), Is.EqualTo("userkey=ling"));
+      Assert.That(await Read(provider, "orm"), Is.EqualTo("x InvalidContext"));
+      Assert.That(Server.Requests.Length, Is.EqualTo(2));
+      await provider.ShutdownAsync();
+    }
+
+    // it asks at once, though the interval has not passed, or there would be no more requests
+    [Test]
+    public async Task InitialisingAgainAsksAgainAfterAFailedRequest([Values(0, 60)] int interval, [Values] bool samePlan)
+    {
+      var config = Connect(ConnectionMode.PassivePolling).UsePassivePolling(TimeSpan.FromSeconds(interval));
+      var answer = Server.Handler;
+      Server.Handler = r => r.Answer(503);
+      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(300)});
+      Assert.ThrowsAsync<OpenFeature.Error.GeneralException>(() => provider.InitializeAsync(User("ling", "uni")));
+      Server.Handler = answer;
+      var plan = samePlan ? "uni" : "fwend";
+      await provider.InitializeAsync(User("ling", plan));
+      Assert.That(await Read(provider, "ling", plan), Is.EqualTo($"plan={plan},userkey=ling"));
+      Assert.That(Server.Requests.Length, Is.EqualTo(2));
+      await provider.ShutdownAsync();
+    }
+
+    [Test]
+    public async Task InitialisingAgainAfterItsConnectionWasClosedIsForTheSameUser([Values] ConnectionMode mode, [Values] bool setToNull)
+    {
+      var config = Connect(mode);
+      var provider = new FeatureHubProvider(config);
+      await provider.InitializeAsync(User(null));
+      Assert.That(await Read(provider, "ling"), Is.EqualTo("userkey=ling"));
+      config.EdgeService.Close();
+      if (setToNull) config.EdgeService = null;
+      foreach (var other in new[] {null, "", "orm"}) IsRefused(provider, other);
+      await Task.Delay(20);
+      Assert.That(Server.Requests.Length, Is.EqualTo(2));
+      await provider.InitializeAsync(User("ling"));
+      Assert.That(await Read(provider, "ling"), Is.EqualTo("userkey=ling"));
+      await provider.ShutdownAsync();
+    }
+
+    [Test]
+    public async Task InitialisingAgainWithAClientEvaluatedKeyIsForAnyone([Values] ConnectionMode mode)
+    {
+      var config = Connect(mode, ClientKey);
+      var answer = Server.Handler;
+      var up = new TaskCompletionSource<bool>();
+      Server.Handler = async r =>
+      {
+        await up.Task;
+        await answer(r);
+      };
+      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(200)});
+      Assert.ThrowsAsync<OpenFeature.Error.GeneralException>(() => provider.InitializeAsync(User("ling")));
+      up.SetResult(true);
+      foreach (var user in new[] {"orm", null, "ling"}) await provider.InitializeAsync(User(user));
+      Assert.That(await Read(provider, "orm"), Is.EqualTo(""));
+      Assert.That(Server.Requests.Length, Is.EqualTo(1));
+      await provider.ShutdownAsync();
+    }
+
     [Test]
     public async Task AClientEvaluatedKeyIsForAnyNumberOfUsersAfterARestart([Values] ConnectionMode mode)
     {

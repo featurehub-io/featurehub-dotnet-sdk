@@ -61,6 +61,14 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
+    /// Is this context another user's than ours? If there is no user yet it is not, and it does not become ours.
+    /// </summary>
+    public bool Refuses(string header)
+    {
+      lock (_lock) return _known && Of(header) != _user;
+    }
+
+    /// <summary>
     /// A provider is starting with this context. If it has no user key then it is not anyone's: the first flag used
     /// says who the user is.
     /// </summary>

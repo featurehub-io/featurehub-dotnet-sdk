@@ -56,6 +56,9 @@ if (await client.GetBooleanValueAsync("new-checkout", false, context)) {
  arrive later than that, the provider becomes ready then. With passive polling, it is using a flag that asks for them again.
 - Shutting the provider down closes the config. Set `CloseConfigOnShutdown = false` if you use the config elsewhere. A
   provider that has been shut down cannot be used again: create a new one.
+- If the features do not arrive while initialising, you can initialise the same provider again. With a server-evaluated key
+  that is for the same user: once the provider knows who that is, from its context or the first evaluation, initialising it
+  with no targeting key, or another one, fails and makes no request.
 
 There is an example ASP.NET server in the [`ToDoWebApiOpenFeature`](https://github.com/featurehub-io/featurehub-dotnet-sdk/tree/master/ToDoWebApiOpenFeature) folder.
 
@@ -130,6 +133,15 @@ An application can find out that it will get no more updates:
 ```c#
 config.AddConnectionEventListener(e => Console.WriteLine(e)); // ConnectionFailed or EnvironmentStale
 ```
+
+You can change how a configuration connects at any time, by calling one of the `Use` methods again. Setting `config.EdgeService = null`
+also replaces the connection, with a new one of the same kind. Either closes the old connection. The new one is made, and connects,
+when it is next needed: when you read a feature through a context or evaluate a flag through the OpenFeature provider, when you
+call `config.Init()`, or, with a server-evaluated key, when you `Build()` a context.
+
+`config.EdgeService.Close()` only closes the connection. Reading features does not connect again: you keep the values you have until
+you replace the connection in one of those ways. With a server-evaluated key and polling, a context whose attributes change
+still makes one request for its features. After `config.Close()` nothing connects again.
 
 ### Environment variables
 

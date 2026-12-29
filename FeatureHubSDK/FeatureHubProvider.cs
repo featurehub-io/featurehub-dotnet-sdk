@@ -77,8 +77,57 @@ namespace FeatureHubSDK
           return Task.FromException(new ProviderFatalException(HasBeenShutDown));
         }
 
-        return _initialised ?? (_initialised = Initialise(context, cancellationToken));
+        if (_initialised == null) return _initialised = Initialise(context, cancellationToken);
+
+        EvaluationAttributes attributes = null;
+        if (_config.ServerEvaluation)
+        {
+          attributes = InitialAttributes(context);
+          if (attributes != null && _config.User.Refuses(attributes.Header)) return Refused(new AnotherUserException());
+        }
+
+        // one that has not finished, has succeeded or never can is not started again
+        if (!_initialised.IsFaulted && !_initialised.IsCanceled || !_started || _repository.Readyness == Readyness.Failed)
+        {
+          return _initialised;
+        }
+
+        return _initialised = InitialiseAgain(attributes, cancellationToken);
       }
+    }
+
+    private static Task Refused(AnotherUserException e) =>
+      Task.FromException(new OpenFeature.Error.InvalidContextException(e.Message, e));
+
+    /// <summary>
+    /// The connection and the stores have carried on since the features did not arrive in time. So this changes the
+    /// context if it is another, or asks for its features again, and waits for as long as the first time.
+    /// </summary>
+    private async Task InitialiseAgain(EvaluationAttributes attributes, CancellationToken cancel)
+    {
+      var edge = _config.EdgeService;
+      if (attributes == null)
+      {
+        _ = edge.PollSafely();
+      }
+      else
+      {
+        try
+        {
+          if (!_config.User.Start(attributes.Header)) throw new AnotherUserException();
+        }
+        catch (AnotherUserException e)
+        {
+          // a flag used meanwhile said who the user is
+          await Refused(e).ConfigureAwait(false);
+        }
+
+        ChangeContext(edge, attributes);
+      }
+
+      var settled = await WaitForFeatures(_repository.WaitUntilSettled, cancel).ConfigureAwait(false);
+      if (_repository.Readyness == Readyness.Failed) throw Rejected();
+      if (!settled) throw NotInTime();
     }
 
     private async Task Initialise(EvaluationContext context, CancellationToken cancel)
@@ -117,7 +166,7 @@ namespace FeatureHubSDK
       {
         _started = true;
         await _config.CloseStores().ConfigureAwait(false);
-        throw new ProviderFatalException("FeatureHub rejected the connection. Is the API key correct?");
+        throw Rejected();
       }
 
       if (settled)
@@ -129,10 +178,15 @@ namespace FeatureHubSDK
       }
 
       CarryOn();
-      throw new GeneralException(OnlyRequest?.IsCompleted == true
-        ? "FeatureHub's features did not arrive: the request failed, and with a polling interval of 0 there is only one"
-        : $"FeatureHub did not become ready within {_options.WaitForReady.TotalSeconds} seconds");
+      throw NotInTime();
     }
+
+    private static Exception Rejected() =>
+      new ProviderFatalException("FeatureHub rejected the connection. Is the API key correct?");
+
+    private Exception NotInTime() => new GeneralException(OnlyRequest?.IsCompleted == true
+      ? "FeatureHub's features did not arrive: the request failed, and with a polling interval of 0 there is only one"
+      : $"FeatureHub did not become ready within {_options.WaitForReady.TotalSeconds} seconds");
 
     // so do the connection and the stores
     private void CarryOn()
@@ -191,16 +245,7 @@ namespace FeatureHubSDK
         return;
       }
 
-      var attributes = EvaluationAttributes.Empty;
-      try
-      {
-        attributes = Map(context);
-      }
-      catch (InvalidContextException e)
-      {
-        Log.Warn(this, $"featurehub: the initial context is not used: {e.Message}");
-      }
-
+      var attributes = InitialAttributes(context) ?? EvaluationAttributes.Empty;
       var used = false;
       try
       {
@@ -213,6 +258,20 @@ namespace FeatureHubSDK
 
       if (used) ChangeContext(edge, attributes);
       else Observe(edge.Poll()); // the application has already used the configuration
+    }
+
+    // null if FeatureHub cannot represent them
+    private EvaluationAttributes InitialAttributes(EvaluationContext context)
+    {
+      try
+      {
+        return Map(context);
+      }
+      catch (InvalidContextException e)
+      {
+        Log.Warn(this, $"featurehub: the initial context is not used: {e.Message}");
+        return null;
+      }
     }
 
     private void ChangeContext(IEdgeService edge, EvaluationAttributes context)
