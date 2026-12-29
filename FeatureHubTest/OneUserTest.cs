@@ -361,7 +361,8 @@ namespace FeatureHubTest
       if (since == "" && !clientEvaluated)
       {
         Assert.That(await Read(provider, "ling", "paid"), Is.EqualTo("plan=paid,userkey=ling"));
-        Assert.That(Server.Requests.Length, Is.EqualTo(before + 1), "the read asked for it");
+        await Task.Delay(50);
+        Assert.That(Server.Requests.Length, Is.EqualTo(before + 1), "the read asked for it, once");
       }
 
       await provider.ShutdownAsync();

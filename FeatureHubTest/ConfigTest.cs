@@ -342,7 +342,8 @@ namespace FeatureHubTest
     // urls-in-logs
     [Test]
     public async Task NothingLoggedHasAUrlsSecrets([Values("stream", "poll", "snapshot", "update")] string what,
-      [Values("works", "rejected", "unreachable", "tells", "refused", "malformed", "malformed host", "malformed address", "repeats", "array", "object",
+      [Values("works", "rejected", "unreachable", "tells", "refused", "malformed", "malformed host", "malformed address", "no scheme",
+        "no scheme, with a login", "no host name", "no host name, with a slash", "at sign in the password", "repeats", "array", "object",
         "type", "version", "id", "key", "value", "l", "key no id", "key no version", "key no type", "key no value", "key no l")] string how)
     {
       var fields = new[] {"type", "version", "id", "key", "value", "l"};
@@ -382,6 +383,15 @@ namespace FeatureHubTest
           : how == "malformed" ? "http://127.0.0.1:port" : how == "malformed host" ? "http://omu&co ltd"
           : how == "malformed address" ? "http://[::1" : Server.Url)
         .Replace("://", "://sirilak:charsiu@") + "/edge?token=keepsilent";
+      host = how switch
+      {
+        "no scheme" => "omu.invalid/edge?token=keepsilent",
+        "no scheme, with a login" => "sirilak:charsiu@omu.invalid/edge?token=keepsilent",
+        "no host name" => "http://sirilak:charsiu/edge?token=keepsilent", // it is read as the port
+        "no host name, with a slash" => "http://sirilak:1/charsiu@omu.invalid/edge?token=keepsilent",
+        "at sign in the password" => "http://sirilak:tofu@charsiu@omu.invalid/edge?token=keepsilent",
+        _ => host
+      };
       var options = new ConnectionOptions
       {
         ReconnectPolicy = Quickly(2), HttpClient = how == "tells" ? new HttpClient(new Tells()) : null

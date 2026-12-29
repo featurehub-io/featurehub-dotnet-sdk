@@ -29,9 +29,25 @@ namespace FeatureHubSDK
     private readonly List<string> _query;
 
     /// <summary>
-    /// For messages: without the user and password it may have, nor its query, which can hold a token.
+    /// For messages: only the server and port. The rest can hold a password or a token, and if it is not a URL we can
+    /// connect to then so can any of it.
     /// </summary>
-    public string ForMessages => Regex.Replace(Base, "://[^/]*@", "://");
+    public string ForMessages
+    {
+      get
+      {
+        try
+        {
+          var uri = new UriBuilder(Base).Uri;
+          if (uri.Scheme == "http" || uri.Scheme == "https") return uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped);
+        }
+        catch (UriFormatException)
+        {
+        }
+
+        return "FeatureHub, whose URL is not valid";
+      }
+    }
 
     public EdgeHost(string host)
     {
