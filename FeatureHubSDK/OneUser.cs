@@ -69,17 +69,23 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
+    /// Does this context have a user key?
+    /// </summary>
+    public static bool IsIn(string header) => Of(header) != null;
+
+    /// <summary>
     /// A provider is starting with this context. If it has no user key then it is not anyone's: the first flag used
     /// says who the user is.
     /// </summary>
-    /// <returns>false if it is not to be used, as we already have a user with a key</returns>
+    /// <returns>false if it is not to be used, as we already have a user, and it is empty or they have a key</returns>
     public bool Start(string header)
     {
       lock (_lock)
       {
         if (Of(header) == null)
         {
-          if (_known) return _user == null;
+          // an anonymous user can start with other attributes than those they had
+          if (_known) return _user == null && header != "" && header != UserKey;
           _notYetKnown = header;
           return true;
         }

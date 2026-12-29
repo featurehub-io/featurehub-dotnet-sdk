@@ -325,15 +325,12 @@ namespace FeatureHubTest
         await context.Attr("plan", "paid" + i).Build().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo($"plan=paid{i},userkey=ling"));
         Assert.That(config.Readyness, Is.EqualTo(Readyness.Ready));
+        // before it is replaced again, as the next connection's first request can be for this context too
+        Assert.That(Server.Requests.Count(r => r.Header("x-featurehub") == $"plan=paid{i},userkey=ling"), Is.EqualTo(1), "" + i);
       }
 
       stop.Cancel();
       await Task.WhenAll(reading);
-      for (var i = 0; i < 100; i++)
-      {
-        Assert.That(Server.Requests.Count(r => r.Header("x-featurehub") == $"plan=paid{i},userkey=ling"),
-          Is.EqualTo(1), "" + i);
-      }
     }
 
     // the same, made to happen: a read asks a new connection, and is answered, before the change reaches it

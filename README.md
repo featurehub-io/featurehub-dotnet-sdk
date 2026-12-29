@@ -58,7 +58,10 @@ if (await client.GetBooleanValueAsync("new-checkout", false, context)) {
   provider that has been shut down cannot be used again: create a new one.
 - If the features do not arrive while initialising, you can initialise the same provider again. With a server-evaluated key
   that is for the same user: once the provider knows who that is, from its context or the first evaluation, initialising it
-  with no targeting key, or another one, fails and makes no request.
+  with no targeting key, or another one, fails and makes no request. Once it is running, initialising it with no targeting key
+  changes nothing.
+- With a server-evaluated key, a configuration you have already built a context with is for that user. The provider then starts
+  with that context if you give it no targeting key, and fails to initialise with another user's.
 
 There is an example ASP.NET server in the [`ToDoWebApiOpenFeature`](https://github.com/featurehub-io/featurehub-dotnet-sdk/tree/master/ToDoWebApiOpenFeature) folder.
 
@@ -474,6 +477,15 @@ So a full diagnostic, as we have in our ASP.NET example looks like this:
 ```
 
 You can connect it to the logger of your choice.
+
+The SDK keeps API keys, the user's context, passwords and URLs with any of these out of what it logs. It cannot do so for a library
+that you give a logger of your own:
+
+- `HttpClient`: one from `IHttpClientFactory` logs the URL of each request, and tracing (OpenTelemetry's, say) records it.
+  FeatureHub's URLs have the API key in them, in the path when streaming and in the query when polling. Filter these out, or
+  turn logging off for the client you give the SDK.
+- Redis: a connection you make yourself and give to `RedisFeatureStore` can log your server's address and the server's own error
+  messages, which can repeat a command, its keys or a password.
 
 ## Changelog
 - 4.0.0 - see [upgrading](#upgrading-from-3x)

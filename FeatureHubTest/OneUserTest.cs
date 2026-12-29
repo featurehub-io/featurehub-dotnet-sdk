@@ -196,17 +196,112 @@ namespace FeatureHubTest
       await provider.ShutdownAsync();
     }
 
-    // an application can use its configuration before it gives it to the provider
+    // user-known-before-initialisation: an application can use its configuration before it gives it to the provider
     [Test]
-    public async Task AProviderStartsWithTheUserItsConfigurationHas([Values("orm", null)] string initial)
+    public async Task AProviderIsForTheUserItsConfigurationHas([Values] ConnectionMode mode, [Values("ling", null)] string known,
+      [Values(null, "", "fwend")] string initialPlan)
     {
-      var config = Connect(ConnectionMode.PassivePolling);
-      await config.NewContext().UserKey("ling").Build();
+      var config = Connect(mode);
+      await As(config.NewContext(), known).Attr("plan", "uni").Build();
       var provider = new FeatureHubProvider(config);
-      await provider.InitializeAsync(User(initial));
+      // OpenFeature's global context. Its attributes can be an anonymous user's own
+      await provider.InitializeAsync(User(initialPlan == "" ? "" : null, initialPlan == "" ? null : initialPlan));
+      var held = known == null ? "plan=uni" : "plan=uni,userkey=ling";
+      var changes = known == null && initialPlan == "fwend";
+      if (changes) Assert.That(await Read(provider, null, "fwend"), Is.EqualTo("plan=fwend"));
+      else Assert.That(await Read(provider, known, "uni"), Is.EqualTo(held));
       Assert.That(await Read(provider, "orm"), Is.EqualTo("x InvalidContext"));
-      Assert.That(await Read(provider, "ling"), Is.EqualTo("userkey=ling"));
+      if (known != null) Assert.That(await Read(provider, null), Is.EqualTo("x InvalidContext"));
+      Assert.That(Server.Requests.Select(r => r.Header("x-featurehub")), Is.EqualTo(changes ? new[] {held, "plan=fwend"} : new[] {held}));
+      await provider.ShutdownAsync();
+    }
+
+    [Test]
+    public async Task AProviderCannotStartAsAnotherUserThanItsConfigurations([Values] ConnectionMode mode, [Values("ling", null)] string known)
+    {
+      var config = Connect(mode);
+      await As(config.NewContext(), known).Attr("plan", "uni").Build();
+      var held = known == null ? "plan=uni" : "plan=uni,userkey=ling";
+      var provider = new FeatureHubProvider(config);
+      for (var i = 0; i < 2; i++)
+      {
+        IsRefused(provider, "orm");
+        await Task.Delay(20);
+        Assert.That(await Read(provider, "orm"), Is.EqualTo("x InvalidContext"));
+        Assert.That(await Read(provider, known, "uni"), Is.EqualTo(held), "it still serves its own user");
+        Assert.That((Server.Requests.Length, config.Readyness), Is.EqualTo((1, Readyness.Ready)));
+      }
+
+      await provider.InitializeAsync(User(known, "uni"));
+      Assert.That(await Read(provider, known, "uni"), Is.EqualTo(held));
       Assert.That(Server.Requests.Length, Is.EqualTo(1));
+      config.EdgeService.Close();
+      ((FeatureHubRepository) config.Repository).MarkEnvironmentStale();
+      using (var limit = new System.Threading.CancellationTokenSource(2000))
+      {
+        var told = (ProviderEventPayload) await provider.GetEventChannel().Reader.ReadAsync(limit.Token);
+        Assert.That(told.Type, Is.EqualTo(ProviderEventTypes.ProviderStale), "it has started as usual");
+      }
+
+      await provider.ShutdownAsync();
+    }
+
+    [Test]
+    public async Task FeaturesHeldAreNotTakenForAnInitialContextThatDiffers([Values] ConnectionMode mode)
+    {
+      var config = Connect(mode);
+      await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+      Server.Handler = r => r.Hold();
+      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(200)});
+      Assert.ThrowsAsync<OpenFeature.Error.GeneralException>(() => provider.InitializeAsync(User("ling", "paid")));
+      Assert.That(await Read(provider, "ling", "paid"), Is.EqualTo("x ProviderNotReady"));
+      Assert.That(config.Readyness, Is.Not.EqualTo(Readyness.Ready));
+      await provider.ShutdownAsync();
+    }
+
+    // already-running
+    [Test]
+    public async Task InitialisingARunningProviderChangesNothing([Values] ConnectionMode mode, [Values("ling", null)] string initial,
+      [Values] bool late)
+    {
+      var config = Connect(mode);
+      var answer = Server.Handler;
+      var up = new TaskCompletionSource<bool>();
+      if (!late) up.SetResult(true);
+      Server.Handler = async r =>
+      {
+        await up.Task;
+        await answer(r);
+      };
+      var options = new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(late ? 100 : 5000)};
+      var provider = new FeatureHubProvider(config, options);
+      if (late)
+      {
+        Assert.ThrowsAsync<OpenFeature.Error.GeneralException>(() => provider.InitializeAsync(User(initial)));
+        options.WaitForReady = TimeSpan.FromSeconds(5); // the next is meant to succeed
+        up.SetResult(true);
+        await Eventually(() => config.Readyness == Readyness.Ready);
+      }
+      else
+      {
+        await provider.InitializeAsync(User(initial));
+      }
+
+      var connection = config.EdgeService;
+      await provider.InitializeAsync(User(null));
+      await provider.InitializeAsync(User("", "fwend"));
+      if (initial != null) IsRefused(provider, "orm");
+      await Task.Delay(20);
+      Assert.That(Server.Requests.Length, Is.EqualTo(1));
+      Assert.That(config.EdgeService, Is.SameAs(connection));
+
+      Assert.That(await Read(provider, "ling"), Is.EqualTo("userkey=ling"));
+      await provider.InitializeAsync(User(null));
+      IsRefused(provider, "orm");
+      Assert.That(await Read(provider, "orm"), Is.EqualTo("x InvalidContext"));
+      Assert.That(await Read(provider, null), Is.EqualTo("x InvalidContext"));
+      Assert.That(await Read(provider, "ling"), Is.EqualTo("userkey=ling"));
+      Assert.That(Server.Requests.Length, Is.EqualTo(initial == null ? 2 : 1));
       await provider.ShutdownAsync();
     }
 
@@ -262,7 +357,8 @@ namespace FeatureHubTest
       if (restarts) config.EdgeService = null;
 
       provider = new FeatureHubProvider(config, options);
-      await provider.InitializeAsync(User(initial));
+      if (initial == "orm") IsRefused(provider, initial);
+      else await provider.InitializeAsync(User(initial));
       Assert.That(await Read(provider, "orm"), Is.EqualTo("x InvalidContext"));
       Assert.That(await Read(provider, null), Is.EqualTo("x InvalidContext"));
       Assert.That(await Read(provider, "ling"), Is.EqualTo("userkey=ling"));
@@ -287,9 +383,11 @@ namespace FeatureHubTest
       var config = Connect(mode);
       var answer = Server.Handler;
       Server.Handler = r => r.Hold();
-      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(200)});
+      var options = new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(200)};
+      var provider = new FeatureHubProvider(config, options);
       Assert.ThrowsAsync<OpenFeature.Error.GeneralException>(() => provider.InitializeAsync(User(initial)));
       if (resolved) Assert.That(await Read(provider, "ling"), Is.EqualTo("x ProviderNotReady"));
+      options.WaitForReady = TimeSpan.FromSeconds(5); // the next is meant to succeed
       Server.Handler = answer;
 
       var known = initial != null || resolved;
@@ -319,8 +417,10 @@ namespace FeatureHubTest
         await up.Task;
         await answer(r);
       };
-      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(200)});
+      var options = new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(200)};
+      var provider = new FeatureHubProvider(config, options);
       Assert.ThrowsAsync<OpenFeature.Error.GeneralException>(() => provider.InitializeAsync(User(null)));
+      options.WaitForReady = TimeSpan.FromSeconds(5); // the next is meant to succeed
       up.SetResult(true);
       await provider.InitializeAsync(User(null));
       Assert.That(await Read(provider, "ling"), Is.EqualTo("userkey=ling"));
@@ -336,8 +436,10 @@ namespace FeatureHubTest
       var config = Connect(ConnectionMode.PassivePolling).UsePassivePolling(TimeSpan.FromSeconds(interval));
       var answer = Server.Handler;
       Server.Handler = r => r.Answer(503);
-      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(300)});
+      var options = new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(300)};
+      var provider = new FeatureHubProvider(config, options);
       Assert.ThrowsAsync<OpenFeature.Error.GeneralException>(() => provider.InitializeAsync(User("ling", "uni")));
+      options.WaitForReady = TimeSpan.FromSeconds(5); // the next is meant to succeed
       Server.Handler = answer;
       var plan = samePlan ? "uni" : "fwend";
       await provider.InitializeAsync(User("ling", plan));
@@ -346,6 +448,7 @@ namespace FeatureHubTest
       await provider.ShutdownAsync();
     }
 
+    // only the provider's own shutdown stops it
     [Test]
     public async Task InitialisingAgainAfterItsConnectionWasClosedIsForTheSameUser([Values] ConnectionMode mode, [Values] bool setToNull)
     {
@@ -355,10 +458,13 @@ namespace FeatureHubTest
       Assert.That(await Read(provider, "ling"), Is.EqualTo("userkey=ling"));
       config.EdgeService.Close();
       if (setToNull) config.EdgeService = null;
-      foreach (var other in new[] {null, "", "orm"}) IsRefused(provider, other);
+      IsRefused(provider, "orm");
+      await provider.InitializeAsync(User(null));
+      await provider.InitializeAsync(User("ling"));
       await Task.Delay(20);
       Assert.That(Server.Requests.Length, Is.EqualTo(2));
-      await provider.InitializeAsync(User("ling"));
+      Assert.That(await Read(provider, "orm"), Is.EqualTo("x InvalidContext"));
+      Assert.That(await Read(provider, null), Is.EqualTo("x InvalidContext"));
       Assert.That(await Read(provider, "ling"), Is.EqualTo("userkey=ling"));
       await provider.ShutdownAsync();
     }
@@ -374,8 +480,10 @@ namespace FeatureHubTest
         await up.Task;
         await answer(r);
       };
-      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(200)});
+      var options = new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(200)};
+      var provider = new FeatureHubProvider(config, options);
       Assert.ThrowsAsync<OpenFeature.Error.GeneralException>(() => provider.InitializeAsync(User("ling")));
+      options.WaitForReady = TimeSpan.FromSeconds(5); // the next is meant to succeed
       up.SetResult(true);
       foreach (var user in new[] {"orm", null, "ling"}) await provider.InitializeAsync(User(user));
       Assert.That(await Read(provider, "orm"), Is.EqualTo(""));

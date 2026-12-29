@@ -53,6 +53,7 @@ namespace FeatureHubSDK
 
     private FeatureHubRepository _repository;
     private Task _initialised;
+    private bool _refused; // its first context was another user's, so it has yet to be initialised
     private volatile bool _started;
     private IDisposable _connectionEvents;
     private int _stale;
@@ -77,13 +78,24 @@ namespace FeatureHubSDK
           return Task.FromException(new ProviderFatalException(HasBeenShutDown));
         }
 
-        if (_initialised == null) return _initialised = Initialise(context, cancellationToken);
+        if (_initialised == null || _refused)
+        {
+          _refused = false;
+          return _initialised = Initialise(context, cancellationToken);
+        }
 
         EvaluationAttributes attributes = null;
         if (_config.ServerEvaluation)
         {
-          attributes = InitialAttributes(context);
-          if (attributes != null && _config.User.Refuses(attributes.Header)) return Refused(new AnotherUserException());
+          attributes = InitialAttributes(context) ?? EvaluationAttributes.Empty;
+          var failed = _initialised.IsFaulted || _initialised.IsCanceled;
+          if ((!failed || _started && _repository.Readyness == Readyness.Ready) && !OneUser.IsIn(attributes.Header))
+          {
+            // it is running, or about to: registered for another domain, say. It stays its own user's
+            return failed ? Task.CompletedTask : _initialised;
+          }
+
+          if (_config.User.Refuses(attributes.Header)) return Task.FromException(Refusal(new AnotherUserException()));
         }
 
         // one that has not finished, has succeeded or never can is not started again
@@ -96,8 +108,7 @@ namespace FeatureHubSDK
       }
     }
 
-    private static Task Refused(AnotherUserException e) =>
-      Task.FromException(new OpenFeature.Error.InvalidContextException(e.Message, e));
+    private static Exception Refusal(AnotherUserException e) => new OpenFeature.Error.InvalidContextException(e.Message, e);
 
     /// <summary>
     /// The connection and the stores have carried on since the features did not arrive in time. So this changes the
@@ -114,12 +125,13 @@ namespace FeatureHubSDK
       {
         try
         {
-          if (!_config.User.Start(attributes.Header)) throw new AnotherUserException();
+          if (_config.User.Refuses(attributes.Header)) throw new AnotherUserException();
+          _config.User.Start(attributes.Header);
         }
         catch (AnotherUserException e)
         {
           // a flag used meanwhile said who the user is
-          await Refused(e).ConfigureAwait(false);
+          throw Refusal(e);
         }
 
         ChangeContext(edge, attributes);
@@ -135,8 +147,21 @@ namespace FeatureHubSDK
       try
       {
         _repository = _config.OwnRepository;
+        EvaluationAttributes attributes = null;
+        if (_config.ServerEvaluation)
+        {
+          attributes = InitialAttributes(context) ?? EvaluationAttributes.Empty;
+          if (OneUser.IsIn(attributes.Header) && _config.User.Refuses(attributes.Header)) throw new AnotherUserException();
+        }
+
         await _config.AttachStores().ConfigureAwait(false);
-        Connect(context);
+        Connect(attributes);
+      }
+      catch (AnotherUserException e)
+      {
+        // the application has used the configuration for its user already, who can go on using it here
+        lock (_lock) _refused = _started = true;
+        throw Refusal(e);
       }
       catch (FeatureHubConfigurationException e)
       {
@@ -236,28 +261,12 @@ namespace FeatureHubSDK
     // null if FeatureHub is asked more than once
     private Task OnlyRequest => (_config.EdgeService as PollingEdgeService)?.OnlyRequest;
 
-    private void Connect(EvaluationContext context)
+    private void Connect(EvaluationAttributes attributes)
     {
       var edge = _config.EdgeService;
-      if (!_config.ServerEvaluation)
-      {
-        Observe(edge.Poll());
-        return;
-      }
-
-      var attributes = InitialAttributes(context) ?? EvaluationAttributes.Empty;
-      var used = false;
-      try
-      {
-        used = _config.User.Start(attributes.Header);
-      }
-      catch (AnotherUserException e)
-      {
-        Log.Warn(this, $"featurehub: the initial context is not used: {e.Message}");
-      }
-
-      if (used) ChangeContext(edge, attributes);
-      else Observe(edge.Poll()); // the application has already used the configuration
+      // without one of their own, a user the configuration already has goes on with the context they built
+      if (attributes != null && _config.User.Start(attributes.Header)) ChangeContext(edge, attributes);
+      else Observe(edge.Poll());
     }
 
     // null if FeatureHub cannot represent them
