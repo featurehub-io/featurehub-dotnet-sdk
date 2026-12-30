@@ -148,6 +148,96 @@ namespace FeatureHubTest
       Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x")), Is.EqualTo("tofu STATIC -"));
     }
 
+    // replaced-connection-starts-afresh
+    [Test]
+    public async Task AStaleProviderIsReadyOnceAnotherConnectionWorks([Values] bool setToNull, [Values] bool stale,
+      [Values(ServerKey, ClientKey)] string key, [Values] bool streaming)
+    {
+      var answer = stale ? "stale" : "works";
+      Server.Handler = r => answer == "rejects" ? r.Answer(403)
+        : r.Answer(answer == "stale" ? 236 : 200, Environment(Feature(value: $"\"{answer} {r.Header("x-featurehub")}\"")));
+      // the one it is initialised with, as nothing is fetched for another once it is stale
+      var plan = stale ? EvaluationContext.Empty : OnPlan("free");
+      var config = Polling(key, 50);
+      await Provide(config);
+      Task<string> Read() => _client.GetStringValueAsync("pastry", "x", plan);
+      async Task Reading(Func<bool> until)
+      {
+        for (var i = 0; !until() && i < 200; i++)
+        {
+          await Read();
+          await Task.Delay(10);
+        }
+
+        Assert.That(until());
+      }
+
+      await Read();
+      if (!stale) answer = "rejects";
+      await Reading(() => _events.Contains("Stale"));
+      Assert.That(_client.ProviderStatus, Is.EqualTo(ProviderStatus.Stale));
+      var held = await Read();
+      Assert.That(held, Does.StartWith(stale ? "stale " : "works "));
+
+      // another that does not answer: what is held is used, without waiting
+      Server.Handler = r => r.Hold();
+      if (setToNull) config.EdgeService = null;
+      else config.UsePassivePolling(TimeSpan.FromMilliseconds(50));
+      var clock = Stopwatch.StartNew();
+      Assert.That(await Read(), Is.EqualTo(held));
+      Assert.That(clock.ElapsedMilliseconds, Is.LessThan(1000));
+      Assert.That(_client.ProviderStatus, Is.EqualTo(ProviderStatus.Stale));
+
+      Server.Handler = async r =>
+      {
+        var feature = Feature(value: $"\"again {r.Header("x-featurehub")}\"");
+        if (!streaming)
+        {
+          await r.Answer(200, Environment(feature));
+          return;
+        }
+
+        await r.OpenStream();
+        await r.Event("features", $"[{feature}]");
+        await r.Hold();
+      };
+      if (streaming) config.UseStreaming();
+      else if (setToNull) config.EdgeService = null;
+      else config.UsePassivePolling(TimeSpan.FromMilliseconds(50));
+      await Reading(() => _client.ProviderStatus == ProviderStatus.Ready);
+      Assert.That(await Read(), Is.EqualTo("again " + (key == ServerKey && !stale ? "plan=free" : "")));
+      plan = OnPlan("paid");
+      if (key == ServerKey) Assert.That(await Read(), Is.EqualTo("again plan=paid"));
+      await Task.Delay(50);
+      Assert.That(_events.Where(e => !e.StartsWith("Configuration")), Is.EqualTo(new[] {"Ready", "Stale", "Ready"}));
+
+      ((FeatureHubRepository) config.Repository).MarkEnvironmentStale();
+      await Eventually(() => _client.ProviderStatus == ProviderStatus.Stale);
+    }
+
+    [Test]
+    public async Task AFatalProviderIsReadyOnceAnotherConnectionWorks([Values] bool late, [Values] bool setToNull,
+      [Values(ServerKey, ClientKey)] string key)
+    {
+      var up = new TaskCompletionSource<bool>();
+      if (!late) up.SetResult(true);
+      Server.Handler = async r =>
+      {
+        await up.Task;
+        await r.Answer(403);
+      };
+      var config = Polling(key);
+      await Provide(config, late ? 50 : 2000);
+      up.TrySetResult(true);
+      await Eventually(() => _client.ProviderStatus == ProviderStatus.Fatal);
+
+      Server.Handler = Echo;
+      if (setToNull) config.EdgeService = null;
+      else config.UsePassivePolling(TimeSpan.FromMinutes(1));
+      await Eventually(() => _client.ProviderStatus == ProviderStatus.Ready);
+      Assert.That((await _client.GetStringDetailsAsync("pastry", "x")).ErrorType, Is.EqualTo(ErrorType.None));
+    }
+
     [Test]
     public async Task AnEnvironmentThatIsAlreadyStaleIsReadyThenStale()
     {

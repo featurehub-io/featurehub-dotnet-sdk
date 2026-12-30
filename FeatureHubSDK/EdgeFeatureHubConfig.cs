@@ -84,6 +84,7 @@ namespace FeatureHubSDK
     private TimeSpan? _interval;
     private IEdgeService _edgeService;
     private bool _edgeServiceGiven;
+    private bool _replaces; // the next connection replaces one, and the repository has not been told
     private EvaluationAttributes _replacedContext; // the last one, for a connection that is not given it again
     private readonly HashSet<IEdgeService> _contextEdgeServices = new HashSet<IEdgeService>();
     private IFeatureRepositoryContext _repository;
@@ -292,6 +293,7 @@ namespace FeatureHubSDK
       }
 
       replaced?.CloseForGood();
+      TellListeners();
       return this;
     }
 
@@ -307,9 +309,42 @@ namespace FeatureHubSDK
       _edgeService = null;
       _edgeServiceGiven = false;
 
-      if (replaced != null) (_repository as FeatureHubRepository)?.Replaced(EdgeServices.ReplacementOf(replaced));
+      var replacement = EdgeServices.ReplacementOf(replaced);
+      if (replacement != null) (_repository as FeatureHubRepository)?.Replaced(replacement);
+
+      _replaces |= replaced != null;
+      if (CanConnect()) StartAfresh();
       return replaced;
     }
+
+    // with settings that are not valid the next connection cannot be made, and what is true of the last one stays so
+    private bool CanConnect()
+    {
+      try
+      {
+        if (_storesOnly) return true;
+
+        var (mode, interval) = ChooseMode(false);
+        if (mode != ConnectionMode.Streaming) PollingLimits.Validate(interval);
+        else (Options.ReconnectPolicy ?? EnvironmentSettings.ReconnectPolicy()).Validate();
+        return true;
+      }
+      catch (Exception)
+      {
+        return false;
+      }
+    }
+
+    // called with the lock, so call TellListeners without it
+    private void StartAfresh()
+    {
+      if (!_replaces || _closed) return;
+
+      _replaces = false;
+      (_repository as FeatureHubRepository)?.StartAfresh();
+    }
+
+    private void TellListeners() => (_repository as FeatureHubRepository)?.TellListeners();
 
     private IEdgeService CreateEdgeService(IFeatureRepositoryContext repository)
     {
@@ -333,7 +368,7 @@ namespace FeatureHubSDK
         : new EdgeClientPoll(repository, this, active, interval);
     }
 
-    private (ConnectionMode, TimeSpan) ChooseMode()
+    private (ConnectionMode, TimeSpan) ChooseMode(bool warns = true)
     {
       const string typeName = "FEATUREHUB_CONNECT_TYPE", intervalName = "FEATUREHUB_CONNECT_INTERVAL";
       const string legacyName = "FEATUREHUB_POLL_TIMEOUT";
@@ -364,7 +399,7 @@ namespace FeatureHubSDK
 
       if (mode == null && environmentInterval == null && legacy != null)
       {
-        EnvironmentSettings.Deprecated(legacyName, $"{typeName} and {intervalName}");
+        if (warns) EnvironmentSettings.Deprecated(legacyName, $"{typeName} and {intervalName}");
         return int.TryParse(legacy, out var seconds)
           ? (ConnectionMode.PassivePolling, TimeSpan.FromSeconds(seconds))
           : throw new FeatureHubConfigurationException($"{legacyName} is `{legacy}`, but must be a number of seconds.");
@@ -385,7 +420,7 @@ namespace FeatureHubSDK
             $"{typeName} is streaming, but your own server's features can only be polled.");
         }
 
-        if (environmentInterval != null)
+        if (environmentInterval != null && warns)
         {
           Log.Warn(this, $"featurehub: {intervalName} is not used when streaming");
         }
@@ -422,17 +457,24 @@ namespace FeatureHubSDK
     {
       get
       {
+        IEdgeService edgeService;
+        bool replaces;
         lock (_lock)
         {
+          replaces = _replaces;
           if (_edgeService == null)
           {
             _edgeService = CreateEdgeService(Repository);
             if (_replacedContext != null) (_edgeService as PollingEdgeService)?.SetContext(_replacedContext);
             if (_closed) _edgeService.CloseForGood();
+            StartAfresh();
           }
 
-          return _edgeService;
+          edgeService = _edgeService;
         }
+
+        if (replaces) TellListeners();
+        return edgeService;
       }
       set
       {
@@ -446,12 +488,15 @@ namespace FeatureHubSDK
           else
           {
             // which can be one that uses the last one, so that stays open
+            _replaces |= _edgeService != null && _edgeService != value;
             _edgeService = value;
             _edgeServiceGiven = true;
+            StartAfresh();
           }
         }
 
         replaced?.CloseForGood();
+        TellListeners();
       }
     }
 
@@ -544,18 +589,18 @@ namespace FeatureHubSDK
     public Readyness Readyness => Repository.Readyness;
 
     /// <summary>
-    /// True once the connection has permanently failed. Features already received are still used.
+    /// True once the connection has permanently failed, until you replace it. Features already received are still used.
     /// </summary>
     public bool ConnectionFailed => OwnRepository.ConnectionFailed;
 
     /// <summary>
-    /// True once FeatureHub has said it will not update this environment again.
+    /// True once FeatureHub has said it will not update this environment again, until you replace the connection.
     /// </summary>
     public bool EnvironmentStale => OwnRepository.EnvironmentStale;
 
     /// <summary>
     /// Tells the listener, once each, if the connection fails for good or the environment becomes stale. What has
-    /// already happened is told straight away. Dispose of the result to stop listening.
+    /// already happened is told straight away. A connection that replaces another can have events of its own. Dispose of the result to stop listening.
     /// </summary>
     public IDisposable AddConnectionEventListener(Action<ConnectionEvent> listener) =>
       OwnRepository.AddConnectionEventListener(listener);

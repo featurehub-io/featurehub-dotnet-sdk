@@ -208,6 +208,7 @@ namespace FeatureHubSDK
     private readonly EdgeServiceSource _edgeServiceSource;
     private readonly object _connecting = new object();
     private IEdgeService _currentEdgeService;
+    private bool _replaces; // the next connection replaces one of this context's own
     private string _xHeader;
     private readonly OneUser _user;
     private Dictionary<string, List<string>> _built = new Dictionary<string, List<string>>();
@@ -268,6 +269,7 @@ namespace FeatureHubSDK
         {
           _currentEdgeService.Close();
           _currentEdgeService = null;
+          _replaces = !SharesConnection;
         }
       }
 
@@ -280,11 +282,25 @@ namespace FeatureHubSDK
     {
       if (SharesConnection) return _currentEdgeService = _edgeServiceSource(_repository, _config);
 
+      var repository = _repository as FeatureHubRepository;
+      IEdgeService edgeService;
+      var replaces = false;
       lock (_connecting)
       {
         // one connection, however many threads are the first to build this
-        return _currentEdgeService ?? (_currentEdgeService = _edgeServiceSource(_repository, _config));
+        if (_currentEdgeService == null)
+        {
+          _currentEdgeService = _edgeServiceSource(_repository, _config);
+          replaces = _replaces;
+          _replaces = false;
+          if (replaces) repository?.StartAfresh();
+        }
+
+        edgeService = _currentEdgeService;
       }
+
+      if (replaces) repository?.TellListeners();
+      return edgeService;
     }
 
     /// <summary>

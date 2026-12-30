@@ -140,6 +140,10 @@ An application can find out that it will get no more updates:
 config.AddConnectionEventListener(e => Console.WriteLine(e)); // ConnectionFailed or EnvironmentStale
 ```
 
+That is true for as long as you keep that connection. Replacing it starts afresh, as below: `ConnectionFailed` and `EnvironmentStale`
+become false, the features you have are still used, and `Readyness` is `Ready` again once the new connection's features arrive. An
+OpenFeature provider that was `STALE` is then `READY`. If the new connection stops too, listeners are told again.
+
 You can change how a configuration connects at any time, by calling one of the `Use` methods again. Setting `config.EdgeService = null`
 also replaces the connection, with a new one of the same kind. Either closes the old connection. The new one is made, and connects,
 when it is next needed: when you read a feature through a context or evaluate a flag through the OpenFeature provider, when you
