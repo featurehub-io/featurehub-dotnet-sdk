@@ -472,6 +472,53 @@ namespace FeatureHubTest
       Assert.That((config.Readyness, events.Count), Is.EqualTo((Readyness.Ready, 0)));
     }
 
+    // replaced-connection: a listener told only after the replacement is told nothing that is no longer true
+    [Test]
+    public async Task ReadynessThatIsNoLongerTrueIsNotToldAfterAReplacement([Values] bool setToNull, [Values] bool own)
+    {
+      Server.Handler = r => r.Answer(200, Environment(Feature("pastry", $"\"{r.Header("x-featurehub")}\"", r.Number)));
+      var config = Config(ServerKey).UsePassivePolling(TimeSpan.FromMinutes(1));
+      if (own) config.EdgeService = new OwnConnection(config.EdgeService);
+      var context = await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+      var told = new System.Collections.Concurrent.ConcurrentQueue<(Readyness Told, Readyness Now)>();
+      config.Repository.ReadynessHandler += (sender, readyness) => told.Enqueue((readyness, config.Readyness));
+
+      // the other listeners wait for this one
+      using var telling = new ManualResetEventSlim();
+      using var release = new ManualResetEventSlim();
+      config.Repository.GetFeature("pastry").FeatureUpdateHandler += (sender, feature) =>
+      {
+        telling.Set();
+        release.Wait(TimeSpan.FromSeconds(5));
+      };
+      var repository = (FeatureHubRepository) config.Repository;
+      var slow = Task.Run(() => repository.Notify(SSEResultState.Feature, Feature("pastry", "\"kwong pastry\"", 50)));
+      Assert.That(telling.Wait(TimeSpan.FromSeconds(5)));
+
+      repository.ContextChanging("plan=paid,userkey=ling");
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.Stale));
+      if (setToNull) config.EdgeService = null;
+      else config.UsePassivePolling(TimeSpan.FromMinutes(2));
+      await context.Attr("plan", "paid").Build().WaitAsync(TimeSpan.FromSeconds(5));
+      Assert.That((config.Readyness, told.Count), Is.EqualTo((Readyness.Ready, 0)));
+
+      release.Set();
+      await slow;
+      Assert.That(told, Is.EqualTo(new[] {(Readyness.Ready, Readyness.Ready)}));
+    }
+
+    // an application's own, which cannot be told that it has been replaced
+    private sealed class OwnConnection : IEdgeService
+    {
+      private readonly IEdgeService _edge;
+      public OwnConnection(IEdgeService edge) => _edge = edge;
+      public Task ContextChange(string newHeader) => _edge.ContextChange(newHeader);
+      public bool ClientEvaluation => _edge.ClientEvaluation;
+      public bool IsRequiresReplacementOnHeaderChange => _edge.IsRequiresReplacementOnHeaderChange;
+      public void Close() => _edge.Close();
+      public Task Poll() => _edge.Poll();
+    }
+
     // replaced-connection, for threads: checking that it has not been replaced and using what it brought are one step
     [Test]
     public async Task AReplacementWaitsForWhatIsBeingUsed([Values] ConnectionMode mode, [Values] bool setToNull)

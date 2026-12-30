@@ -345,7 +345,8 @@ namespace FeatureHubTest
       [Values("works", "rejected", "unreachable", "tells", "refused", "malformed", "malformed host", "malformed address", "no scheme",
         "no scheme, with a login", "no host name", "no host name, with a slash", "at sign in the password", "only a login",
         "only a login, with a path", "one slash", "no slashes", "other scheme",
-        "only slashes", "question mark in the password", "hash in the password", "encoded at sign", "repeats", "array", "object",
+        "only slashes", "question mark in the password", "hash in the password", "encoded at sign",
+        "encoded at sign in the host name", "repeats", "array", "object",
         "type", "version", "id", "key", "value", "l", "key no id", "key no version", "key no type", "key no value", "key no l")] string how)
     {
       var fields = new[] {"type", "version", "id", "key", "value", "l"};
@@ -400,6 +401,7 @@ namespace FeatureHubTest
         "question mark in the password" => "http://sirilak:1/charsiu?tofu@omu.invalid/edge?token=keepsilent",
         "hash in the password" => "http://sirilak:1/charsiu#tofu@omu.invalid/edge?token=keepsilent",
         "encoded at sign" => "http://sirilak:1/charsiu%40omu.invalid/edge?token=keepsilent",
+        "encoded at sign in the host name" => "http://charsiu%40omu.invalid/edge?token=keepsilent",
         "at sign in the password" => "http://sirilak:tofu@charsiu@omu.invalid/edge?token=keepsilent",
         _ => host
       };
@@ -457,6 +459,12 @@ namespace FeatureHubTest
       foreach (var secret in new[] {"charsiu", "keepsilent", "lingorm", "kornaphat", "contextSha"})
       {
         Assert.That(logged.Where(l => l.Contains(secret)), Is.Empty, secret);
+      }
+
+      if (how == "encoded at sign in the host name")
+      {
+        Assert.That(logged.Where(l => l.Contains("omu.invalid")), Is.Empty);
+        if (what == "stream") Assert.That(logged, Has.Some.Contains("UriFormatException"));
       }
     }
 

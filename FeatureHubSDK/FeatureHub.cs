@@ -239,6 +239,7 @@ namespace FeatureHubSDK
     private bool _hasFeatures;
     private bool _connectionFailed;
     private bool _environmentStale;
+    private int _replacements; // of connections
     // The context features are wanted for. It is only decided once ContextChanging, or features, say so: until then it is
     // what the first connection asked for.
     private volatile ContextOf _context;
@@ -411,8 +412,15 @@ namespace FeatureHubSDK
       if (_readyness == readyness) return;
 
       _readyness = readyness;
+      var replacements = _replacements;
       _events.Enqueue(() =>
       {
+        lock (_lock)
+        {
+          // what is true now is queued after it
+          if (_replacements != replacements && _readyness != readyness) return;
+        }
+
         try
         {
           ReadynessHandler?.Invoke(this, readyness);
@@ -687,11 +695,17 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// From now on nothing its connection brings is used. It waits for what is being used already.
+    /// From now on nothing its connection brings is used, and listeners are not told of a readyness from before now that
+    /// is no longer true. It waits for what is being used already.
     /// </summary>
+    /// <param name="replacement">null for a connection of the application's own</param>
     internal void Replaced(Replacement replacement)
     {
-      lock (_lock) replacement.Made = true;
+      lock (_lock)
+      {
+        _replacements++;
+        if (replacement != null) replacement.Made = true;
+      }
     }
 
     /// <summary>

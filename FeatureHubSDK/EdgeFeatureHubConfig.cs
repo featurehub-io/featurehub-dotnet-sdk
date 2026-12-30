@@ -307,8 +307,7 @@ namespace FeatureHubSDK
       _edgeService = null;
       _edgeServiceGiven = false;
 
-      var replacement = EdgeServices.ReplacementOf(replaced);
-      if (replacement != null) (_repository as FeatureHubRepository)?.Replaced(replacement);
+      if (replaced != null) (_repository as FeatureHubRepository)?.Replaced(EdgeServices.ReplacementOf(replaced));
       return replaced;
     }
 
