@@ -1,0 +1,244 @@
+name: e2e-tests
+
+# end to end tests: runs each example todo server (Dockerfile: ToDoWebApi, which uses this SDK directly, and
+# ToDoWebApiOpenFeature, which only uses OpenFeature) against a FeatureHub party server and drives it
+# with the todo-server tests (featurehub-sdk-docs specs/todo-server-tests.yaml), once streaming and once polling: the
+# JavaScript SDK's cucumber tests, and this repository's own (TodoServerTests), which also check this SDK's client and
+# feature updater. For ToDoWebApi the .NET tests run a third time, reading their features from its GET /features.
+#
+# The todo server gets its FeatureHub address and API key from environment variables, as the environment is made afresh
+# for each run. There is no appsettings.json here: it is not in git.
+#
+# It starts on every pull request (and each push to one), but waits for approval before running anything: the job uses
+# the `e2e` environment, whose required reviewers approve it from the pull request's checks or the Actions tab. Waiting
+# for approval, or failing, never blocks a merge, as long as `e2e-tests` is not added to the required checks of a
+# branch protection rule or ruleset. A newer push cancels a run still waiting.
+#
+# Setup (once): Settings -> Environments -> New environment `e2e`, tick "Required reviewers" and add who may approve;
+# and add the `GHCR_TOKEN` secret (read access to the FeatureHub packages) to the repository or the environment.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [master]
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    name: e2e-tests (${{ matrix.todo-server }})
+    # the environment's required reviewers must approve each run before it starts
+    environment: e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - todo-server: ToDoWebApi
+            snapshot: true
+          - todo-server: ToDoWebApiOpenFeature
+            snapshot: false
+    permissions:
+      contents: read
+      packages: read # to pull the FeatureHub images from GHCR
+    services:
+      partyserver:
+        image: featurehub/party-server:latest
+        ports:
+          - 8085:8085
+          - 8701:8701
+    env:
+      FEATUREHUB_BASE_URL: http://partyserver:8085
+      FEATUREHUB_EDGE_URL: http://partyserver:8085
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v5
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      - name: Wait for party-server to be ready
+        run: |
+          for i in $(seq 1 60); do
+            if curl -sf http://localhost:8701/health/liveness > /dev/null 2>&1; then
+              echo "party-server is ready"
+              exit 0
+            fi
+            echo "  attempt $i/60 - not ready yet, retrying in 2s"
+            sleep 2
+          done
+          echo "party-server did not become ready in time"
+          exit 1
+
+      - name: Set up FeatureHub and write the env file the todo-server needs
+        run: |
+          mkdir adk-env
+          docker run --rm \
+            --network ${{ job.container.network }} \
+            -v $PWD/adk-env:/opt/e2e \
+            -e WRITE_ENV_FOR_E2E=/opt/e2e/server.env \
+            -e DEBUG=true \
+            -e FEATUREHUB_BASE_URL \
+            -e FEATUREHUB_EDGE_URL \
+            --name featurehub-setup \
+            ghcr.io/featurehub-io/featurehub-io/featurehub:main-adk-e2e \
+            /bin/bash -c "pnpm run test --tags '@demoexamples'"
+          if ! grep -q FEATUREHUB_CLIENT_API_KEY adk-env/server.env; then
+            echo "server.env is missing or has no client evaluated key"
+            exit 1
+          fi
+          # the todo server has many users, so it needs the client evaluated key
+          grep -v FEATUREHUB_SERVER_API_KEY adk-env/server.env > adk-env/client.env
+
+      - name: Build todo-server image
+        run: docker build --build-arg TODO_SERVER=${{ matrix.todo-server }} -t todo-server:e2e .
+
+      - name: Run todo-server in streaming mode (the default)
+        run: |
+          docker run -d \
+            --network ${{ job.container.network }} \
+            --env-file adk-env/client.env \
+            --name todo-server \
+            -p 8099:8099 \
+            todo-server:e2e
+
+      - name: Wait for todo-server to be ready
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8099/health/readiness > /dev/null 2>&1; then
+              echo "todo-server is ready"
+              exit 0
+            fi
+            echo "  attempt $i/30 - not ready yet, retrying in 2s"
+            sleep 2
+          done
+          echo "todo-server did not become ready in time"
+          docker logs todo-server
+          exit 1
+
+      - name: Run the JavaScript todo-server tests against streaming
+        # this step can hang, so force a timeout
+        timeout-minutes: 10
+        run: |
+          docker run --rm \
+            --network ${{ job.container.network }} \
+            --env-file adk-env/client.env \
+            -e APP_SERVER_URL=http://todo-server:8099 \
+            --name jsdk-sse-client \
+            ghcr.io/featurehub-io/featurehub-javascript-sdk:main \
+            /bin/bash -c "cd examples/todo-server-tests && pnpm run test --tags @todo-api"
+
+      - name: Run the .NET todo-server tests against streaming
+        # every scenario, including the featurehub-only ones (the feature updater and locking)
+        timeout-minutes: 10
+        run: |
+          docker run --rm \
+            --network ${{ job.container.network }} \
+            -v $PWD:/repo \
+            -w /repo \
+            --env-file adk-env/client.env \
+            -e APP_SERVER_URL=http://todo-server:8099 \
+            --name dotnet-sse-client \
+            mcr.microsoft.com/dotnet/sdk:8.0 \
+            dotnet test TodoServerTests --logger "console;verbosity=normal"
+
+      - name: Run todo-server again in polling mode
+        # polling test mode (FEATUREHUB_TEST_POLLING, for test processes only) lets it poll every second
+        run: |
+          docker rm -f todo-server
+          docker run -d \
+            --network ${{ job.container.network }} \
+            --env-file adk-env/client.env \
+            -e FEATUREHUB_CONNECT_TYPE=active \
+            -e FEATUREHUB_TEST_POLLING=true \
+            -e FEATUREHUB_CONNECT_INTERVAL=1s \
+            --name todo-server \
+            -p 8099:8099 \
+            todo-server:e2e
+
+      - name: Wait for todo-server to be ready again
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8099/health/readiness > /dev/null 2>&1; then
+              echo "todo-server is ready"
+              exit 0
+            fi
+            echo "  attempt $i/30 - not ready yet, retrying in 2s"
+            sleep 2
+          done
+          echo "todo-server did not become ready in time"
+          docker logs todo-server
+          exit 1
+
+      - name: Run the JavaScript todo-server tests against polling
+        # FEATUREHUB_POLLING_INTERVAL is in milliseconds: how often the JavaScript tests poll
+        # this step can hang, so force a timeout
+        timeout-minutes: 10
+        run: |
+          docker run --rm \
+            --network ${{ job.container.network }} \
+            --env-file adk-env/client.env \
+            -e APP_SERVER_URL=http://todo-server:8099 \
+            -e FEATUREHUB_POLLING_INTERVAL=5000 \
+            --name jsdk-poll-client \
+            ghcr.io/featurehub-io/featurehub-javascript-sdk:main \
+            /bin/bash -c "cd examples/todo-server-tests && pnpm run test --tags @todo-api"
+
+      - name: Run the .NET todo-server tests against polling
+        # the tests poll at the todo server's interval too
+        timeout-minutes: 10
+        run: |
+          docker run --rm \
+            --network ${{ job.container.network }} \
+            -v $PWD:/repo \
+            -w /repo \
+            --env-file adk-env/client.env \
+            -e APP_SERVER_URL=http://todo-server:8099 \
+            -e FEATUREHUB_TEST_POLLING=true \
+            -e FEATUREHUB_CONNECT_INTERVAL=1s \
+            --name dotnet-poll-client \
+            mcr.microsoft.com/dotnet/sdk:8.0 \
+            dotnet test TodoServerTests --filter TestCategory=todo-api --logger "console;verbosity=normal"
+
+      - name: Run the .NET todo-server tests reading features from the todo server
+        if: matrix.snapshot
+        # each change goes FeatureHub -> todo server -> tests; changes are still made through Edge
+        timeout-minutes: 10
+        run: |
+          docker run --rm \
+            --network ${{ job.container.network }} \
+            -v $PWD:/repo \
+            -w /repo \
+            --env-file adk-env/client.env \
+            -e APP_SERVER_URL=http://todo-server:8099 \
+            -e FEATUREHUB_TEST_POLLING=true \
+            -e FEATUREHUB_CONNECT_INTERVAL=1s \
+            -e FEATUREHUB_SNAPSHOT_URL=http://todo-server:8099/features \
+            --name dotnet-snapshot-client \
+            mcr.microsoft.com/dotnet/sdk:8.0 \
+            dotnet test TodoServerTests --filter TestCategory=todo-api --logger "console;verbosity=normal"
+
+      - name: Print logs on failure
+        if: failure()
+        run: |
+          echo "=== party-server logs ==="
+          docker logs ${{ job.services.partyserver.id }} 2>/dev/null || true
+          echo "=== todo-server logs ==="
+          docker logs todo-server 2>/dev/null || true
+
+      - name: Tear down
+        if: always()
+        run: >-
+          docker rm -f todo-server featurehub-setup jsdk-sse-client jsdk-poll-client dotnet-sse-client
+          dotnet-poll-client dotnet-snapshot-client 2>/dev/null || true

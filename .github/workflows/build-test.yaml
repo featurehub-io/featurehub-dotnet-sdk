@@ -3,10 +3,21 @@ name: Build and test .Net SDK
 on:
   pull_request:
     branches: [ master ]
+  workflow_call: # build-publish.yaml runs this before it publishes
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7.2-alpine
+        ports: ['6379:6379']
+      memcached:
+        image: memcached:1.6-alpine
+        ports: ['11211:11211']
+    env:
+      FEATUREHUB_TEST_REDIS: localhost:6379
+      FEATUREHUB_TEST_MEMCACHE: localhost:11211
     steps:
       - uses: actions/checkout@v5
       - name: Setup .NET Core
@@ -21,10 +32,10 @@ jobs:
         run: dotnet restore
       - name: Build
         working-directory: FeatureHubSDK
-        run: dotnet build /p:PackageVersion=1.0.0 /p:PackageReleaseNotes="1.0.0 - EventSource library dependency update." --configuration Release
+        run: dotnet build /p:PackageVersion=1.0.0 --configuration Release
       - name: Pack
         working-directory: FeatureHubSDK
-        run: dotnet pack /p:PackageVersion=1.0.0 /p:PackageReleaseNotes="1.0.0 - EventSource library dependency update." --configuration Release
+        run: dotnet pack /p:PackageVersion=1.0.0 --configuration Release
       - name: Install dependencies
         run: dotnet restore
       - name: Pack

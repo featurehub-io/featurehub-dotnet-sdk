@@ -15,7 +15,7 @@ namespace FeatureHubTest
   {
     public int pc = 21;
 
-    public int DetermineClientPercentage(string percentageText, Guid featureId)
+    public int DetermineClientPercentage(string percentageText, string featureId)
     {
       return pc;
     }
@@ -58,7 +58,7 @@ namespace FeatureHubTest
     public void NullContextDefaultValue()
     {
       // given: we have a rollout strategy that is percentage based
-      var rs = new FeatureRolloutStrategy("id");
+      var rs = new FeatureRolloutStrategy(id: "id");
       rs.Percentage = 21;
       rs.Value = "blue";
 
@@ -74,7 +74,7 @@ namespace FeatureHubTest
     public void MatchPercentageToCalculation(int underPercent, string expected, bool matched)
     {
       // given: we have a rollout strategy that is percentage based
-      var rs = new FeatureRolloutStrategy("id");
+      var rs = new FeatureRolloutStrategy(id: "id");
       rs.Percentage = underPercent;
       rs.Value = "blue";
 

@@ -7,6 +7,9 @@ namespace ToDoAspCoreExample.Controllers
     {
         private readonly IFeatureHubConfig fhConfig;
 
+        // when they are stale there are still features to use
+        private bool HasFeatures => fhConfig.Readyness == Readyness.Ready || fhConfig.Readyness == Readyness.Stale;
+
         public HealthController(IFeatureHubConfig fhConfig)
         {
             this.fhConfig = fhConfig;
@@ -16,13 +19,13 @@ namespace ToDoAspCoreExample.Controllers
         [Route("/health/liveness")]
         public IActionResult Liveness()
         {
-            return fhConfig.Readyness == Readyness.Ready ? Ok() : StatusCode(503);
+            return HasFeatures ? Ok() : StatusCode(503);
         }
         
         [Route("/health/readiness")]
         public IActionResult Readiness()
         {
-            return fhConfig.Readyness == Readyness.Ready ? Ok() : StatusCode(503);
+            return HasFeatures ? Ok() : StatusCode(503);
         }
     }
 }

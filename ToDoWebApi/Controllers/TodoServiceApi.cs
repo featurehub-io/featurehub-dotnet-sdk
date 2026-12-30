@@ -9,6 +9,7 @@
  */
 
 using System.ComponentModel.DataAnnotations;
+using System.Globalization;
 using FeatureHubSDK;
 using IO.FeatureHub.SSE.Model;
 using Microsoft.AspNetCore.Mvc;
@@ -29,7 +30,7 @@ public class TodoServiceApiController : ControllerBase
         _featureHub = featureHub;
     }
 
-    private List<Todo> GetTodosForUser(string user)
+    private IReadOnlyList<Todo> GetTodosForUser(string user)
     {
         return _todoServiceRepository.UsersTodos(user);
     }
@@ -46,18 +47,16 @@ public class TodoServiceApiController : ControllerBase
     {
         if (todo.Id == null)
         {
-            todo.Id = new Guid().ToString();
+            todo.Id = Guid.NewGuid().ToString();
         }
 
-        var todos = GetTodosForUser(user);
-
-        todos.Add(todo);
+        var todos = _todoServiceRepository.Update(user, list => list.Add(todo));
 
         var result = new ObjectResult(await TransformTodos(user, todos)) {StatusCode = 201};
         return result;
     }
 
-    private async Task<List<Todo>> TransformTodos(string user, List<Todo> todos)
+    private async Task<List<Todo>> TransformTodos(string user, IReadOnlyList<Todo> todos)
     {
         var ctx = await _featureHub.NewContext().UserKey(user).Platform(StrategyAttributePlatformName.Macos)
             .Build();
@@ -95,7 +94,7 @@ public class TodoServiceApiController : ControllerBase
 
         if (ctx.IsSet("FEATURE_NUMBER") && title == "pay")
         {
-            title = title + " " + ctx["FEATURE_NUMBER"].NumberValue.ToString();
+            title = title + " " + ctx["FEATURE_NUMBER"].NumberValue?.ToString(CultureInfo.InvariantCulture);
             // log.debug("Processed number feature {}", title);
         }
 
@@ -109,7 +108,7 @@ public class TodoServiceApiController : ControllerBase
 
         if (ctx.IsEnabled("FEATURE_TITLE_TO_UPPERCASE"))
         {
-            title = title.ToUpper();
+            title = title.ToUpperInvariant();
             // log.debug("Processed boolean feature {}", title);
         }
 
@@ -139,7 +138,7 @@ public class TodoServiceApiController : ControllerBase
     [Route("/todo/{user}")]
     public virtual IActionResult RemoveAllTodos([FromRoute] [Required] string user)
     {
-        GetTodosForUser(user).Clear();
+        _todoServiceRepository.Update(user, list => list.Clear());
 
         return StatusCode(204);
     }
@@ -155,8 +154,7 @@ public class TodoServiceApiController : ControllerBase
     public virtual async Task<IActionResult> RemoveTodo([FromRoute] [Required] string user,
         [FromRoute] [Required] string id)
     {
-        var todos = GetTodosForUser(user);
-        todos.RemoveAll((t) => t.Id == id);
+        var todos = _todoServiceRepository.Update(user, list => list.RemoveAll(t => t.Id == id));
         var result = new ObjectResult(await TransformTodos(user, todos)) {StatusCode = 200};
         return result;
     }
@@ -172,14 +170,10 @@ public class TodoServiceApiController : ControllerBase
     public virtual async Task<IActionResult> ResolveTodo([FromRoute] [Required] string id,
         [FromRoute] [Required] string user)
     {
-        var todos = GetTodosForUser(user);
-        foreach (var todo in todos)
+        var todos = _todoServiceRepository.Update(user, list =>
         {
-            if (todo.Id == id)
-            {
-                todo.Resolved = true;
-            }
-        }
+            foreach (var todo in list.Where(t => t.Id == id)) todo.Resolved = true;
+        });
 
         var result = new ObjectResult(await TransformTodos(user, todos)) {StatusCode = 200};
         return result;

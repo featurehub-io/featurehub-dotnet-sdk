@@ -22,6 +22,7 @@ namespace ConsoleAppExample
       Console.WriteLine("Hello World!");
 
       FeatureLogging.TraceLogger += (sender, s) => Console.WriteLine(s); 
+      FeatureLogging.WarnLogger += (sender, s) => Console.WriteLine(s);
       FeatureLogging.ErrorLogger += (sender, s) => Console.WriteLine(s); 
       FeatureLogging.DebugLogger += (sender, s) => Console.WriteLine(s); 
       FeatureLogging.InfoLogger += (sender, s) => Console.WriteLine(s);
@@ -75,13 +76,13 @@ namespace ConsoleAppExample
         .Build();
 
 
-      if (fh.Readyness == Readyness.Ready)
+      if (fh.Readyness == Readyness.Ready || fh.Readyness == Readyness.Stale)
       {
         Console.Write("Press a key (changed context)");
 
         Func<bool?> val = () => context["FEATURE_TITLE_TO_UPPERCASE"].BooleanValue;
 
-        await context.UserKey("DJElif").Country(StrategyAttributeCountryName.Turkey).Attr("city", "istanbul").Build();
+        await context.Country(StrategyAttributeCountryName.Turkey).Attr("city", "istanbul").Build();
 
         Console.WriteLine($"Istanbul 1 is {val()}");
         Console.ReadKey();
@@ -90,7 +91,7 @@ namespace ConsoleAppExample
         Console.Write("Press a key (change context2)");
         Console.ReadKey();
 
-        await context.UserKey("AmyWiles").Country(StrategyAttributeCountryName.UnitedKingdom).Attr("city", "london").Build();
+        await context.Country(StrategyAttributeCountryName.UnitedKingdom).Attr("city", "london").Build();
         Console.WriteLine($"london 1 is {val()}");
         // Console.ReadKey();
         Console.WriteLine($"london 1 is {val()}");
@@ -103,6 +104,7 @@ namespace ConsoleAppExample
       }
       
       context.Close();
+      await config.Close();
     }
   }
 }
