@@ -395,6 +395,33 @@ config.RecordNamedUsage("checkout-complete",
 
 With OpenFeature, use `client.Track("checkout-complete", context, details)`.
 
+## Unit testing
+
+To test code that uses an `IFeatureHubConfig`, give it a real `EdgeFeatureHubConfig` with a stub connection, and put the features
+into its repository. Nothing goes over the network, and there are no contexts to mock. This example uses Moq for the stub:
+
+```c#
+using FeatureHubSDK;
+using IO.FeatureHub.SSE.Model;
+using Moq;
+
+// any made-up client-evaluated key will do: it needs a / and a *
+var config = new EdgeFeatureHubConfig("http://localhost", "test/client*key")
+{
+  EdgeService = Mock.Of<IEdgeService>(e => e.Poll() == Task.CompletedTask)
+};
+
+config.Repository.UpdateFeatures(new[]
+{
+  new FeatureState(id: Guid.NewGuid(), key: "new-checkout", varVersion: 1, type: FeatureValueType.BOOLEAN, value: true)
+});
+
+var controller = new CheckoutController(config);
+```
+
+Set `EdgeService` before calling `NewContext()`, or the SDK tries to connect. To change a feature during a test, call
+`UpdateFeatures` again with a higher `varVersion`. Create a new config for each test, so that they do not affect each other.
+
 ## Changing features in tests
 
 ```c#
