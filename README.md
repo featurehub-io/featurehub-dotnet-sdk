@@ -131,6 +131,9 @@ There is an example in the [`ToDoWebApi`](https://github.com/featurehub-io/featu
 
 The interval is at least 5 seconds, or 0 to get the features once only. FeatureHub can set a different interval.
 
+Calling `config.Init()` again keeps the connection you have. With passive polling it makes one request if the interval has passed,
+with the user's current context if the key is server-evaluated. Otherwise it makes none.
+
 An application can find out that it will get no more updates:
 
 ```c#

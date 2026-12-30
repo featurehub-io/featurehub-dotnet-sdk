@@ -286,6 +286,26 @@ namespace FeatureHubTest
       if (provider) await openFeature.ShutdownAsync();
     }
 
+    // already_running, for an SDK used directly, as the README says
+    [Test]
+    public async Task InitAgainAsksOnlyWhenPollingPassivelyAndTheIntervalHasPassed([Values(ClientKey, ServerKey)] string key,
+      [Values("passive", "passive, once only", "active")] string how, [Values] bool passed)
+    {
+      Server.Handler = r => r.Answer(200, Environment(Feature()));
+      var interval = passed ? Ms(200) : TimeSpan.FromMinutes(1);
+      var config = Config(key);
+      if (how == "active") config.UseActivePolling(TimeSpan.FromMinutes(1));
+      else config.UsePassivePolling(how == "passive" ? interval : TimeSpan.Zero);
+      if (key == ClientKey) await config.Init();
+      await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+      await Task.Delay(250);
+      Assert.That(Server.Requests.Length, Is.EqualTo(1));
+      await config.Init();
+      await Task.Delay(50);
+      Assert.That(Server.Requests.Length, Is.EqualTo(how == "passive" && passed ? 2 : 1));
+      Assert.That(Server.Requests.Last().Header("x-featurehub"), Is.EqualTo(key == ServerKey ? "plan=free,userkey=ling" : null));
+    }
+
     // replaced_connection.what_reconnects, as the README says
     [Test]
     public async Task ReadingAFlagConnectsAfterAReplacementButNotAfterAClose([Values] ConnectionMode mode,
