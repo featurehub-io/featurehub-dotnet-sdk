@@ -226,7 +226,12 @@ namespace FeatureHubSDK
       get
       {
         // we tell edge to poll if it hasn't already, it also lets the timeout go do an update in the background
-        if (_currentEdgeService != null) Connection().PollSafely();
+        if (_currentEdgeService != null)
+        {
+          var edgeService = Connection();
+          if (SharesConnection && _config is EdgeFeatureHubConfig config) config.PollSafely();
+          else edgeService.PollSafely();
+        }
 
         return _repository.GetFeature(name);
       }
@@ -311,6 +316,7 @@ namespace FeatureHubSDK
       while (true)
       {
         var edgeService = Connection();
+        (_config as EdgeFeatureHubConfig)?.Tells(edgeService);
         if (attributes != null) (edgeService as PollingEdgeService)?.SetContext(attributes);
         await edgeService.ContextChange(header).ConfigureAwait(false);
         if (!SharesConnection || Connection() == edgeService) return;

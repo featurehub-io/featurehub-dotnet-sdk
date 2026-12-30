@@ -36,11 +36,12 @@ namespace FeatureHubSDK
     /// Polls because a feature is being used. A failure, which only a connection of the application's own can have, is
     /// logged, and the features held are used.
     /// </summary>
-    public static Task PollSafely(this IEdgeService edge)
+    /// <param name="header">the user's context, if it is to be told that instead</param>
+    public static Task PollSafely(this IEdgeService edge, string header = null)
     {
       try
       {
-        var poll = edge.Poll() ?? Task.CompletedTask;
+        var poll = (header == null ? edge.Poll() : edge.ContextChange(header)) ?? Task.CompletedTask;
         if (poll.Status != TaskStatus.RanToCompletion)
         {
           poll.ContinueWith(t => Failed(edge, t.Exception), CancellationToken.None,
@@ -109,10 +110,8 @@ namespace FeatureHubSDK
       _options = EdgeFeatureHubConfig.OptionsOf(config);
       _policy = _options.ReconnectPolicy ?? EnvironmentSettings.ReconnectPolicy();
       _policy.Validate();
-      _connectTimeout = _options.StreamConnectTimeout ??
-                        EnvironmentSettings.Duration("FEATUREHUB_SSE_CONNECT_TIMEOUT") ?? TimeSpan.FromSeconds(30);
-      ReadTimeout = _options.StreamReadTimeout ??
-                    EnvironmentSettings.Duration("FEATUREHUB_SSE_READ_TIMEOUT") ?? TimeSpan.FromMinutes(6);
+      _connectTimeout = _options.ConnectTimeout;
+      ReadTimeout = _options.ReadTimeout;
       if (ReadTimeout > TimeSpan.Zero && ReadTimeout <= TimeSpan.FromMinutes(5))
       {
         Log.Warn(this,

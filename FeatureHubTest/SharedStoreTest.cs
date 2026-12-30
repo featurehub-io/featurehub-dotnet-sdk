@@ -508,6 +508,65 @@ namespace FeatureHubTest
       }
     }
 
+    // FeatureHub has not always given a feature a new version for these. What is stored keeps the version it has, and this
+    // process keeps what it was sent.
+    [Test]
+    public async Task WhatFeatureHubSentIsKeptAtTheSameVersion([Values("lock", "type", "strategies", "value")] string changes,
+      [Values] bool isCache, [Values] bool single, [Values] bool connectedFirst)
+    {
+      FeatureState Ling(bool changed)
+      {
+        var ling = SpecVectorsTest.State("ling", 1, value: changed && changes == "value" ? "mango" : "1",
+          type: changed && changes == "type" ? FeatureValueType.JSON : FeatureValueType.STRING,
+          strategies: changed && changes == "strategies" ? "[{\"id\":\"chago\",\"value\":\"durian\",\"attributes\":[]}]" : null);
+        ling.Json["l"] = changed && changes == "lock";
+        return FeatureStateJson.Read(ling.Json);
+      }
+
+      string Written(FeatureState feature) => FeatureSetJson.Write(new[] {feature});
+      string HeldLing() => Written(_repository.HeldFeatures().Single(f => f.Id == "ling"));
+      var sent = Written(Ling(true));
+      _server.Set(Written(Ling(false)));
+      var connected = new TaskCompletionSource<bool>();
+      var store = new Store(_server, isCache) {BeforeOpen = () => connected.Task};
+      var attached = Attach(store);
+      if (connectedFirst)
+      {
+        connected.SetResult(true);
+        await attached;
+      }
+
+      if (single)
+      {
+        _repository.UpdateFeatures(new[] {Ling(false)});
+        _repository.UpdateFeature(Ling(true));
+      }
+      else _repository.UpdateFeatures(new[] {Ling(true)});
+      connected.TrySetResult(true);
+      await attached;
+      await Refreshed(store);
+      Assert.That(HeldLing(), Is.EqualTo(sent));
+
+      // another process stores one more, with its own copy of the first
+      _server.Set(FeatureSetJson.Write(new[] {Ling(false), Features("orm:1")[0]}));
+      await Refreshed(store);
+      Assert.That(Text(_repository.HeldFeatures()), Is.EqualTo("ling:1 orm:1"));
+      Assert.That(HeldLing(), Is.EqualTo(sent));
+
+      // the server loses it all
+      _server.Set(null);
+      _repository.UpdateFeature(Features("uni:1")[0]);
+      await Holds("ling:1 orm:1 uni:1");
+      Assert.That(Written(FeatureSetJson.Read(_server.Item).Single(f => f.Id == "ling")), Is.EqualTo(sent));
+
+      // a newer one is used, whatever it has
+      _server.Set(Json("ling:2 orm:1 uni:1"));
+      await Refreshed(store);
+      Assert.That(HeldLing(), Is.EqualTo(Written(Features("ling:2")[0])));
+      Assert.That(_repository.GetFeature("ling").IsLocked, Is.False);
+      await store.Close();
+    }
+
     // on_update.full_set_with_older: it was renamed, so the set's is used
     [Test]
     public async Task AFullSetRenamesAFeatureWhoseUpdateCouldNotBeWritten([Values] bool isCache)

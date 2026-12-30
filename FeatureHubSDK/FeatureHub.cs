@@ -480,6 +480,17 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
+    /// Has the connection there is now brought features up to date (or a store has), and not stopped since?
+    /// </summary>
+    internal bool HasRecovered
+    {
+      get
+      {
+        lock (_lock) return !_startsAfresh && !_connectionFailed && !_environmentStale;
+      }
+    }
+
+    /// <summary>
     /// Is it still this one, as no other has replaced it?
     /// </summary>
     internal bool IsConnection(int connection)

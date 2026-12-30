@@ -58,8 +58,7 @@ namespace FeatureHubSDK
       _active = active;
       _configuredInterval = _interval = interval;
       Options = options;
-      _requestTimeout = options.PollingRequestTimeout ??
-                        EnvironmentSettings.Duration("FEATUREHUB_POLLING_REQ_TIMEOUT") ?? TimeSpan.FromSeconds(30);
+      _requestTimeout = options.PollingTimeout;
       _http = options.HttpClient ?? SdkHttp.Polling;
       Log.Info(this, $"[featurehub] using polling, interval is {interval.TotalSeconds}s");
     }

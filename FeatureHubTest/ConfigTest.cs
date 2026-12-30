@@ -339,6 +339,48 @@ namespace FeatureHubTest
       return $"[{feature.ToString(Newtonsoft.Json.Formatting.None)}]";
     }
 
+    // hears of every host name that .NET looks up
+    private sealed class Lookups : System.Diagnostics.Tracing.EventListener
+    {
+      public readonly ConcurrentQueue<string> Names = new ConcurrentQueue<string>();
+
+      protected override void OnEventSourceCreated(System.Diagnostics.Tracing.EventSource source)
+      {
+        if (source.Name == "System.Net.NameResolution") EnableEvents(source, System.Diagnostics.Tracing.EventLevel.LogAlways);
+      }
+
+      protected override void OnEventWritten(System.Diagnostics.Tracing.EventWrittenEventArgs written)
+      {
+        if (written.EventName == "ResolutionStart") Names?.Enqueue(string.Join(",", written.Payload));
+      }
+    }
+
+    // it is most likely a password
+    [Test]
+    public async Task AHostNameWithAPercentInItIsNotLookedUp([Values("stream", "poll", "snapshot", "update")] string what,
+      [Values("http://charsiu%40omu.invalid", "https://charsiu%2Fomu", "charsiu%40omu.invalid", "http://sirilak:tofu@charsiu%40omu.invalid",
+        "http:/charsiu%40omu.invalid", "http://charsiu%.invalid", "http://charsiu.invalid")] string host)
+    {
+      using var lookups = new Lookups();
+      var config = what == "snapshot"
+        ? Track(EdgeFeatureHubConfig.ForFeaturesUrl(host, true))
+        : Track(new EdgeFeatureHubConfig(host, "kwong/lingorm"));
+      config.Options = new ConnectionOptions {ReconnectPolicy = Quickly(2)};
+      if (what == "stream") config.UseStreaming();
+      else config.UsePassivePolling(TimeSpan.FromMinutes(1));
+      try
+      {
+        if (what == "update") await new FeatureHubFeatureUpdater(config).SetValue("pastry", "tofu");
+        else await Task.WhenAny(config.Init(), Task.Delay(1000));
+      }
+      catch (Exception)
+      {
+        // that is as it should be
+      }
+
+      Assert.That(lookups.Names.Any(n => n.Contains("charsiu")), Is.EqualTo(!host.Contains("%")));
+    }
+
     // urls-in-logs
     [Test]
     public async Task NothingLoggedHasAUrlsSecrets([Values("stream", "poll", "snapshot", "update")] string what,

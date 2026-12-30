@@ -154,6 +154,16 @@ namespace FeatureHubSDK
     /// </summary>
     public ReconnectPolicy ReconnectPolicy { get; set; }
 
+    // these throw if the environment's is not a duration
+    internal TimeSpan PollingTimeout => PollingRequestTimeout ??
+      EnvironmentSettings.Duration("FEATUREHUB_POLLING_REQ_TIMEOUT") ?? TimeSpan.FromSeconds(30);
+
+    internal TimeSpan ConnectTimeout => StreamConnectTimeout ??
+      EnvironmentSettings.Duration("FEATUREHUB_SSE_CONNECT_TIMEOUT") ?? TimeSpan.FromSeconds(30);
+
+    internal TimeSpan ReadTimeout => StreamReadTimeout ??
+      EnvironmentSettings.Duration("FEATUREHUB_SSE_READ_TIMEOUT") ?? TimeSpan.FromMinutes(6);
+
     private static readonly HashSet<string> ProtocolHeaders =
       new HashSet<string>(StringComparer.OrdinalIgnoreCase) {"x-featurehub", "if-none-match", "last-event-id"};
 

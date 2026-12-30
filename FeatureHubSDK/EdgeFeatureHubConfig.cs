@@ -85,6 +85,7 @@ namespace FeatureHubSDK
     private IEdgeService _edgeService;
     private bool _edgeServiceGiven;
     private bool _replaces; // the next connection replaces one, and the repository has not been told
+    private IEdgeService _untold; // one of the application's own, which has not been told the user's context
     private EvaluationAttributes _replacedContext; // the last one, for a connection that is not given it again
     private readonly HashSet<IEdgeService> _contextEdgeServices = new HashSet<IEdgeService>();
     private IFeatureRepositoryContext _repository;
@@ -317,7 +318,8 @@ namespace FeatureHubSDK
       return replaced;
     }
 
-    // with settings that are not valid the next connection cannot be made, and what is true of the last one stays so
+    // With settings that are not valid the next connection cannot be made, and what is true of the last one stays so.
+    // This checks all that its constructor does.
     private bool CanConnect()
     {
       try
@@ -325,15 +327,29 @@ namespace FeatureHubSDK
         if (_storesOnly) return true;
 
         var (mode, interval) = ChooseMode(false);
-        if (mode != ConnectionMode.Streaming) PollingLimits.Validate(interval);
-        else (Options.ReconnectPolicy ?? EnvironmentSettings.ReconnectPolicy()).Validate();
+        if (mode != ConnectionMode.Streaming)
+        {
+          PollingLimits.Validate(interval);
+          _ = Options.PollingTimeout;
+        }
+        else
+        {
+          (Options.ReconnectPolicy ?? EnvironmentSettings.ReconnectPolicy()).Validate();
+          _ = (Options.ConnectTimeout, Options.ReadTimeout);
+        }
+
         return true;
       }
-      catch (Exception)
+      catch (Exception e)
       {
+        // nothing need read a flag, which would throw this: OpenFeature does not for a provider that was rejected
+        if (_replaces) Log.Error(this, $"featurehub: the new connection cannot be made: {WhatIsWrong(e)}");
         return false;
       }
     }
+
+    // only what we say of it: another's message could have anything in it
+    internal static string WhatIsWrong(Exception e) => e is FeatureHubConfigurationException ? e.Message : e.GetType().Name;
 
     // called with the lock, so call TellListeners without it
     private void StartAfresh()
@@ -467,6 +483,7 @@ namespace FeatureHubSDK
             _edgeService = CreateEdgeService(Repository);
             if (_replacedContext != null) (_edgeService as PollingEdgeService)?.SetContext(_replacedContext);
             if (_closed) _edgeService.CloseForGood();
+            _untold = _edgeService;
             StartAfresh();
           }
 
@@ -489,6 +506,7 @@ namespace FeatureHubSDK
           {
             // which can be one that uses the last one, so that stays open
             _replaces |= _edgeService != null && _edgeService != value;
+            if (_edgeService != value) _untold = value;
             _edgeService = value;
             _edgeServiceGiven = true;
             StartAfresh();
@@ -524,7 +542,47 @@ namespace FeatureHubSDK
     public async Task Init()
     {
       await AttachStores().ConfigureAwait(false);
-      await EdgeService.Poll().ConfigureAwait(false);
+      await Poll().ConfigureAwait(false);
+    }
+
+    internal Task Poll()
+    {
+      var edgeService = EdgeService;
+      return HeaderToTell(edgeService) is string header ? edgeService.ContextChange(header) : edgeService.Poll();
+    }
+
+    /// <summary>
+    /// Has the connection there is now fetch features, if it is time to. A failure is logged.
+    /// </summary>
+    internal Task PollSafely()
+    {
+      var edgeService = EdgeService;
+      return edgeService.PollSafely(HeaderToTell(edgeService));
+    }
+
+    /// <summary>
+    /// This connection is about to be told the user's context.
+    /// </summary>
+    internal void Tells(IEdgeService edgeService)
+    {
+      lock (_lock)
+      {
+        if (_untold == edgeService) _untold = null;
+      }
+    }
+
+    // Ours ask the repository for the user's context. One of the application's own cannot, so if it replaces another it is
+    // told, once, in place of its first poll. Otherwise it would not know it until the context is built again.
+    private string HeaderToTell(IEdgeService edgeService)
+    {
+      lock (_lock)
+      {
+        if (_untold != edgeService) return null;
+
+        _untold = null;
+        return !ServerEvaluation || edgeService is PollingEdgeService || edgeService is EventServiceListener ? null
+          : (_repository as FeatureHubRepository)?.HeaderWanted;
+      }
     }
 
     /// <param name="repository">if not this config's, the context has its own connection to fill it, which closing

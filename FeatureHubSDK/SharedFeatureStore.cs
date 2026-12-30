@@ -295,11 +295,13 @@ namespace FeatureHubSDK
         return;
       }
 
-      if (_repository.LoadStored(WithUnwritten(stored.Features), _source, _handled))
+      // a stored copy with the version FeatureHub sent can have another lock, type or strategies, and does not replace it
+      var features = AsSent(WithUnwritten(stored.Features));
+      if (_repository.LoadStored(features, _source, _handled))
       {
         _lastSha = stored.Sha;
         _lastFeatures = stored.Features;
-        _knownFeatures = AsSent(WithUnwritten(stored.Features));
+        _knownFeatures = features;
         _skipped = false;
         return;
       }
