@@ -344,7 +344,8 @@ namespace FeatureHubTest
     public async Task NothingLoggedHasAUrlsSecrets([Values("stream", "poll", "snapshot", "update")] string what,
       [Values("works", "rejected", "unreachable", "tells", "refused", "malformed", "malformed host", "malformed address", "no scheme",
         "no scheme, with a login", "no host name", "no host name, with a slash", "at sign in the password", "only a login",
-        "only a login, with a path", "one slash", "no slashes", "repeats", "array", "object",
+        "only a login, with a path", "one slash", "no slashes", "other scheme",
+        "only slashes", "question mark in the password", "hash in the password", "encoded at sign", "repeats", "array", "object",
         "type", "version", "id", "key", "value", "l", "key no id", "key no version", "key no type", "key no value", "key no l")] string how)
     {
       var fields = new[] {"type", "version", "id", "key", "value", "l"};
@@ -394,6 +395,11 @@ namespace FeatureHubTest
         "only a login, with a path" => "sirilak:charsiu/edge?token=keepsilent",
         "one slash" => "http:/sirilak:charsiu@omu.invalid/edge?token=keepsilent",
         "no slashes" => "http:sirilak:charsiu@omu.invalid/edge?token=keepsilent",
+        "other scheme" => "sirilak://charsiu/edge?token=keepsilent", // it is read as the host name
+        "only slashes" => "//charsiu/edge?token=keepsilent",
+        "question mark in the password" => "http://sirilak:1/charsiu?tofu@omu.invalid/edge?token=keepsilent",
+        "hash in the password" => "http://sirilak:1/charsiu#tofu@omu.invalid/edge?token=keepsilent",
+        "encoded at sign" => "http://sirilak:1/charsiu%40omu.invalid/edge?token=keepsilent",
         "at sign in the password" => "http://sirilak:tofu@charsiu@omu.invalid/edge?token=keepsilent",
         _ => host
       };

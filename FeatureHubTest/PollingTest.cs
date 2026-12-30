@@ -434,6 +434,44 @@ namespace FeatureHubTest
       await building.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    // replaced-connection: that the environment is stale is waiting while its last features' listeners are told
+    [Test]
+    public async Task AStaleEnvironmentWaitingWhenItsConnectionIsReplacedIsDropped([Values] bool setToNull, [Values] bool streaming,
+      [Values(ServerKey, ClientKey)] string key)
+    {
+      Server.Handler = async r =>
+      {
+        if (r.Header("Accept") != "text/event-stream")
+        {
+          await r.Answer(r.Number == 1 ? 236 : 200, Environment(Feature("pastry", "\"tofu\"", r.Number)));
+          return;
+        }
+
+        await r.OpenStream();
+        await r.Write($"event: features\ndata: [{Feature("pastry", "\"tofu\"", r.Number)}]\n\n" +
+          (r.Number == 1 ? "event: config\ndata: {\"edge.stale\":true}\n\n" : ""));
+        await r.Hold();
+      };
+      var config = Config(key);
+      if (streaming) config.UseStreaming();
+      else config.UsePassivePolling(TimeSpan.FromMinutes(1));
+      var events = new System.Collections.Concurrent.ConcurrentQueue<ConnectionEvent>();
+      config.AddConnectionEventListener(events.Enqueue);
+      var replaced = false;
+      config.Repository.GetFeature("pastry").FeatureUpdateHandler += (sender, feature) =>
+      {
+        if (replaced) return;
+        replaced = true;
+        if (setToNull) config.EdgeService = null;
+        else config.UsePassivePolling(TimeSpan.FromMinutes(2));
+      };
+      if (key == ServerKey) await config.NewContext().UserKey("ling").Build().WaitAsync(TimeSpan.FromSeconds(5));
+      else await config.Init().WaitAsync(TimeSpan.FromSeconds(5));
+      await Task.Delay(100);
+      Assert.That(replaced);
+      Assert.That((config.Readyness, events.Count), Is.EqualTo((Readyness.Ready, 0)));
+    }
+
     // replaced-connection, for threads: checking that it has not been replaced and using what it brought are one step
     [Test]
     public async Task AReplacementWaitsForWhatIsBeingUsed([Values] ConnectionMode mode, [Values] bool setToNull)
