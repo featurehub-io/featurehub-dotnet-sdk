@@ -120,7 +120,7 @@ It can then be injected into your controllers or filters. For a health check, `c
 - `Failed` - the connection was rejected before there were any features
 
 Code that waits for the first features should carry on when it is `Stale` as well as when it is `Ready`: an environment can already be
-stale when its first features arrive. `ReadynessHandler` is then told of both, in that order.
+stale when its first features arrive. `ReadynessHandler` is then told that it is `Ready`, and then that it is `Stale`.
 
 There is an example in the [`ToDoWebApi`](https://github.com/featurehub-io/featurehub-dotnet-sdk/tree/master/ToDoWebApi) folder.
 
@@ -145,8 +145,19 @@ config.AddConnectionEventListener(e => Console.WriteLine(e)); // ConnectionFaile
 
 That is true for as long as you keep that connection. Replacing it starts afresh, as below: `ConnectionFailed` and `EnvironmentStale`
 become false, the features you have are still used, and `Readyness` is `Ready` again once the new connection's features arrive, or
-newer ones from a store. An OpenFeature provider that was `STALE`, or whose key was rejected at the start, is then `READY`. If the
-new connection stops too, listeners are told again. Settings that are not valid are logged, and leave everything as it was.
+newer ones from a store. An OpenFeature provider that was `STALE`, or whose key was rejected at the start, is then `READY`. One
+whose key was rejected goes from `FATAL` to `ERROR` as soon as the connection is replaced. If the new connection stops too,
+listeners are told again.
+
+Feature stores stay open when the connection stops, and work with the new one. They are closed when you close the configuration, or
+when OpenFeature shuts the provider down.
+
+If the new settings are not valid that is logged, and what `ConnectionFailed`, `EnvironmentStale` and `Readyness` say does not change.
+The old connection is still closed, and you get an exception when the new one is needed, until you correct the settings.
+
+If you set `FeatureHubConfig.defaultEdgeProvider` to make connections of your own, whether it can is only known once it is asked.
+So `ConnectionFailed`, `EnvironmentStale` and `Readyness` change when the new connection is made, not as soon as you replace the
+old one. If it returns `null` that is an error, and it is not asked again until you replace the connection.
 
 You can change how a configuration connects at any time, by calling one of the `Use` methods again. Setting `config.EdgeService = null`
 also replaces the connection, with a new one of the same kind. Either closes the old connection. The new one is made, and connects,
@@ -197,7 +208,8 @@ Do not give your `HttpClient` default headers called `x-featurehub`, `If-None-Ma
 If you write your own connection (`IEdgeService`) and use a server-evaluated key, give what you receive to
 `repository.ForContext(header)`, with the header that `ContextChange` was given, rather than to the repository itself. Features that
 arrive after the context has changed again are then ignored, not taken for the new context's. If your connection replaces another,
-the first time it is needed the SDK calls `ContextChange` with your user's current context, in place of `Poll`.
+the first time it is needed the SDK calls `ContextChange` with your user's current context, in place of `Poll`. If that fails
+it is not called again until you `Build()` the context, or an OpenFeature evaluation has other attributes.
 
 ## Rollout strategies
 FeatureHub supports rollout strategies that are applied to individual feature values in a specific environment. This includes support of preset rules, e.g. per **_user key_**, **_country_**, **_device type_**, **_platform type_** as well as **_percentage splits_** rules and custom rules that you can create according to your application needs.
@@ -292,6 +304,11 @@ In all cases, you need to call `Build()` to re-trigger passing of the new attrib
 
 A store loads features before FeatureHub has answered, and may keep a copy of them. Add stores before calling `Init`, or before
 giving the config to the OpenFeature provider.
+
+If you do not use the OpenFeature provider, stores are only used once you call `Init`, so await that before you create a context or
+read a feature: either can connect to FeatureHub. A store that starts after the connection does not get what FeatureHub has already
+sent. It could then give a renamed feature its old key back, and an empty Redis or Memcache would stay empty until FeatureHub next has a
+change.
 
 ### Redis
 

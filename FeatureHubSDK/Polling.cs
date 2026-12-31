@@ -311,6 +311,7 @@ namespace FeatureHubSDK
     /// can run. Otherwise it is not needed until the interval has passed</param>
     private async Task Request(bool initial, bool evenIfClosed = false)
     {
+      Action stale = null;
       await _requests.WaitAsync().ConfigureAwait(false);
       try
       {
@@ -334,7 +335,7 @@ namespace FeatureHubSDK
                    evenIfClosed ? CancellationToken.None : _closing.Token))
           {
             if (_requestTimeout > TimeSpan.Zero) cancel.CancelAfter(_requestTimeout);
-            await Fetch(header, context, cancel.Token).ConfigureAwait(false);
+            stale = await Fetch(header, context, cancel.Token).ConfigureAwait(false);
           }
 
           succeeded = true;
@@ -365,9 +366,19 @@ namespace FeatureHubSDK
       {
         _requests.Release();
       }
+
+      // Now that another request can be made, as a listener can change the context. One told of the last features there will
+      // be can also replace this, which is then not stale.
+      await TellListeners().ConfigureAwait(false);
+      if (stale == null) return;
+      using (OrderedDispatcher.Later()) stale();
+      await TellListeners().ConfigureAwait(false);
     }
 
-    private async Task Fetch(string header, CancellationToken context, CancellationToken cancel)
+    private Task TellListeners() => (_repository as FeatureHubRepository)?.TellListenersInTime() ?? Task.CompletedTask;
+
+    /// <returns>says that the environment is stale, if it is. Null if not</returns>
+    private async Task<Action> Fetch(string header, CancellationToken context, CancellationToken cancel)
     {
       var receiver = new FeatureReceiver(_repository, SendsContext ? header : null, context, Replacement);
       var url = Url(header);
@@ -397,15 +408,28 @@ namespace FeatureHubSDK
           {
             var body = Decode(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
             cancel.ThrowIfCancellationRequested();
-            Apply(response, body, url, context, receiver, IsStale(status));
+            Apply(response, body, url, context, receiver);
+            if (IsStale(status))
+            {
+              return () => receiver.MarkEnvironmentStale(() =>
+              {
+                lock (_lock) _stale = true;
+              });
+            }
           }
           else if (IsRejection(status))
           {
             // for an earlier context it means nothing: the new one's request finds out for itself
-            if (receiver.Fail(() =>
+            bool failed;
+            using (OrderedDispatcher.Later())
             {
-              lock (_lock) _dead = true;
-            }))
+              failed = receiver.Fail(() =>
+              {
+                lock (_lock) _dead = true;
+              });
+            }
+
+            if (failed)
             {
               Log.Error(this, $"featurehub: the server answered {status}: there is a problem with the API key or configuration, and it will not be asked again");
             }
@@ -416,10 +440,11 @@ namespace FeatureHubSDK
           }
         }
       }
+
+      return null;
     }
 
-    private void Apply(HttpResponseMessage response, Body body, string url, CancellationToken context, FeatureReceiver receiver,
-      bool stale)
+    private void Apply(HttpResponseMessage response, Body body, string url, CancellationToken context, FeatureReceiver receiver)
     {
       lock (_lock)
       {
@@ -430,14 +455,7 @@ namespace FeatureHubSDK
         _interval = body.Interval ?? _configuredInterval;
       }
 
-      receiver.UpdateFeatures(body.Features);
-      if (stale)
-      {
-        receiver.MarkEnvironmentStale(() =>
-        {
-          lock (_lock) _stale = true;
-        });
-      }
+      using (OrderedDispatcher.Later()) receiver.UpdateFeatures(body.Features);
     }
 
     public void Close()

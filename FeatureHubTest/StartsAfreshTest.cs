@@ -377,8 +377,7 @@ namespace FeatureHubTest
       else config.EdgeService = new Reusable(Make);
 
       // only a flag is read: the user's context is not built again
-      await Reading(context, () => context["pastry"].StringValue == "again " + Sent(config, plan));
-      Assert.That(config.Readyness, Is.EqualTo(Readyness.Ready));
+      await Reading(context, () => context["pastry"].StringValue == "again " + Sent(config, plan) && config.Readyness == Readyness.Ready);
       Assert.That(Server.Requests.Skip(before).First().Header("x-featurehub"), Is.EqualTo(Sent(config, plan)));
     }
 
@@ -432,6 +431,692 @@ namespace FeatureHubTest
       {
         FeatureHubConfig.defaultEdgeProvider = provider;
       }
+    }
+
+    public enum Failure
+    {
+      Throws,
+      Fails,
+      FailsLater
+    }
+
+    // and fails at first
+    private sealed class Failing : IEdgeService
+    {
+      private readonly Failure _how;
+      private int _failures;
+      private readonly Plain _plain;
+      public readonly ConcurrentQueue<string> Calls = new ConcurrentQueue<string>();
+      public Action BeforeFailing = () => { };
+
+      public Failing(IFeatureRepositoryContext repository, Failure how, int failures)
+      {
+        _plain = new Plain(repository);
+        _how = how;
+        _failures = failures;
+      }
+
+      public bool ClientEvaluation => false;
+      public bool IsRequiresReplacementOnHeaderChange => false;
+
+      public Task Poll()
+      {
+        Calls.Enqueue("poll");
+        return Task.CompletedTask;
+      }
+
+      public Task ContextChange(string newHeader)
+      {
+        Calls.Enqueue(newHeader);
+        if (_failures-- <= 0) return _plain.ContextChange(newHeader);
+        BeforeFailing();
+        if (_how == Failure.Throws) throw new InvalidOperationException("no char-siu");
+        return _how == Failure.Fails ? Task.FromException(new InvalidOperationException("no char-siu")) : Later();
+      }
+
+      private static async Task Later()
+      {
+        await Task.Delay(20);
+        throw new InvalidOperationException("no char-siu");
+      }
+
+      public void Close()
+      {
+      }
+    }
+
+    // transport-context-again
+    [Test]
+    public async Task AConnectionOfYourOwnIsOnlyToldAgainByTheNextBuild([Values] Failure how, [Values("read", "init", "build", "flag")] string first,
+      [Values] bool replaces)
+    {
+      const string free = "plan=free,userkey=ling";
+      var config = Connect(ConnectionMode.PassivePolling, ServerKey);
+      var context = config.NewContext().UserKey("ling").Attr("plan", "free");
+      if (replaces) await context.Build();
+      else if (first != "build") return; // nothing else has a context to tell the first connection
+      var ling = OpenFeature.Model.EvaluationContext.Builder().SetTargetingKey("ling").Set("plan", "free").Build();
+      var provider = new FeatureHubProvider(config);
+      if (first == "flag") await provider.InitializeAsync(ling);
+      var own = new Failing(config.Repository, how, 1);
+      config.EdgeService = own;
+
+      try
+      {
+        if (first == "init") await config.Init();
+        else if (first == "build") await context.Build();
+        else if (first == "flag") await provider.ResolveStringValueAsync("pastry", "x", ling);
+        else _ = context["pastry"].StringValue;
+        Assert.That(first, Is.EqualTo("read").Or.EqualTo("flag"), "the application is told");
+      }
+      catch (InvalidOperationException)
+      {
+      }
+
+      await Task.Delay(60);
+      for (var i = 0; i < 2; i++) _ = context["pastry"].StringValue;
+      await config.Init();
+      if (first == "flag") await provider.ResolveStringValueAsync("pastry", "x", ling);
+      Assert.That(own.Calls.Where(c => c != "poll"), Is.EqualTo(new[] {free}));
+
+      await context.Build();
+      Assert.That(own.Calls.Where(c => c != "poll"), Is.EqualTo(new[] {free, free}));
+      Assert.That(context["pastry"].StringValue, Is.EqualTo("own " + free));
+      await context.Attr("plan", "paid").Build();
+      Assert.That(own.Calls.Where(c => c != "poll"), Is.EqualTo(new[] {free, free, "plan=paid,userkey=ling"}));
+      await provider.ShutdownAsync();
+    }
+
+    [Test]
+    public async Task ReadsAtOnceTellAConnectionOfYourOwnTheUsersContextOnce()
+    {
+      var config = Connect(ConnectionMode.PassivePolling, ServerKey);
+      var context = await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+      for (var i = 0; i < 200; i++)
+      {
+        var own = new Plain(config.Repository);
+        config.EdgeService = own;
+        using var together = new Barrier(3);
+        await Task.WhenAll(Enumerable.Range(0, 3).Select(_ => Task.Run(() =>
+        {
+          together.SignalAndWait();
+          return context["pastry"].StringValue;
+        })));
+        Assert.That(own.Headers, Is.EqualTo(new[] {"plan=free,userkey=ling"}));
+      }
+    }
+
+    // while the first attempt was failing the plan changed, or another connection replaced it
+    [Test]
+    public async Task AConnectionOfYourOwnIsNotToldAgainWhatIsNoLongerSo([Values] bool replaced)
+    {
+      var config = Connect(ConnectionMode.PassivePolling, ServerKey);
+      var context = await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+      var own = new Failing(config.Repository, Failure.FailsLater, 1);
+      config.EdgeService = own;
+      _ = context["pastry"].StringValue;
+      var next = new Failing(config.Repository, Failure.Fails, 0);
+      if (replaced) config.EdgeService = next;
+      else await context.Attr("plan", "paid").Build();
+      await Task.Delay(100);
+      _ = context["pastry"].StringValue;
+      _ = context["pastry"].StringValue;
+      if (replaced) Assert.That((string.Join("|", own.Calls), string.Join("|", next.Calls)), Is.EqualTo(("plan=free,userkey=ling", "plan=free,userkey=ling|poll")));
+      else Assert.That(own.Calls, Is.EqualTo(new[] {"plan=free,userkey=ling", "plan=paid,userkey=ling", "poll", "poll"}));
+    }
+
+    private static async Task WithConnectionsOfYourOwn(EdgeServiceSource source, Func<Task> test)
+    {
+      var provider = FeatureHubConfig.defaultEdgeProvider;
+      FeatureHubConfig.defaultEdgeProvider = source;
+      try
+      {
+        await test();
+      }
+      finally
+      {
+        FeatureHubConfig.defaultEdgeProvider = provider;
+      }
+    }
+
+    // says what it is told to as it is being made
+    private sealed class Made : IEdgeService
+    {
+      public readonly ConcurrentQueue<string> Calls = new ConcurrentQueue<string>();
+      public Made(Action<Made> making = null) => making?.Invoke(this);
+      public bool ClientEvaluation => false;
+      public bool IsRequiresReplacementOnHeaderChange => false;
+      public void Close() => Calls.Enqueue("close");
+
+      public Task Poll()
+      {
+        Calls.Enqueue("poll");
+        return Task.CompletedTask;
+      }
+
+      public Task ContextChange(string header)
+      {
+        Calls.Enqueue(header);
+        return Task.CompletedTask;
+      }
+    }
+
+    private static FeatureState AtOnce => new FeatureState("id-pastry", "pastry", false, 1, FeatureValueType.STRING, "at once");
+
+    public enum Replacer
+    {
+      Given,
+      GivenTheSame,
+      SetToNull,
+      Used
+    }
+
+    // replaced-while-being-made
+    [Test]
+    public async Task AConnectionReplacedAsItIsMadeIsClosed([Values] Replacer by, [Values] bool replacesOne, [Values] bool readyness)
+    {
+      var made = new ConcurrentQueue<Made>();
+      EdgeFeatureHubConfig config = null;
+      var rejects = false;
+      Made given = null;
+      await WithConnectionsOfYourOwn((r, c) =>
+      {
+        var one = new Made(m =>
+        {
+          made.Enqueue(m);
+          if (!rejects) return;
+          rejects = false;
+          ((FeatureHubRepository) r).Notify(SSEResultState.Failure, null);
+        });
+        return one;
+      }, async () =>
+      {
+        Connect(ConnectionMode.PassivePolling, ServerKey); // for what the server answers
+        config = Track(new EdgeFeatureHubConfig(Server.Url, ServerKey));
+        var context = config.NewContext().UserKey("ling").Attr("plan", "free");
+        if (replacesOne) await context.Build();
+        made.Clear();
+        var replaced = 0;
+        void Replace()
+        {
+          if (Interlocked.Exchange(ref replaced, 1) != 0) return;
+          if (by == Replacer.Used) config.UsePassivePolling(TimeSpan.FromMinutes(1));
+          else if (by == Replacer.SetToNull) config.EdgeService = null;
+          else config.EdgeService = given = by == Replacer.Given ? new Made() : made.Single();
+        }
+
+        if (readyness) config.Repository.ReadynessHandler += (sender, now) =>
+        {
+          if (now == Readyness.Failed) Replace();
+        };
+        else config.AddConnectionEventListener(_ => Replace());
+        rejects = true;
+        if (replacesOne) config.EdgeService = null;
+        await context.Build();
+
+        Assert.That(replaced, Is.EqualTo(1));
+        Assert.That(config.ConnectionFailed, Is.False);
+        var older = made.First();
+        if (by == Replacer.GivenTheSame) Assert.That((older.Calls.First(), older.Calls.Contains("close")), Is.EqualTo(("plan=free,userkey=ling", false)));
+        else Assert.That(older.Calls, Is.EqualTo(new[] {"close"}));
+        if (given != null) Assert.That(config.EdgeService, Is.SameAs(given));
+        if (by == Replacer.Used)
+        {
+          Assert.That(config.EdgeService, Is.InstanceOf<EdgeClientPoll>());
+          Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("works plan=free,userkey=ling"));
+        }
+
+        Assert.That(made.Count, Is.EqualTo(by == Replacer.SetToNull ? 2 : 1));
+        if (by == Replacer.Used) return;
+        var newest = (Made) config.EdgeService;
+        _ = context["pastry"].StringValue;
+        Assert.That(newest.Calls, Is.EqualTo(new[] {"plan=free,userkey=ling", "poll"}));
+      });
+    }
+
+    [Test]
+    public async Task AConnectionThatBringsFeaturesAndCannotBeMadeLeavesThemStale([Values] bool hadFeatures, [Values] bool contextsOwn)
+    {
+      var step = 0;
+      IEdgeService Source(IFeatureRepositoryContext r, IFeatureHubConfig c)
+      {
+        var repository = (FeatureHubRepository) r;
+        if (step == 1)
+        {
+          repository.UpdateFeatures(new[] {AtOnce});
+          throw new InvalidOperationException("no char-siu");
+        }
+
+        if (step == 0 && hadFeatures) repository.UpdateFeatures(new[] {AtOnce});
+        if (step == 0) repository.Notify(SSEResultState.Failure, null);
+        return contextsOwn ? new StopsAtOnce(r, "") : (IEdgeService) new Made();
+      }
+
+      await WithConnectionsOfYourOwn(Source, async () =>
+      {
+        var config = Track(new EdgeFeatureHubConfig(Server.Url, ServerKey));
+        var told = new ConcurrentQueue<ConnectionEvent>();
+        config.AddConnectionEventListener(told.Enqueue);
+        var context = config.NewContext(null, contextsOwn ? Source : (EdgeServiceSource) null).UserKey("ling").Attr("plan", "free");
+        await context.Build();
+        Assert.That((config.ConnectionFailed, config.Readyness), Is.EqualTo((true, hadFeatures ? Readyness.Stale : Readyness.Failed)));
+        step = 1;
+        if (!contextsOwn) config.EdgeService = null;
+        Assert.ThrowsAsync<InvalidOperationException>(() => contextsOwn ? context.Attr("plan", "paid").Build() : config.Init());
+        Assert.That((config.ConnectionFailed, config.Readyness, told.Count), Is.EqualTo((true, Readyness.Stale, 1)));
+        Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("at once"));
+
+        step = 2;
+        if (contextsOwn) await context.Build();
+        else await config.Init();
+        Assert.That((config.ConnectionFailed, config.Readyness), Is.EqualTo((false, Readyness.Stale)));
+      });
+    }
+
+    [Test]
+    public async Task OneThatIsNotGivenAConnectionAsksOnce([Values("init", "build", "read", "provider")] string first, [Values] bool replacesOne)
+    {
+      var asked = 0;
+      var gives = replacesOne;
+      await WithConnectionsOfYourOwn((r, c) =>
+      {
+        if (gives) return new Made();
+        Interlocked.Increment(ref asked);
+        return null;
+      }, async () =>
+      {
+        var config = Track(new EdgeFeatureHubConfig(Server.Url, first == "read" ? ClientKey : ServerKey));
+        IClientContext context = null;
+        if (replacesOne || first != "read") context = config.NewContext().UserKey("ling");
+        if (replacesOne && first == "build") await context.Build();
+        if (replacesOne)
+        {
+          _ = config.EdgeService;
+          gives = false;
+          config.EdgeService = null;
+        }
+
+        async Task Ask()
+        {
+          if (first == "init") await config.Init();
+          else if (first == "build") await context.Build();
+          else if (first == "read") _ = (context ?? config.NewContext())["pastry"].StringValue;
+          else await new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(100)})
+            .InitializeAsync(OpenFeature.Model.EvaluationContext.Empty);
+        }
+
+        var ex = Assert.CatchAsync(Ask);
+        Assert.That(ex.Message, Does.Contain("no connection"));
+        Assert.That(ex, first == "provider" ? Is.InstanceOf<OpenFeature.Error.ProviderFatalException>() : Is.InstanceOf<FeatureHubConfigurationException>());
+        Assert.Catch(() => _ = config.EdgeService);
+        await Task.Delay(50);
+        Assert.That(asked, Is.EqualTo(1));
+
+        gives = true;
+        config.EdgeService = null;
+        Assert.That(config.EdgeService, Is.InstanceOf<Made>());
+      });
+    }
+
+    // connection_events.no_locks: what another thread does while a listener waits for it
+    private static void OnAnotherThread(ConcurrentQueue<string> hung, Func<Task> does)
+    {
+      if (!Task.Run(does).Wait(TimeSpan.FromSeconds(4))) hung.Enqueue("it hung");
+    }
+
+    [Test]
+    public async Task AListenerCanWaitForAnotherThread([Values] ConnectionMode mode, [Values("rejects", "stale", "features")] string on,
+      [Values] bool replaces, [Values(ServerKey, ClientKey)] string key)
+    {
+      var config = Connect(mode, key);
+      if (mode == ConnectionMode.PassivePolling) config.UsePassivePolling(TimeSpan.FromMinutes(1));
+      var hung = new ConcurrentQueue<string>();
+      var context = config.NewContext().UserKey("ling").Attr("plan", "free");
+      var acted = 0;
+      void Act()
+      {
+        if (Interlocked.Exchange(ref acted, 1) != 0) return;
+        OnAnotherThread(hung, async () =>
+        {
+          _answer = "again";
+          if (replaces) Replace(config, mode, Way.SetToNull);
+          await context.Attr("plan", "paid").Build();
+          _ = context["pastry"].StringValue;
+          await config.Init();
+        });
+      }
+
+      if (on == "features") config.Repository.ReadynessHandler += (sender, now) =>
+      {
+        if (now == Readyness.Ready) Act();
+      };
+      else config.AddConnectionEventListener(_ => Act());
+      if (on != "features") _answer = on;
+      if (key == ServerKey) await context.Build();
+      else await config.Init();
+      await Eventually(() => acted == 1);
+      // with nothing to change, the next poll is a minute away
+      if (replaces || on == "features" && (key == ServerKey || mode != ConnectionMode.PassivePolling)) await Reading(context, () => context["pastry"].StringValue == "again " + Sent(config, "paid"));
+      Assert.That(hung, Is.Empty);
+    }
+
+    [Test]
+    public async Task AListenerCanWaitForAnotherThreadAsAConnectionIsMade([Values("build", "init", "contexts own", "provider starts", "flag")] string by,
+      [Values] bool fromAnotherThread)
+    {
+      var hung = new ConcurrentQueue<string>();
+      var rejects = by != "flag";
+      IEdgeService Source(IFeatureRepositoryContext r, IFeatureHubConfig c)
+      {
+        if (!rejects) return new Plain(r);
+        rejects = false;
+        if (fromAnotherThread) Task.Run(() => ((FeatureHubRepository) r).Notify(SSEResultState.Failure, null)).Wait();
+        else ((FeatureHubRepository) r).Notify(SSEResultState.Failure, null);
+        return new Plain(r);
+      }
+
+      await WithConnectionsOfYourOwn(Source, async () =>
+      {
+        var config = Track(new EdgeFeatureHubConfig(Server.Url, ServerKey));
+        var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromSeconds(2)});
+        OpenFeature.Model.EvaluationContext On(string plan) => OpenFeature.Model.EvaluationContext.Builder().SetTargetingKey("ling").Set("plan", plan).Build();
+        var context = config.NewContext(null, by == "contexts own" ? Source : (EdgeServiceSource) null).UserKey("ling").Attr("plan", "free");
+        if (by == "flag")
+        {
+          await provider.InitializeAsync(On("free"));
+          rejects = true;
+        }
+
+        var acted = 0;
+        config.AddConnectionEventListener(happened =>
+        {
+          if (Interlocked.Exchange(ref acted, 1) != 0) return;
+          OnAnotherThread(hung, async () =>
+          {
+            if (by != "contexts own") config.EdgeService = new Plain(config.Repository);
+            if (by.StartsWith("provider") || by == "flag") await provider.ResolveStringValueAsync("pastry", "x", On("paid"));
+            else await context.Attr("plan", "paid").Build();
+            _ = context["pastry"].StringValue;
+          });
+        });
+
+        if (by == "init") await config.Init();
+        else if (by == "provider starts")
+        {
+          try
+          {
+            await provider.InitializeAsync(On("free"));
+          }
+          catch (OpenFeature.Error.ProviderFatalException)
+          {
+            // it is said before the listener has replaced the connection
+          }
+        }
+        else if (by == "flag")
+        {
+          config.EdgeService = null;
+          await provider.ResolveStringValueAsync("pastry", "x", On("free"));
+        }
+        else await context.Build();
+
+        await Eventually(() => acted == 1);
+        if (by != "contexts own") await Eventually(() => !config.ConnectionFailed);
+        await Task.Delay(50);
+        Assert.That(hung, Is.Empty);
+        await provider.ShutdownAsync();
+      });
+    }
+
+    [Test]
+    public async Task AListenerCanWaitForAFlagWhileAProviderChangesThePlan([Values] ConnectionMode mode, [Values(Readyness.Stale, Readyness.Ready)] Readyness on)
+    {
+      var config = Connect(mode, ServerKey);
+      var hung = new ConcurrentQueue<string>();
+      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromSeconds(10)});
+      OpenFeature.Model.EvaluationContext On(string plan) => OpenFeature.Model.EvaluationContext.Builder().SetTargetingKey("ling").Set("plan", plan).Build();
+      await provider.InitializeAsync(On("free"));
+      await Task.Delay(20);
+      var acted = 0;
+      config.Repository.ReadynessHandler += (sender, now) =>
+      {
+        if (now == on && Interlocked.Exchange(ref acted, 1) == 0) OnAnotherThread(hung, () => provider.ResolveStringValueAsync("pastry", "x", On("paid")));
+      };
+      Assert.That((await provider.ResolveStringValueAsync("pastry", "x", On("paid"))).Value, Is.EqualTo("works plan=paid,userkey=ling"));
+      await Eventually(() => acted == 1);
+      await Task.Delay(20);
+      Assert.That(hung, Is.Empty);
+      await provider.ShutdownAsync();
+    }
+
+    [Test]
+    public async Task AListenerCanWaitForAnotherThreadAsAStoreLoads([Values] bool provided)
+    {
+      var config = Connect(ConnectionMode.PassivePolling, ClientKey).AddStore(new AtOnceStore());
+      var hung = new ConcurrentQueue<string>();
+      var acted = 0;
+      config.Repository.ReadynessHandler += (sender, now) =>
+      {
+        if (Interlocked.Exchange(ref acted, 1) != 0) return;
+        OnAnotherThread(hung, () =>
+        {
+          _ = config.EdgeService;
+          return Task.CompletedTask;
+        });
+      };
+      var provider = new FeatureHubProvider(config);
+      if (provided) await provider.InitializeAsync(OpenFeature.Model.EvaluationContext.Empty);
+      else await config.Init();
+      Assert.That((acted, hung.Count), Is.EqualTo((1, 0)));
+      await provider.ShutdownAsync();
+    }
+
+    private sealed class AtOnceStore : IFeatureStore
+    {
+      public bool Connected => true;
+
+      public Task Attach(FeatureStoreTarget target)
+      {
+        target.Repository.UpdateFeatures(new[] {new FeatureState("id-pastry", "pastry", false, 0, FeatureValueType.STRING, "stored")}, "fwend");
+        return Task.CompletedTask;
+      }
+
+      public Task Close() => Task.CompletedTask;
+    }
+
+    // transport-context-again: a store's features are not FeatureHub's answer
+    [Test]
+    public async Task TheSameContextIsAskedForAgainThoughAStoreHasFeatures([Values("passive", "active", "zero", "streaming", "own")] string how)
+    {
+      var up = false;
+      Server.Handler = async r =>
+      {
+        if (!up) await r.Answer(503);
+        else if (r.Header("Accept") != "text/event-stream") await r.Answer(200, Environment(Feature(value: "\"works\"")));
+        else
+        {
+          await r.OpenStream();
+          await r.Event("features", $"[{Feature(value: "\"works\"")}]");
+          await r.Hold();
+        }
+      };
+      var config = Config(ServerKey, new ConnectionOptions {ReconnectPolicy = Quickly()}).AddStore(new AtOnceStore());
+      if (how == "streaming") config.UseStreaming();
+      else if (how == "active") config.UseActivePolling(TimeSpan.FromMinutes(1));
+      else config.UsePassivePolling(how == "zero" ? TimeSpan.Zero : TimeSpan.FromMinutes(1));
+      var own = new Failing(config.Repository, Failure.Fails, 1);
+      if (how == "own") config.EdgeService = own;
+      await config.AttachStores();
+      var context = config.NewContext().UserKey("ling").Attr("plan", "free");
+      async Task Build()
+      {
+        try
+        {
+          await context.Build();
+        }
+        catch (InvalidOperationException) when (how == "own")
+        {
+        }
+      }
+
+      if (how == "streaming") _ = context.Build(); // which waits, as it goes on trying
+      else await Build();
+      if (how != "own") await Eventually(() => Server.Requests.Length >= 1);
+      await Task.Delay(20);
+      Assert.That((config.Readyness, context["pastry"].StringValue), Is.EqualTo((Readyness.Ready, "stored")));
+      up = true;
+      await Build();
+      await Eventually(() => context["pastry"].StringValue == (how == "own" ? "own plan=free,userkey=ling" : "works"));
+      if (how == "own" || how == "streaming") return;
+      Assert.That(Server.Requests.Length, Is.EqualTo(2));
+      await Build();
+      Assert.That(Server.Requests.Length, Is.EqualTo(2));
+    }
+
+    // listeners-still-true: the first listener's replacement cannot be made
+    [Test]
+    public async Task ListenersAreStillToldIfTheReplacementCannotBeMade([Values("throws", "nothing", "setting")] string how,
+      [Values] bool onAnotherThread, [Values] bool stale)
+    {
+      var gives = true;
+      EdgeServiceSource source = (r, c) => gives ? (IEdgeService) new Made() : how == "throws" ? throw new InvalidOperationException("no char-siu") : null;
+      try
+      {
+        await WithConnectionsOfYourOwn(source, async () =>
+        {
+          var config = Track(new EdgeFeatureHubConfig(Server.Url, ClientKey));
+          await config.Init();
+          var repository = (FeatureHubRepository) config.Repository;
+          repository.UpdateFeatures(new[] {AtOnce});
+          var told = new ConcurrentQueue<ConnectionEvent>();
+          var ready = new ConcurrentQueue<Readyness>();
+          config.AddConnectionEventListener(happened =>
+          {
+            gives = false;
+            void Replace()
+            {
+              if (how == "setting")
+              {
+                System.Environment.SetEnvironmentVariable("FEATUREHUB_CONNECT_INTERVAL", "kwong");
+                config.UsePassivePolling();
+              }
+              else config.EdgeService = null;
+
+              Assert.Catch(() => _ = config.EdgeService);
+            }
+
+            if (onAnotherThread) Task.Run(Replace).Wait(TimeSpan.FromSeconds(5));
+            else Replace();
+          });
+          config.AddConnectionEventListener(told.Enqueue);
+          config.Repository.ReadynessHandler += (sender, now) => ready.Enqueue(now);
+          if (stale) repository.MarkEnvironmentStale();
+          else repository.Notify(SSEResultState.Failure, null);
+          Assert.That((told.Count, config.ConnectionFailed, config.EnvironmentStale), Is.EqualTo((1, !stale, stale)));
+          Assert.That(ready, Is.EqualTo(new[] {Readyness.Stale}));
+        });
+      }
+      finally
+      {
+        System.Environment.SetEnvironmentVariable("FEATUREHUB_CONNECT_INTERVAL", null);
+      }
+    }
+
+    // one that says so as it is being made
+    private sealed class StopsAtOnce : IEdgeService
+    {
+      public StopsAtOnce(IFeatureRepositoryContext repository, string how)
+      {
+        var used = (FeatureHubRepository) repository;
+        if (how.Contains("features")) used.UpdateFeatures(new[] {new FeatureState("id-pastry", "pastry", false, 1, FeatureValueType.STRING, "at once")});
+        if (how.Contains("rejects")) used.Notify(SSEResultState.Failure, null);
+        if (how.Contains("stale")) used.MarkEnvironmentStale();
+      }
+
+      public bool ClientEvaluation => false;
+      public bool IsRequiresReplacementOnHeaderChange => true;
+      public Task Poll() => Task.CompletedTask;
+      public Task ContextChange(string newHeader) => Task.CompletedTask;
+
+      public void Close()
+      {
+      }
+    }
+
+    [Test]
+    public async Task WhatAConnectionSaysAsItIsMadeIsNotForgotten([Values] bool provided, [Values("rejects", "stale", "features", "features, stale")] string how,
+      [Values] bool hadFeatures)
+    {
+      var provider = FeatureHubConfig.defaultEdgeProvider;
+      var config = Track(new EdgeFeatureHubConfig(Server.Url, ServerKey));
+      var repository = (FeatureHubRepository) config.Repository;
+      var told = new ConcurrentQueue<ConnectionEvent>();
+      config.AddConnectionEventListener(told.Enqueue);
+      var says = hadFeatures ? "features, rejects" : "rejects";
+      try
+      {
+        IClientContext context;
+        if (provided)
+        {
+          FeatureHubConfig.defaultEdgeProvider = (r, c) => new StopsAtOnce(r, says);
+          context = await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+        }
+        else context = await config.NewContext(null, (r, c) => new StopsAtOnce(r, says)).UserKey("ling").Attr("plan", "free").Build();
+
+        Assert.That((config.ConnectionFailed, config.Readyness), Is.EqualTo((true, hadFeatures ? Readyness.Stale : Readyness.Failed)));
+        says = how;
+        if (provided)
+        {
+          // its own settings are not these
+          System.Environment.SetEnvironmentVariable("FEATUREHUB_CONNECT_INTERVAL", "kwong");
+          config.EdgeService = null;
+          _ = config.EdgeService;
+        }
+        else await context.Attr("plan", "paid").Build();
+
+        Assert.That((config.ConnectionFailed, config.EnvironmentStale), Is.EqualTo((how == "rejects", how.Contains("stale"))));
+        Assert.That(config.Readyness, Is.EqualTo(how == "features" ? Readyness.Ready
+          : how == "features, stale" || hadFeatures ? Readyness.Stale
+          : how == "rejects" ? Readyness.Failed : Readyness.NotReady));
+        Assert.That(told.Count, Is.EqualTo(how == "features" ? 1 : 2));
+      }
+      finally
+      {
+        System.Environment.SetEnvironmentVariable("FEATUREHUB_CONNECT_INTERVAL", null);
+        FeatureHubConfig.defaultEdgeProvider = provider;
+      }
+    }
+
+    // a listener that is told that it is NotReady replaces the connection once more
+    [Test]
+    public async Task AConnectionReplacedAgainAsItIsMadeIsNotUsed([Values("init", "build", "read")] string then, [Values] ConnectionMode mode, [Values] bool given)
+    {
+      var config = Connect(mode, ServerKey, "rejects");
+      var context = await Start(config);
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.Failed));
+
+      var replaced = 0;
+      config.Repository.ReadynessHandler += (sender, now) =>
+      {
+        if (now == Readyness.NotReady && Interlocked.Exchange(ref replaced, 1) == 0) Replace(config, mode, given ? Way.Given : Way.SetToNull);
+      };
+      _answer = "again";
+      // it cannot be made, so nothing is told, until the settings are corrected
+      const string timeouts = "FEATUREHUB_POLLING_REQ_TIMEOUT", streams = "FEATUREHUB_SSE_READ_TIMEOUT";
+      System.Environment.SetEnvironmentVariable(timeouts, "kwong");
+      System.Environment.SetEnvironmentVariable(streams, "kwong");
+      config.EdgeService = null;
+      System.Environment.SetEnvironmentVariable(timeouts, null);
+      System.Environment.SetEnvironmentVariable(streams, null);
+      var plan = "free";
+      if (then == "init") await config.Init().WaitAsync(TimeSpan.FromSeconds(5));
+      if (then == "read") _ = context["pastry"].StringValue;
+      if (then == "build") plan = "paid";
+      if (then == "build") await context.Attr("plan", "paid").Build();
+
+      // with nothing else to ask for them
+      await Eventually(() => config.Readyness == Readyness.Ready);
+      Assert.That(config.Repository["pastry"].StringValue, Is.EqualTo("again " + Sent(config, plan)));
+      Assert.That(replaced, Is.EqualTo(1));
     }
 
     // the user the configuration already has goes on with the context they built

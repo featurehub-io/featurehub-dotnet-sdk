@@ -289,22 +289,44 @@ namespace FeatureHubSDK
 
       var repository = _repository as FeatureHubRepository;
       IEdgeService edgeService;
-      var replaces = false;
-      lock (_connecting)
+      var held = false;
+      try
       {
-        // one connection, however many threads are the first to build this
-        if (_currentEdgeService == null)
+        lock (_connecting)
         {
-          _currentEdgeService = _edgeServiceSource(_repository, _config);
-          replaces = _replaces;
-          _replaces = false;
-          if (replaces) repository?.StartAfresh();
-        }
+          // one connection, however many threads are the first to build this
+          if (_currentEdgeService == null)
+          {
+            // it can say something as it is made, and listeners must not be told with the lock
+            var before = repository?.SaidSoFar;
+            repository?.HoldEvents();
+            held = true;
+            try
+            {
+              _currentEdgeService = _edgeServiceSource(_repository, _config) ?? throw new NoConnectionException();
+            }
+            catch (Exception)
+            {
+              if (before != null) repository.CouldNotBeMade(before.Value);
+              throw;
+            }
 
-        edgeService = _currentEdgeService;
+            if (_replaces) repository?.StartAfresh(before);
+            _replaces = false;
+          }
+
+          edgeService = _currentEdgeService;
+        }
+      }
+      finally
+      {
+        if (held)
+        {
+          repository?.ReleaseEvents();
+          repository?.TellListeners();
+        }
       }
 
-      if (replaces) repository?.TellListeners();
       return edgeService;
     }
 
@@ -316,9 +338,9 @@ namespace FeatureHubSDK
       while (true)
       {
         var edgeService = Connection();
-        (_config as EdgeFeatureHubConfig)?.Tells(edgeService);
         if (attributes != null) (edgeService as PollingEdgeService)?.SetContext(attributes);
-        await edgeService.ContextChange(header).ConfigureAwait(false);
+        await (_config is EdgeFeatureHubConfig config ? config.ChangeContext(edgeService, header)
+          : edgeService.ContextChange(header)).ConfigureAwait(false);
         if (!SharesConnection || Connection() == edgeService) return;
 
         // another context may have changed it since
