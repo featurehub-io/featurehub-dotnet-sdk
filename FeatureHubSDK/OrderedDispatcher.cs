@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace FeatureHubSDK
@@ -10,21 +11,30 @@ namespace FeatureHubSDK
   /// </summary>
   internal sealed class OrderedDispatcher
   {
+    private static readonly TimeSpan ForListeners = TimeSpan.FromMilliseconds(100);
+
     private readonly Queue<Action> _queue = new Queue<Action>();
     private bool _draining;
     private int _held;
-    [ThreadStatic] private static int _later;
+    private readonly ThreadLocal<int> _later = new ThreadLocal<int>();
 
     /// <summary>
-    /// What this thread does, until the result is disposed of, tells nobody anything, as it is done with a lock (or
+    /// What this thread does, until the result is disposed of, tells none of our listeners anything, as it is done with a lock (or
     /// something else that others wait for), which a listener, or a thread it waits for, may need. Drain after that.
     /// </summary>
-    public static IDisposable Later() => new Scope();
+    public IDisposable Later() => new Scope(_later);
 
     private sealed class Scope : IDisposable
     {
-      public Scope() => _later++;
-      public void Dispose() => _later--;
+      private readonly ThreadLocal<int> _later;
+
+      public Scope(ThreadLocal<int> later)
+      {
+        _later = later;
+        _later.Value++;
+      }
+
+      public void Dispose() => _later.Value--;
     }
 
     /// <summary>
@@ -49,18 +59,31 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// Tells everything queued, unless that is already being done (by another thread, or by our caller).
+    /// Tells everything queued, unless that is already being done (by another thread, or by our caller), and waits for it.
+    /// That is only for so long, as a listener can wait for another thread, which can wait for what our caller does next.
     /// </summary>
-    public void Drain()
-    {
-      if (_later > 0) return;
+    public void Drain() => DrainInTime().Wait();
 
+    public Task DrainInTime()
+    {
+      if (_later.Value > 0 || !Begin()) return Task.CompletedTask;
+
+      // on a thread of its own, as a listener that blocks one of the pool's would hold up what else the SDK does there
+      var told = Task.Factory.StartNew(TellAll, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+      return Task.WhenAny(told, Task.Delay(ForListeners));
+    }
+
+    private bool Begin()
+    {
       lock (_queue)
       {
-        if (_draining || _held > 0) return;
-        _draining = true;
+        if (_draining || _held > 0 || _queue.Count == 0) return false;
+        return _draining = true;
       }
+    }
 
+    private void TellAll()
+    {
       while (true)
       {
         Action action;
@@ -86,6 +109,17 @@ namespace FeatureHubSDK
       }
     }
 
-    public void DrainInBackground() => Task.Run(Drain);
+    /// <summary>
+    /// Tells everything queued on this thread. Only for our own listeners, which wait for nothing, so locks do not matter.
+    /// </summary>
+    public void DrainHere()
+    {
+      if (Begin()) TellAll();
+    }
+
+    public void DrainInBackground()
+    {
+      if (Begin()) Task.Run(TellAll);
+    }
   }
 }

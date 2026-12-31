@@ -183,6 +183,7 @@ namespace FeatureHubSDK
   public sealed class FeatureSnapshotClient : PollingEdgeService
   {
     private readonly string _url;
+    private readonly IFeatureRepositoryContext _repository;
     private volatile EvaluationAttributes _context;
 
     public FeatureSnapshotClient(IFeatureRepositoryContext repository, string featuresUrl, bool sendContext,
@@ -190,13 +191,20 @@ namespace FeatureHubSDK
       options ?? new ConnectionOptions())
     {
       _url = featuresUrl;
+      _repository = repository;
       SendsContext = sendContext;
       repository.ServerSideEvaluation = sendContext;
     }
 
     private protected override bool SendsContext { get; }
 
-    internal override void SetContext(EvaluationAttributes context) => _context = context;
+    internal override void SetContext(EvaluationAttributes context)
+    {
+      // unless a listener has changed it again by now
+      var wanted = (_repository as FeatureHubRepository)?.HeaderToAskFor;
+      if (_context == null || _context.Header != wanted || context.Header == wanted) _context = context;
+    }
+
     internal override EvaluationAttributes Context => _context;
 
     /// <summary>

@@ -130,6 +130,30 @@ namespace FeatureHubTest
       Assert.That(_told.Count, Is.EqualTo(madeAgainFirst ? 0 : 2));
     }
 
+    // found by C++: whatever keys FeatureHub has moved them between, an old copy changes nothing
+    [Test]
+    public void NoOldCopyOfAStoresUndoesAnyRename([Values] bool fullSet)
+    {
+      var keys = new[] {"old", "new", "other"};
+      var layouts = (from a in keys from b in keys from c in keys where a != b && b != c && a != c select new[] {a, b, c}).ToList();
+      foreach (var size in new[] {2, 3})
+      foreach (var now in layouts)
+      foreach (var before in layouts)
+      foreach (var reversed in new[] {false, true})
+      for (var older = 0; older < 1 << size; older++) // which of them also have an older version
+      {
+        Setup();
+        FeatureState[] Set(string[] layout, int old) => Enumerable.Range(0, size)
+          .Select(i => State((i + 1).ToString(), (old >> i & 1) == 1 ? 1 : 2, layout[i], "id" + i)).ToArray();
+        Hold(Set(now, 0));
+        var expected = Held();
+        var stored = Set(before, older);
+        FromStore(fullSet, reversed ? stored.Reverse().ToArray() : stored);
+        Assert.That(Held(), Is.EqualTo(expected), $"{string.Join(",", now)} was {string.Join(",", before)}, {size}");
+        Assert.That(_told, Is.Empty);
+      }
+    }
+
     [Test]
     public void AReadOnlyStoreRenamesAtTheSameVersion()
     {

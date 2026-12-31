@@ -145,6 +145,9 @@ namespace FeatureHubTest
 
       _server.Set(Json("ling:2 orm:1"));
       await ServerTest.Eventually(() => Text(_repository.HeldFeatures()) == "ling:2 orm:1");
+      await ServerTest.Eventually(() => updates > 0, "the listener is told"); // on another thread
+      reads = store.Reads;
+      await ServerTest.Eventually(() => store.Reads > reads + 3);
       Assert.That(updates, Is.EqualTo(1));
 
       await store.Close();
@@ -295,8 +298,10 @@ namespace FeatureHubTest
       var store = new Store(_server, isCache);
       var status = rejected == "late" ? 503 : rejected == "after features" ? 200 : 403;
       var version = 1;
+      var answers = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
       using (var server = new FakeServer(async r =>
       {
+        if (version == 2) await answers.Task;
         var feature = $"{{\"id\":\"ling\",\"key\":\"ling\",\"l\":false,\"version\":{version},\"type\":\"STRING\",\"value\":\"ling{version}\"}}";
         if (status != 200) await r.Answer(status);
         else if (r.Header("Accept") != "text/event-stream") await r.Answer(200, ServerTest.Environment(feature));
@@ -332,11 +337,13 @@ namespace FeatureHubTest
 
           status = 200;
           version = 2;
+          // it does not poll again in this test, as FeatureHub's next set would remove what only the store has
           if (mode == ConnectionMode.Streaming) config.UseStreaming();
-          else if (mode == ConnectionMode.ActivePolling) config.UseActivePolling(TimeSpan.FromMilliseconds(20));
-          else config.UsePassivePolling(TimeSpan.FromMilliseconds(20));
+          else if (mode == ConnectionMode.ActivePolling) config.UseActivePolling(TimeSpan.FromMinutes(1));
+          else config.UsePassivePolling(TimeSpan.FromMinutes(1));
 
           if (filledMeanwhile) Assert.That(config.Readyness, Is.EqualTo(Readyness.Stale));
+          answers.SetResult(true);
           async Task<string> Read(string key) => (await provider.ResolveStringValueAsync(key, "keep silent")).Value;
           await ServerTest.Eventually(() => Read("ling").Result == "ling2" && Stored == "ling:2");
 
@@ -1528,6 +1535,67 @@ namespace FeatureHubTest
       await Holds(sameWrite ? "fiona:1 ling:2 orm:1 tofu:1" : "fiona:1 ling:2 orm:2 tofu:1");
       await Refreshed(store);
       Assert.That(Held, Is.EqualTo(Stored));
+      await store.Close();
+    }
+
+    // connection_events.no_locks: a listener is told of what the store brings, and nothing waits for it to finish
+    [Test]
+    public async Task NothingWaitsForAListenerToldOfWhatAStoreBrings([Values] bool isCache, [Values] bool readOnly, [Values] bool refreshes,
+      [Values("attach", "close", "write")] string what)
+    {
+      if (what == "attach" && refreshes || what == "write" && readOnly) return;
+      using var release = new ManualResetEventSlim();
+      using var told = new ManualResetEventSlim();
+      var store = new Store(_server, isCache);
+      Task Attaches() => readOnly ? AttachReadOnly(store) : Attach(store);
+      if (refreshes) await Attaches();
+      _server.Set(Json("ling:1"));
+      _repository.ReadynessHandler += (sender, now) =>
+      {
+        told.Set();
+        release.Wait(TimeSpan.FromSeconds(8));
+      };
+      Task attached = Task.CompletedTask;
+      if (refreshes) _ = Task.Run(store.Refresh); // as the timer does
+      else attached = Attaches();
+      Assert.That(told.Wait(TimeSpan.FromSeconds(4)));
+
+      async Task Does()
+      {
+        await attached;
+        if (what == "close") await store.Close();
+        if (what != "write") return;
+        _repository.UpdateFeature(Features("ling:2")[0]);
+        await ServerTest.Eventually(() => Stored == "ling:2");
+      }
+
+      var does = Task.Run(Does);
+      var inTime = await Task.WhenAny(does, Task.Delay(1500)) == does;
+      release.Set();
+      await does.WaitAsync(TimeSpan.FromSeconds(10));
+      Assert.That(inTime, "it waited for the listener");
+      await store.Close();
+    }
+
+    // the first writes are still owed if one is given up, whether it has a new version or only a lock
+    [Test]
+    public async Task AWriteThatIsGivenUpAsTheStoreStartsIsMadeByARefresh([Values] bool isCache, [Values(1, 2)] int version)
+    {
+      var open = new TaskCompletionSource<bool>();
+      var writes = 0;
+      var store = new Store(_server, isCache, new SharedFeatureStoreOptions {Backoff = TimeSpan.Zero, RetryUpdateCount = 2}) {BeforeOpen = () => open.Task};
+      store.BeforeWrite = () => ++writes == 2 || writes == 3 ? Task.FromException(new TimeoutException()) : Task.CompletedTask;
+      var attached = Attach(store);
+      _repository.UpdateFeatures(Features("ling:1 orm:1"));
+      var changed = new FeatureState("ling", "ling", true, version, FeatureValueType.STRING, "char-siu");
+      _repository.UpdateFeature(changed);
+      open.SetResult(true);
+      await attached;
+      await ServerTest.Eventually(() => writes >= 3);
+      await Refreshed(store);
+      await ServerTest.Eventually(() => Stored == $"ling:{version} orm:1");
+      var ling = FeatureSetJson.Read(_server.Item).Single(f => f.Id == "ling");
+      Assert.That((ling.L, ling.Value), Is.EqualTo(((bool?) true, (object) "char-siu")));
       await store.Close();
     }
 

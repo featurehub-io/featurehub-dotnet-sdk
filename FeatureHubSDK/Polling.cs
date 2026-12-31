@@ -65,6 +65,7 @@ namespace FeatureHubSDK
 
     private protected ConnectionOptions Options { get; }
     private protected abstract bool SendsContext { get; }
+    internal IFeatureRepositoryContext Repository => _repository;
     internal OneUser User { get; set; } = new OneUser();
     internal FeatureHubRepository.Replacement Replacement { get; } = new FeatureHubRepository.Replacement();
 
@@ -239,7 +240,11 @@ namespace FeatureHubSDK
     /// Fetches the features for a new context. Once closed this makes one request, and no more. If another context
     /// replaces it meanwhile, waits for that one's request, as this one's features are not kept.
     /// </summary>
-    public Task ContextChange(string header)
+    public Task ContextChange(string header) => ContextChange(header, true);
+
+    /// <param name="isNew">false if the repository knows of it already. It can then have been told of a newer one since, which
+    /// is fetched instead</param>
+    internal Task ContextChange(string header, bool isNew)
     {
       if (SendsContext)
       {
@@ -252,7 +257,7 @@ namespace FeatureHubSDK
           return Task.FromException(e);
         }
 
-        (_repository as FeatureHubRepository)?.ContextChanging(header);
+        if (isNew) (_repository as FeatureHubRepository)?.ContextChanging(header);
       }
 
       var change = Change(header);
@@ -272,10 +277,14 @@ namespace FeatureHubSDK
     private Task Change(string header)
     {
       header = header ?? "";
+      bool answered;
 
       lock (_lock)
       {
         if (Finished || _closedForGood) return Task.CompletedTask;
+
+        // a listener told that the context changes can have changed it again by now, which is then what is wanted
+        if (SendsContext && _repository is FeatureHubRepository repository) header = repository.HeaderToAskFor;
 
         if (!_contextRequest.IsCompleted && header == (_header ?? "")) return _contextRequest;
 
@@ -299,9 +308,13 @@ namespace FeatureHubSDK
 
           return request;
         }
+
+        answered = SendsContext && _contextFetched;
       }
 
-      return Poll();
+      // once this context's features are here, this is as if a flag was read, which waits for no refresh
+      var poll = Poll();
+      return answered ? Task.CompletedTask : poll;
     }
 
     /// <summary>
@@ -371,7 +384,7 @@ namespace FeatureHubSDK
       // be can also replace this, which is then not stale.
       await TellListeners().ConfigureAwait(false);
       if (stale == null) return;
-      using (OrderedDispatcher.Later()) stale();
+      using ((_repository as FeatureHubRepository)?.Later()) stale();
       await TellListeners().ConfigureAwait(false);
     }
 
@@ -421,7 +434,7 @@ namespace FeatureHubSDK
           {
             // for an earlier context it means nothing: the new one's request finds out for itself
             bool failed;
-            using (OrderedDispatcher.Later())
+            using ((_repository as FeatureHubRepository)?.Later())
             {
               failed = receiver.Fail(() =>
               {
@@ -455,7 +468,7 @@ namespace FeatureHubSDK
         _interval = body.Interval ?? _configuredInterval;
       }
 
-      using (OrderedDispatcher.Later()) receiver.UpdateFeatures(body.Features);
+      using ((_repository as FeatureHubRepository)?.Later()) receiver.UpdateFeatures(body.Features);
     }
 
     public void Close()

@@ -1,8 +1,7 @@
-
-
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -98,7 +97,9 @@ namespace FeatureHubSDK
     private bool _givenNone; // the application's own provider of connections returned nothing, and is not asked again
     private volatile bool _awaitsOwn;
     private IEdgeService _new; // the listeners have yet to be told of what it said as it was made
-    private IEdgeService _leftOpen; // that one, if another was given meanwhile
+    private readonly List<IEdgeService> _leftOpen = new List<IEdgeService>(); // such ones, if another was given meanwhile
+    private int _made; // how many connections have been
+    private readonly ConditionalWeakTable<IEdgeService, Told> _told = new ConditionalWeakTable<IEdgeService, Told>();
     private EvaluationAttributes _replacedContext; // the last one, for a connection that is not given it again
     private readonly HashSet<IEdgeService> _contextEdgeServices = new HashSet<IEdgeService>();
     private IFeatureRepositoryContext _repository;
@@ -539,6 +540,8 @@ namespace FeatureHubSDK
       _changes++;
       _awaitsOwn = false;
       _edgeService = _untold = made;
+      _told.Remove(made); // it can be one that was used before
+      _made++;
       if (_replacedContext != null) (made as PollingEdgeService)?.SetContext(_replacedContext);
       if (_closed) made.CloseForGood();
       StartAfresh(before);
@@ -553,16 +556,14 @@ namespace FeatureHubSDK
 
     private void IsNoLongerNew(IEdgeService made)
     {
-      IEdgeService unwanted;
       lock (_lock)
       {
-        if (_new != made) return;
-        _new = null;
-        unwanted = _leftOpen;
-        _leftOpen = null;
+        if (_new == made) _new = null;
+        // unless it is used again
+        if (!_leftOpen.Remove(made) || _edgeService == made) return;
       }
 
-      unwanted?.CloseForGood();
+      made.CloseForGood();
     }
 
     /// <summary>
@@ -602,6 +603,7 @@ namespace FeatureHubSDK
       set
       {
         IEdgeService replaced = null;
+        var before = Volatile.Read(ref _made);
         lock (_lock)
         {
           if (value == null)
@@ -613,8 +615,15 @@ namespace FeatureHubSDK
             // which can be one that uses the last one, so that stays open, unless a listener replaces one that has only
             // just been made
             _replaces |= _edgeService != null && (_edgeService != value || _new == value) || _making > 0;
-            if (_new != null && _edgeService == _new && _new != value) _leftOpen = _new;
-            if (_edgeService != value) _untold = value;
+            if (_edgeService != value)
+            {
+              // or that was being made while this waited to replace it
+              if (_made != before) replaced = _edgeService;
+              else if (_new != null && _edgeService == _new) _leftOpen.Add(_new);
+              _untold = value;
+            }
+
+            _told.Remove(value);
             _edgeService = value;
             _edgeServiceGiven = true;
             _givenNone = _awaitsOwn = false;
@@ -684,20 +693,100 @@ namespace FeatureHubSDK
         }
       }
 
-      return header == null ? edgeService.Poll() : edgeService.ContextChange(header);
+      if (header == null) return edgeService.Poll();
+
+      var told = Tell(edgeService, header, _repository);
+      // the user's plan can have changed by the time that was told, by another thread that told it sooner
+      var wanted = (_repository as FeatureHubRepository)?.HeaderWanted ?? header;
+      return wanted == header ? told : Task.WhenAll(told, Tell(edgeService, wanted, _repository, true));
     }
 
     /// <summary>
-    /// Tells this connection the user's context.
+    /// Tells this connection the user's context, which the repository has been told of.
     /// </summary>
-    internal Task ChangeContext(IEdgeService edgeService, string header)
+    /// <param name="repository">the one it fills, if not this config's</param>
+    internal Task ChangeContext(IEdgeService edgeService, string header, IFeatureRepositoryContext repository = null)
     {
       lock (_lock)
       {
         if (_untold == edgeService) _untold = null;
       }
 
-      return edgeService.ContextChange(header);
+      return Tell(edgeService, header, repository ?? Repository);
+    }
+
+    /// <summary>
+    /// What one of the application's own connections was last told, and what came of it.
+    /// </summary>
+    private sealed class Told
+    {
+      public string Header;
+      public long Before; // how many full sets it, or another, had brought
+      public TaskCompletionSource<bool> Answer;
+    }
+
+    // Ours know what they have asked for. One of the application's own is told the same context again until it has brought a
+    // full set for it: neither a store's features nor a single one is an answer.
+    private Task Tell(IEdgeService edgeService, string header, IFeatureRepositoryContext repository, bool evenIfTold = false)
+    {
+      var own = repository as FeatureHubRepository;
+      if (edgeService is PollingEdgeService polling) return polling.ContextChange(header, polling.Repository != repository);
+      if (edgeService is EventServiceListener stream) return stream.ContextChange(header, stream.Repository != repository);
+      if (!ServerEvaluation) return edgeService.ContextChange(header);
+
+      var told = _told.GetOrCreateValue(edgeService);
+      TaskCompletionSource<bool> answer;
+      var polls = false;
+      lock (told)
+      {
+        // a listener told that the context changes can have changed it again by now, which is then what is wanted
+        header = own?.HeaderWanted ?? header;
+        if (!evenIfTold && told.Header == header)
+        {
+          var last = told.Answer.Task;
+          var answered = own == null ? last.Status == TaskStatus.RanToCompletion : own.FeatureHubSets != told.Before;
+          if (!last.IsCompleted) return answered ? Task.CompletedTask : last;
+          if (own != null && own.StoppedForGood) return Task.CompletedTask;
+          polls = answered;
+        }
+
+        if (!polls)
+        {
+          told.Header = header;
+          told.Before = own?.FeatureHubSets ?? 0;
+          told.Answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        answer = told.Answer;
+      }
+
+      if (polls)
+      {
+        // it may be time to ask for them again, as with ours, which nothing waits for
+        _ = edgeService.PollSafely();
+        return Task.CompletedTask;
+      }
+
+      Task change;
+      try
+      {
+        change = edgeService.ContextChange(header);
+      }
+      catch (Exception e)
+      {
+        answer.TrySetException(e);
+        _ = answer.Task.Exception; // whoever asked is told of it here
+        throw;
+      }
+
+      change.ContinueWith(t =>
+      {
+        if (t.IsFaulted) answer.TrySetException(t.Exception.InnerExceptions);
+        else if (t.IsCanceled) answer.TrySetCanceled();
+        else answer.TrySetResult(true);
+        _ = answer.Task.Exception;
+      }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+      return change;
     }
 
     /// <param name="repository">if not this config's, the context has its own connection to fill it, which closing
@@ -895,8 +984,9 @@ namespace FeatureHubSDK
         if (_closed) return;
         _closed = true;
         edgeService = _edgeService;
-        contexts = _contextEdgeServices.ToList();
+        contexts = _contextEdgeServices.Concat(_leftOpen.Where(e => e != edgeService)).ToList();
         _contextEdgeServices.Clear();
+        _leftOpen.Clear();
       }
 
       foreach (var context in contexts) context.CloseForGood();

@@ -56,7 +56,8 @@ namespace FeatureHubSDK
     private bool _refused; // its first context was another user's, so it has yet to be initialised
     private volatile bool _started;
     private volatile bool _becameReady; // after its initialisation had failed. From then on it is running
-    private IDisposable _connectionEvents;
+    private IDisposable _following;
+    private volatile Task _sending = Task.CompletedTask;
 
     /// <summary>
     /// An event to tell OpenFeature of, if it is still true by then.
@@ -269,7 +270,7 @@ namespace FeatureHubSDK
           if (await settled.ConfigureAwait(false)) return true;
           if (step < AskAgain) return false;
 
-          using (OrderedDispatcher.Later()) _ = _config.PollSafely();
+          using (_repository.Later()) _ = _config.PollSafely();
           TellInBackground();
         }
       }
@@ -399,18 +400,22 @@ namespace FeatureHubSDK
 
     private void FollowEvents()
     {
-      _repository.FeaturesChangedHandler += FeaturesChanged;
-      _repository.ReadynessHandler += ReadynessChanged;
-      _connectionEvents = _repository.AddConnectionEventListener(happened => Emit(new Happened
+      // these only queue events, so nothing waits for them
+      _following = _repository.Follow(new FeatureHubRepository.ProviderListener
       {
-        Payload = Event(ProviderEventTypes.ProviderStale, happened == ConnectionEvent.EnvironmentStale
-          ? "The environment is stale: its features will not be updated again"
-          : "The connection has permanently failed: features will not be updated again"),
-        StoppedConnection = _repository.Connection
-      }));
+        Stopped = Stopped, Ready = BroughtUpToDate, FeaturesChanged = FeaturesChanged
+      });
     }
 
-    private void FeaturesChanged(object sender, IReadOnlyCollection<string> keys)
+    private void Stopped(ConnectionEvent happened, int connection) => Emit(new Happened
+    {
+      Payload = Event(ProviderEventTypes.ProviderStale, happened == ConnectionEvent.EnvironmentStale
+        ? "The environment is stale: its features will not be updated again"
+        : "The connection has permanently failed: features will not be updated again"),
+      StoppedConnection = connection
+    });
+
+    private void FeaturesChanged(IReadOnlyCollection<string> keys)
     {
       var changed = Event(ProviderEventTypes.ProviderConfigurationChanged, "Features have changed");
       changed.FlagsChanged = keys.ToList();
@@ -418,15 +423,10 @@ namespace FeatureHubSDK
     }
 
     // it never is once the connection has stopped for good, so another has replaced it
-    private void ReadynessChanged(object sender, Readyness readyness)
+    private void BroughtUpToDate() => Emit(new Happened
     {
-      if (readyness != Readyness.Ready) return;
-
-      Emit(new Happened
-      {
-        Payload = Event(ProviderEventTypes.ProviderReady, "Another connection has brought the features up to date"), EndsStale = true
-      });
-    }
+      Payload = Event(ProviderEventTypes.ProviderReady, "Another connection has brought the features up to date"), EndsStale = true
+    });
 
     private ProviderEventPayload Event(ProviderEventTypes type, string message, ErrorType? error = null) =>
       new ProviderEventPayload {ProviderName = GetMetadata().Name, Type = type, Message = message, ErrorType = error};
@@ -436,7 +436,7 @@ namespace FeatureHubSDK
 
     private void Emit(Happened happened) => _events.Writer.TryWrite(happened);
 
-    private void SendEvents() => Task.Run(async () =>
+    private void SendEvents() => _sending = Task.Run(async () =>
     {
       var stale = false; // have we said so?
       try
@@ -472,13 +472,8 @@ namespace FeatureHubSDK
     {
       _started = false;
       _shutdown.Cancel();
-      _connectionEvents?.Dispose();
-      if (_repository != null)
-      {
-        _repository.FeaturesChangedHandler -= FeaturesChanged;
-        _repository.ReadynessHandler -= ReadynessChanged;
-      }
-
+      _following?.Dispose();
+      await _sending.ConfigureAwait(false); // so that no event comes after this
       if (_options.CloseConfigOnShutdown) await _config.Close().ConfigureAwait(false);
     }
 
@@ -631,7 +626,7 @@ namespace FeatureHubSDK
       if (_repository.HeaderWanted != context.Header)
       {
         // Only one flag is read at a time, so one that a listener has another thread read must not wait for this
-        using (OrderedDispatcher.Later()) ChangeContext(context);
+        using (_repository.Later()) ChangeContext(context);
         TellInBackground();
       }
       else
@@ -656,7 +651,7 @@ namespace FeatureHubSDK
     {
       var before = _repository.FeatureHubUpdates;
       Task refresh;
-      using (OrderedDispatcher.Later()) refresh = _config.PollSafely();
+      using (_repository.Later()) refresh = _config.PollSafely();
       TellInBackground();
       if (refresh.IsCompleted || _repository.Readyness != Readyness.Ready) return;
 

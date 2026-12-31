@@ -228,6 +228,11 @@ namespace FeatureHubSDK
     private readonly object _lock = new object();
     private readonly OrderedDispatcher _events = new OrderedDispatcher();
     private readonly OrderedDispatcher _updates = new OrderedDispatcher();
+    // the SDK's own listeners are told on their own, as one of the application's can block the others
+    private readonly OrderedDispatcher _providerEvents = new OrderedDispatcher();
+    private readonly OrderedDispatcher _storeUpdates = new OrderedDispatcher();
+    private readonly List<ProviderListener> _providers = new List<ProviderListener>();
+    private readonly List<Action<FeatureUpdate>> _stores = new List<Action<FeatureUpdate>>();
     private readonly List<Action<ConnectionEvent>> _connectionListeners = new List<Action<ConnectionEvent>>();
     private readonly List<Action<FeatureUpdate>> _updateListeners = new List<Action<FeatureUpdate>>();
     private readonly ApplyFeature _applyFeature;
@@ -251,6 +256,7 @@ namespace FeatureHubSDK
     private bool _contextDecided;
     private ContextOf _featuresContext; // whose features are held
     private long _featureHubUpdates;
+    private long _featureHubSets;
     private bool _featureHubHasSentAll;
     private bool _featureHubHasAnswered; // with a full set, for any context
     private bool _onlySourceHasLoaded;
@@ -334,6 +340,17 @@ namespace FeatureHubSDK
       }
     }
 
+    /// <summary>
+    /// How many full sets FeatureHub, or a connection of the application's own, has sent. Not those of stores.
+    /// </summary>
+    internal long FeatureHubSets
+    {
+      get
+      {
+        lock (_lock) return _featureHubSets;
+      }
+    }
+
     #region listeners
 
     /// <summary>
@@ -375,7 +392,7 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// Follows every update, as AddFeatureUpdateListener does.
+    /// Follows every update, as AddFeatureUpdateListener does, whatever the application's listeners do.
     /// </summary>
     /// <param name="before">how many updates from FeatureHub there were before those the listener is told of</param>
     internal IDisposable Follow(Action<FeatureUpdate> listener, out long before)
@@ -383,8 +400,42 @@ namespace FeatureHubSDK
       lock (_lock)
       {
         before = _featureHubUpdates;
-        return AddFeatureUpdateListener(listener);
+        _stores.Add(listener);
       }
+
+      return new Subscription(() =>
+      {
+        lock (_lock) _stores.Remove(listener);
+      });
+    }
+
+    /// <summary>
+    /// An OpenFeature provider's. What it does must wait for nothing.
+    /// </summary>
+    internal sealed class ProviderListener
+    {
+      public Action<ConnectionEvent, int> Stopped; // with the connection it is about, for IsConnection
+      public Action Ready;
+      public Action<IReadOnlyCollection<string>> FeaturesChanged;
+    }
+
+    /// <summary>
+    /// Tells a provider what the application's listeners are told, even while one of those is blocked.
+    /// </summary>
+    internal IDisposable Follow(ProviderListener provider)
+    {
+      lock (_lock)
+      {
+        _providers.Add(provider);
+        if (_connectionFailed) Tell(provider, ConnectionEvent.ConnectionFailed);
+        if (_environmentStale) Tell(provider, ConnectionEvent.EnvironmentStale);
+      }
+
+      _providerEvents.DrainHere();
+      return new Subscription(() =>
+      {
+        lock (_lock) _providers.Remove(provider);
+      });
     }
 
     /// <summary>
@@ -420,18 +471,25 @@ namespace FeatureHubSDK
 
       _readyness = readyness;
       var change = _readynessChange = _changes;
+      if (readyness == Readyness.Ready)
+      {
+        foreach (var provider in _providers.ToArray())
+        {
+          _providerEvents.Enqueue(() =>
+          {
+            if (IsStillSo(readyness, change)) provider.Ready();
+          });
+        }
+      }
+
       _events.Enqueue(() =>
       {
         try
         {
           foreach (var listener in ReadynessHandler?.GetInvocationList() ?? new Delegate[0])
           {
-            lock (_lock)
-            {
-              // Not what is no longer true, which the last listener can have seen to: what is true now is queued after
-              // it. One change can go through two, and both are told.
-              if (_readyness != readyness && _readynessChange != change) return;
-            }
+            // which the last listener can have seen to
+            if (!IsStillSo(readyness, change)) return;
 
             ((EventHandler<Readyness>) listener)(this, readyness);
           }
@@ -441,6 +499,12 @@ namespace FeatureHubSDK
           Log.Exception(this, $"Failed to indicate readyness change to {readyness}", e);
         }
       });
+    }
+
+    // What no longer is so is not told: what is so now is queued after it. One change can go through two, and both are told.
+    private bool IsStillSo(Readyness readyness, int change)
+    {
+      lock (_lock) return _readyness == readyness || _readynessChange == change;
     }
 
     private void TriggerNewUpdate()
@@ -457,7 +521,17 @@ namespace FeatureHubSDK
 
     private void Broadcast(ConnectionEvent connectionEvent)
     {
+      foreach (var provider in _providers.ToArray()) Tell(provider, connectionEvent);
       foreach (var listener in _connectionListeners.ToArray()) Tell(listener, connectionEvent);
+    }
+
+    private void Tell(ProviderListener provider, ConnectionEvent connectionEvent)
+    {
+      var connection = _connection;
+      _providerEvents.Enqueue(() =>
+      {
+        if (IsConnection(connection)) provider.Stopped(connectionEvent, connection);
+      });
     }
 
     // unless another connection has replaced the one it is about by then
@@ -509,6 +583,11 @@ namespace FeatureHubSDK
       {
         _updates.Enqueue(() => listener(update));
       }
+
+      foreach (var store in _stores.ToArray())
+      {
+        _storeUpdates.Enqueue(() => store(update));
+      }
     }
 
     /// <summary>
@@ -521,7 +600,8 @@ namespace FeatureHubSDK
 
       // before the listeners are told, as one can wait for another thread that waits for this
       changed.TrySetResult(true);
-      _events.Drain();
+      _storeUpdates.DrainInBackground();
+      TellListeners();
       _updates.DrainInBackground();
     }
 
@@ -543,6 +623,8 @@ namespace FeatureHubSDK
     /// <summary>
     /// Replaces all the features held with these.
     /// </summary>
+    /// <param name="source">FeatureSources.Edge for a connection. Any other name is a feature store's, whose features are not
+    /// taken for FeatureHub's answer</param>
     public void UpdateFeatures(IEnumerable<FeatureState> features, string source) =>
       UpdateFeatures(features, source, null);
 
@@ -653,6 +735,7 @@ namespace FeatureHubSDK
 
         _startsAfresh = false;
         _said.Sets++;
+        if (IsFeatureHub(source)) _featureHubSets++;
 
         Tell(changes, first);
         Publish(FeatureUpdateKind.FeaturesReceived, states, source);
@@ -836,23 +919,38 @@ namespace FeatureHubSDK
       changed.TrySetResult(true);
     }
 
-    internal void TellListeners() => _events.Drain();
+    internal void TellListeners()
+    {
+      _providerEvents.DrainHere();
+      _events.Drain();
+    }
 
     /// <summary>
-    /// Tells listeners, and waits for them, but only for so long: one can wait for another thread, which can wait for what
-    /// comes after this. Call it with no lock.
+    /// Has what this thread does tell listeners nothing until the result is disposed of. Call TellListeners after that.
     /// </summary>
-    internal Task TellListenersInTime() => Task.WhenAny(Task.Run(TellListeners), Task.Delay(ForListeners));
+    internal IDisposable Later() => _events.Later();
 
-    private static readonly TimeSpan ForListeners = TimeSpan.FromMilliseconds(100);
+    internal Task TellListenersInTime()
+    {
+      _providerEvents.DrainHere();
+      return _events.DrainInTime();
+    }
 
     /// <summary>
     /// Tells nobody anything until this is released, on any thread, as a connection is being made with a lock. Call
     /// TellListeners after that.
     /// </summary>
-    internal void HoldEvents() => _events.Hold();
+    internal void HoldEvents()
+    {
+      _events.Hold();
+      _providerEvents.Hold();
+    }
 
-    internal void ReleaseEvents() => _events.Release();
+    internal void ReleaseEvents()
+    {
+      _events.Release();
+      _providerEvents.Release();
+    }
 
     /// <summary>
     /// Does this once the listeners have been told of everything so far.
@@ -1069,6 +1167,7 @@ namespace FeatureHubSDK
 
       if (!first && changes.Keys.Count > 0)
       {
+        foreach (var provider in _providers.ToArray()) _providerEvents.Enqueue(() => provider.FeaturesChanged(changes.Keys));
         _events.Enqueue(() => FeaturesChangedHandler?.Invoke(this, changes.Keys));
       }
     }

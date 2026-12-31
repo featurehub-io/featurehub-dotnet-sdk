@@ -1044,7 +1044,11 @@ namespace FeatureHubTest
     public async Task ConnectingAsAContextIsBuiltAsksOnceForIt([Values] bool active, [Values(0, 60000)] int interval,
       [Values(200, 503)] int status)
     {
-      Server.Handler = r => r.Answer(status, Environment());
+      Server.Handler = async r =>
+      {
+        await Task.Delay(100); // so that it has not failed before the build asks, which would rightly ask again
+        await r.Answer(status, Environment());
+      };
       for (var i = 0; i < 30; i++)
       {
         var config = Mode(Config(ServerKey), active ? ConnectionMode.ActivePolling : ConnectionMode.PassivePolling, Ms(interval));

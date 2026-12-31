@@ -11,6 +11,10 @@ using Newtonsoft.Json.Linq;
 
 namespace FeatureHubSDK
 {
+  /// <summary>
+  /// A connection. If yours is replaced while it is still being made, what it goes on to say about itself is taken for the
+  /// newer one's, as the repository cannot tell which of them said it.
+  /// </summary>
   public interface IEdgeService
   {
     /// <summary>
@@ -127,6 +131,7 @@ namespace FeatureHubSDK
     }
 
     internal TimeSpan ReadTimeout { get; }
+    internal IFeatureRepositoryContext Repository => _repository;
     internal FeatureHubRepository.Replacement Replacement { get; } = new FeatureHubRepository.Replacement();
 
     private static TaskCompletionSource<bool> NewSignal() =>
@@ -170,7 +175,11 @@ namespace FeatureHubSDK
     /// Connects for this context, and waits for its features. If another context replaces it meanwhile, waits for that
     /// one's, as this one's will not come.
     /// </summary>
-    public Task ContextChange(string newHeader)
+    public Task ContextChange(string newHeader) => ContextChange(newHeader, true);
+
+    /// <param name="isNew">false if the repository knows of it already. It can then have been told of a newer one since, which
+    /// is connected for instead</param>
+    internal Task ContextChange(string newHeader, bool isNew)
     {
       if (_config.ServerEvaluation)
       {
@@ -183,7 +192,7 @@ namespace FeatureHubSDK
           return Task.FromException(e);
         }
 
-        (_repository as FeatureHubRepository)?.ContextChanging(newHeader);
+        if (isNew) (_repository as FeatureHubRepository)?.ContextChanging(newHeader);
       }
 
       lock (_lock)
@@ -211,6 +220,9 @@ namespace FeatureHubSDK
     {
       lock (_lock)
       {
+        // a listener told that the context changes can have changed it again by now, which is then what is wanted
+        if (_config.ServerEvaluation && _repository is FeatureHubRepository repository) newHeader = repository.HeaderToAskFor;
+
         if (_config.ServerEvaluation && newHeader != (_header ?? "") && !_closed && !_stopped)
         {
           _header = newHeader;
@@ -332,7 +344,7 @@ namespace FeatureHubSDK
       {
         if (_cancel.IsCancellationRequested) return false;
 
-        using (OrderedDispatcher.Later())
+        using ((_owner._repository as FeatureHubRepository)?.Later())
         {
           if (!notify(() =>
           {
@@ -345,7 +357,7 @@ namespace FeatureHubSDK
         return true;
       }
 
-      private void TellListeners() => (_owner._repository as FeatureHubRepository)?.TellListenersInTime().Wait();
+      private void TellListeners() => (_owner._repository as FeatureHubRepository)?.TellListeners();
 
       /// <summary>
       /// Makes one connection, and handles its events until it ends.
@@ -521,7 +533,7 @@ namespace FeatureHubSDK
           valid = data != "";
           if (valid)
           {
-            using (OrderedDispatcher.Later()) valid = _receiver.Notify(state, data);
+            using ((_owner._repository as FeatureHubRepository)?.Later()) valid = _receiver.Notify(state, data);
             // first, as one can change the context, and what waits for these features then waits for that one's
             TellListeners();
             if (state == SSEResultState.Features && valid) _arrived.TrySetResult(true);

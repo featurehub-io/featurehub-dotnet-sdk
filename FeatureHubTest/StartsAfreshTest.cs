@@ -145,6 +145,7 @@ namespace FeatureHubTest
       Assert.That((config.ConnectionFailed, config.Readyness), Is.EqualTo((false, Readyness.NotReady)));
       await Reading(context, () => config.Readyness == Readyness.Ready);
       Assert.That(context["pastry"].StringValue, Is.EqualTo("again " + Sent(config, "free")));
+      await Eventually(() => told.Count >= 3, "the listener is told"); // on another thread
       Assert.That(told, Is.EqualTo(new[] {Readyness.Failed, Readyness.NotReady, Readyness.Ready}));
     }
 
@@ -775,7 +776,7 @@ namespace FeatureHubTest
       var acted = 0;
       void Act()
       {
-        if (Interlocked.Exchange(ref acted, 1) != 0) return;
+        if (Interlocked.CompareExchange(ref acted, 1, 0) != 0) return;
         OnAnotherThread(hung, async () =>
         {
           _answer = "again";
@@ -784,6 +785,7 @@ namespace FeatureHubTest
           _ = context["pastry"].StringValue;
           await config.Init();
         });
+        acted = 2;
       }
 
       if (on == "features") config.Repository.ReadynessHandler += (sender, now) =>
@@ -794,7 +796,7 @@ namespace FeatureHubTest
       if (on != "features") _answer = on;
       if (key == ServerKey) await context.Build();
       else await config.Init();
-      await Eventually(() => acted == 1);
+      await Eventually(() => acted == 2);
       // with nothing to change, the next poll is a minute away
       if (replaces || on == "features" && (key == ServerKey || mode != ConnectionMode.PassivePolling)) await Reading(context, () => context["pastry"].StringValue == "again " + Sent(config, "paid"));
       Assert.That(hung, Is.Empty);
@@ -830,7 +832,7 @@ namespace FeatureHubTest
         var acted = 0;
         config.AddConnectionEventListener(happened =>
         {
-          if (Interlocked.Exchange(ref acted, 1) != 0) return;
+          if (Interlocked.CompareExchange(ref acted, 1, 0) != 0) return;
           OnAnotherThread(hung, async () =>
           {
             if (by != "contexts own") config.EdgeService = new Plain(config.Repository);
@@ -838,6 +840,7 @@ namespace FeatureHubTest
             else await context.Attr("plan", "paid").Build();
             _ = context["pastry"].StringValue;
           });
+          acted = 2;
         });
 
         if (by == "init") await config.Init();
@@ -859,7 +862,7 @@ namespace FeatureHubTest
         }
         else await context.Build();
 
-        await Eventually(() => acted == 1);
+        await Eventually(() => acted == 2);
         if (by != "contexts own") await Eventually(() => !config.ConnectionFailed);
         await Task.Delay(50);
         Assert.That(hung, Is.Empty);
@@ -877,12 +880,25 @@ namespace FeatureHubTest
       await provider.InitializeAsync(On("free"));
       await Task.Delay(20);
       var acted = 0;
+      if (on == Readyness.Stale)
+      {
+        // a listener is only told of what is still so, so it stays so until this one has been
+        var answers = Server.Handler;
+        Server.Handler = async r =>
+        {
+          if (r.Header("x-featurehub").Contains("paid")) await Eventually(() => acted > 0);
+          await answers(r);
+        };
+      }
+
       config.Repository.ReadynessHandler += (sender, now) =>
       {
-        if (now == on && Interlocked.Exchange(ref acted, 1) == 0) OnAnotherThread(hung, () => provider.ResolveStringValueAsync("pastry", "x", On("paid")));
+        if (now != on || Interlocked.CompareExchange(ref acted, 1, 0) != 0) return;
+        OnAnotherThread(hung, () => provider.ResolveStringValueAsync("pastry", "x", On("paid")));
+        acted = 2;
       };
       Assert.That((await provider.ResolveStringValueAsync("pastry", "x", On("paid"))).Value, Is.EqualTo("works plan=paid,userkey=ling"));
-      await Eventually(() => acted == 1);
+      await Eventually(() => acted == 2);
       await Task.Delay(20);
       Assert.That(hung, Is.Empty);
       await provider.ShutdownAsync();
@@ -896,17 +912,19 @@ namespace FeatureHubTest
       var acted = 0;
       config.Repository.ReadynessHandler += (sender, now) =>
       {
-        if (Interlocked.Exchange(ref acted, 1) != 0) return;
+        if (Interlocked.CompareExchange(ref acted, 1, 0) != 0) return;
         OnAnotherThread(hung, () =>
         {
           _ = config.EdgeService;
           return Task.CompletedTask;
         });
+        acted = 2;
       };
       var provider = new FeatureHubProvider(config);
       if (provided) await provider.InitializeAsync(OpenFeature.Model.EvaluationContext.Empty);
       else await config.Init();
-      Assert.That((acted, hung.Count), Is.EqualTo((1, 0)));
+      await Eventually(() => acted == 2);
+      Assert.That(hung, Is.Empty);
       await provider.ShutdownAsync();
     }
 
@@ -970,6 +988,410 @@ namespace FeatureHubTest
       Assert.That(Server.Requests.Length, Is.EqualTo(2));
       await Build();
       Assert.That(Server.Requests.Length, Is.EqualTo(2));
+    }
+
+    // connection_events.no_locks: nothing is left waiting for a listener to finish, lock or no lock
+    [Test]
+    public async Task NothingWaitsForAListener([Values("store", "features", "rejects", "made", "replaced", "context")] string on,
+      [Values("init", "provider", "build", "flag", "replace", "close")] string then)
+    {
+      if (then == "flag" && on == "rejects") return; // there is only an error to read
+      using var release = new ManualResetEventSlim();
+      var told = new ManualResetEventSlim();
+      var blocks = false;
+      void Block()
+      {
+        if (!blocks) return;
+        told.Set();
+        release.Wait(TimeSpan.FromSeconds(8));
+      }
+
+      IEdgeService Source(IFeatureRepositoryContext r, IFeatureHubConfig c)
+      {
+        if (blocks && on == "made") ((FeatureHubRepository) r).Notify(SSEResultState.Failure, null);
+        return new EdgeClientPoll(r, c, false, TimeSpan.FromMinutes(1));
+      }
+
+      OpenFeature.Model.EvaluationContext On(string plan) => OpenFeature.Model.EvaluationContext.Builder().SetTargetingKey("ling").Set("plan", plan).Build();
+      async Task Test()
+      {
+        var config = Connect(ConnectionMode.PassivePolling, ServerKey);
+        if (on == "made") config = Track(new EdgeFeatureHubConfig(Server.Url, ServerKey));
+        var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromMilliseconds(300)});
+        config.Repository.ReadynessHandler += (sender, now) => Block();
+        config.AddConnectionEventListener(happened => Block());
+        config.Repository.GetFeature("pastry").FeatureUpdateHandler += (sender, feature) => Block();
+        var context = config.NewContext().UserKey("ling").Attr("plan", "free");
+        Task first;
+        if (on == "store") config.AddStore(new AtOnceStore());
+        else if (on != "features" && on != "made")
+        {
+          await provider.InitializeAsync(On("free"));
+          await context.Build();
+          await Task.Delay(30);
+        }
+
+        if (on == "rejects") _answer = "rejects";
+        blocks = true;
+        if (on == "replaced" || on == "context") ((FeatureHubRepository) config.Repository).Notify(SSEResultState.Failure, null, null);
+        first = Task.Run(async () =>
+        {
+          if (on == "store") await config.Init();
+          else if (on == "replaced") config.EdgeService = null;
+          else await context.Attr("plan", on == "context" || on == "rejects" ? "paid" : "free").Build();
+        });
+        Assert.That(told.Wait(TimeSpan.FromSeconds(4)));
+        _answer = "works";
+
+        var next = Task.Run(async () =>
+        {
+          switch (then)
+          {
+            case "init":
+              await config.Init();
+              break;
+            case "provider":
+              try
+              {
+                await provider.InitializeAsync(On("free"));
+              }
+              catch (Exception)
+              {
+                // that is as good an answer
+              }
+
+              break;
+            case "build":
+              await config.NewContext().UserKey("ling").Attr("plan", "paid").Build();
+              break;
+            case "flag":
+              _ = config.NewContext()["pastry"].StringValue;
+              await provider.ResolveStringValueAsync("pastry", "x", On("paid"));
+              break;
+            case "replace":
+              config.EdgeService = null;
+              _ = config.EdgeService;
+              break;
+            case "close":
+              await config.Close();
+              break;
+          }
+        });
+        var inTime = await Task.WhenAny(next, Task.Delay(1500)) == next;
+        release.Set();
+        await Task.WhenAll(first, next).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.That(inTime, "it waited for the listener");
+        blocks = false;
+        await provider.ShutdownAsync();
+      }
+
+      if (on == "made") await WithConnectionsOfYourOwn(Source, Test);
+      else await Test();
+    }
+
+    // a listener told of what one says as it is made can replace it, and the next, before it returns
+    [Test]
+    public async Task EveryConnectionAListenerReplacesIsClosed([Values(1, 3)] int times, [Values] bool closesConfig)
+    {
+      var closed = new ConcurrentQueue<int>();
+      var made = 0;
+      IEdgeService Source(IFeatureRepositoryContext r, IFeatureHubConfig c)
+      {
+        var number = ++made;
+        if (number == 1) ((FeatureHubRepository) r).Notify(SSEResultState.Failure, null);
+        return new Closing(r, () => closed.Enqueue(number));
+      }
+
+      await WithConnectionsOfYourOwn(Source, async () =>
+      {
+        var config = Track(new EdgeFeatureHubConfig(Server.Url, ServerKey));
+        var replaced = false;
+        config.AddConnectionEventListener(happened =>
+        {
+          if (replaced) return;
+          replaced = true;
+          for (var i = 0; i < times; i++)
+          {
+            config.EdgeService = new Plain(config.Repository);
+            if (i == times - 1) break;
+            config.EdgeService = null;
+            _ = config.EdgeService;
+          }
+
+          if (closesConfig) config.Close().Wait(TimeSpan.FromSeconds(1));
+        });
+        _ = config.EdgeService;
+        await Eventually(() => closed.Count == times);
+        await Task.Delay(30);
+        Assert.That((made, closed.OrderBy(n => n).ToArray()), Is.EqualTo((times, Enumerable.Range(1, times).ToArray())));
+      });
+    }
+
+    // what is held back is the one repository's: a connection of your own can fill another as it is polled
+    [Test]
+    public async Task AnotherRepositorysListenersAreTold()
+    {
+      var other = new FeatureHubRepository();
+      var told = 0;
+      other.ReadynessHandler += (sender, now) => told++;
+      var config = Connect(ConnectionMode.PassivePolling, ClientKey);
+      var provider = new FeatureHubProvider(config);
+      await provider.InitializeAsync(OpenFeature.Model.EvaluationContext.Empty);
+      config.EdgeService = new Fills(other);
+      await provider.ResolveStringValueAsync("pastry", "x", OpenFeature.Model.EvaluationContext.Empty);
+      await Eventually(() => told == 1);
+      await provider.ShutdownAsync();
+    }
+
+    private sealed class Fills : IEdgeService
+    {
+      private readonly FeatureHubRepository _other;
+      public Fills(FeatureHubRepository other) => _other = other;
+      public bool ClientEvaluation => true;
+      public bool IsRequiresReplacementOnHeaderChange => false;
+      public Task ContextChange(string newHeader) => Task.CompletedTask;
+
+      public Task Poll()
+      {
+        _other.UpdateFeatures(new[] {new FeatureState("id-tofu", "tofu", false, 1, FeatureValueType.STRING, "uni")});
+        return Task.CompletedTask;
+      }
+
+      public void Close()
+      {
+      }
+    }
+
+    // connection_events.superseded: one that takes long to make has been replaced by the time it is there
+    [Test]
+    public async Task AConnectionThatIsMadeTooLateIsClosed([Values] bool fails, [Values] bool contextIsBuilt, [Values(20)] int times)
+    {
+      var closed = 0;
+      var slow = new List<IEdgeService>();
+      using var making = new ManualResetEventSlim();
+      using var goOn = new ManualResetEventSlim();
+      IEdgeService Source(IFeatureRepositoryContext r, IFeatureHubConfig c)
+      {
+        making.Set();
+        goOn.Wait(TimeSpan.FromSeconds(5));
+        if (fails) ((FeatureHubRepository) r).Notify(SSEResultState.Failure, null);
+        var made = new Closing(r, () => Interlocked.Increment(ref closed));
+        slow.Add(made);
+        return made;
+      }
+
+      await WithConnectionsOfYourOwn(Source, async () =>
+      {
+        for (var i = 1; i <= times; i++)
+        {
+          making.Reset();
+          goOn.Reset();
+          var config = Track(new EdgeFeatureHubConfig(Server.Url, ServerKey));
+          var newer = new Plain(config.Repository);
+          var context = config.NewContext().UserKey("ling").Attr("plan", "free");
+          var first = Task.Run(async () =>
+          {
+            if (contextIsBuilt) await context.Build();
+            else await config.Init();
+          });
+          Assert.That(making.Wait(TimeSpan.FromSeconds(5)));
+          var replaces = new Thread(() => config.EdgeService = newer);
+          replaces.Start();
+          await Task.Delay(10);
+          goOn.Set();
+          replaces.Join();
+          await first.WaitAsync(TimeSpan.FromSeconds(5));
+          await Eventually(() => closed == i);
+          Assert.That((config.EdgeService == newer, config.ConnectionFailed), Is.EqualTo((true, false)));
+          await context.Build();
+          Assert.That(context["pastry"].StringValue, Is.EqualTo("own plan=free,userkey=ling"));
+        }
+      });
+    }
+
+    private sealed class Closing : IEdgeService
+    {
+      private readonly Plain _plain;
+      private readonly Action _closed;
+
+      public Closing(IFeatureRepositoryContext repository, Action closed)
+      {
+        _plain = new Plain(repository);
+        _closed = closed;
+      }
+
+      public bool ClientEvaluation => false;
+      public bool IsRequiresReplacementOnHeaderChange => false;
+      public Task Poll() => Task.CompletedTask;
+      public Task ContextChange(string newHeader) => _plain.ContextChange(newHeader);
+      public void Close() => _closed();
+    }
+
+    // transport-context-again: once a connection of your own has answered, the same context is not given to it again
+    [Test]
+    public async Task AConnectionOfYourOwnIsToldAContextOnceItHasAnsweredNoMore([Values("build", "replaced", "provided", "contexts own")] string how,
+      [Values] bool storeFirst, [Values] bool stops)
+    {
+      const string free = "plan=free,userkey=ling", paid = "plan=paid,userkey=ling";
+      Silent own = null;
+      IEdgeService Source(IFeatureRepositoryContext r, IFeatureHubConfig c) => own ??= new Silent(r) {Answers = !storeFirst};
+      async Task Test()
+      {
+        var config = how == "provided" ? Track(new EdgeFeatureHubConfig(Server.Url, ServerKey)) : Connect(ConnectionMode.PassivePolling, ServerKey);
+        if (storeFirst) config.AddStore(new AtOnceStore());
+        await config.AttachStores();
+        var context = config.NewContext(null, how == "contexts own" ? Source : (EdgeServiceSource) null).UserKey("ling").Attr("plan", "free");
+        if (how == "replaced") await context.Build();
+        if (how == "build" || how == "replaced") config.EdgeService = Source(config.Repository, config);
+        if (how == "replaced") _ = context["pastry"].StringValue;
+
+        await context.Build();
+        var before = own.Headers.Count;
+        if (storeFirst)
+        {
+          // which only a store has brought features for
+          own.Answers = true;
+          await context.Build();
+          Assert.That(own.Headers.Count, Is.EqualTo(before + 1));
+        }
+
+        if (stops) ((FeatureHubRepository) config.Repository).MarkEnvironmentStale();
+        var told = own.Headers.Count;
+        for (var i = 0; i < 3; i++) await context.Build();
+        if (how != "contexts own") await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+        Assert.That(own.Headers.Count, Is.EqualTo(told));
+        Assert.That(own.Headers, Is.All.EqualTo(free));
+
+        await context.Attr("plan", "paid").Build();
+        await context.Attr("plan", "free").Build();
+        Assert.That(own.Headers.Skip(told), Is.EqualTo(new[] {paid, free}));
+      }
+
+      if (how == "provided") await WithConnectionsOfYourOwn(Source, Test);
+      else await Test();
+    }
+
+    [Test]
+    public async Task BuildingAContextAsItsConnectionIsToldItWaitsForTheSameAnswer()
+    {
+      var config = Connect(ConnectionMode.PassivePolling, ServerKey);
+      var answer = new TaskCompletionSource<bool>();
+      var own = new Silent(config.Repository) {Waits = answer.Task};
+      config.EdgeService = own;
+      var ling = config.NewContext().UserKey("ling").Build();
+      var again = config.NewContext().UserKey("ling").Build();
+      await Task.Delay(30);
+      Assert.That((ling.IsCompleted, again.IsCompleted, own.Headers.Count), Is.EqualTo((false, false, 1)));
+      answer.SetResult(true);
+      await ling;
+      await again;
+      Assert.That(own.Headers.Count, Is.EqualTo(1));
+    }
+
+    private sealed class Silent : IEdgeService
+    {
+      private readonly Plain _plain;
+      public bool Answers = true;
+      public Task Waits = Task.CompletedTask;
+      public readonly ConcurrentQueue<string> Headers = new ConcurrentQueue<string>();
+      public Silent(IFeatureRepositoryContext repository) => _plain = new Plain(repository);
+      public bool ClientEvaluation => false;
+      public bool IsRequiresReplacementOnHeaderChange => false;
+      public Task Poll() => Task.CompletedTask;
+
+      public async Task ContextChange(string newHeader)
+      {
+        Headers.Enqueue(newHeader);
+        await Waits;
+        if (Answers) await _plain.ContextChange(newHeader);
+      }
+
+      public void Close()
+      {
+      }
+    }
+
+    // the one user's plan changes while their connection is made, or while it is first told of them
+    [Test]
+    public async Task AConnectionIsToldThePlanThatChangedAsItWasMade([Values] bool whileMade)
+    {
+      const string paid = "plan=paid,userkey=ling";
+      using var begun = new ManualResetEventSlim();
+      using var goOn = new ManualResetEventSlim();
+      void Wait()
+      {
+        if (begun.IsSet) return;
+        begun.Set();
+        goOn.Wait(TimeSpan.FromSeconds(5));
+      }
+
+      var applied = new ConcurrentQueue<string>();
+      var slow = false;
+      IEdgeService Source(IFeatureRepositoryContext r, IFeatureHubConfig c)
+      {
+        if (slow && whileMade) Wait();
+        return new Applies(r, applied, () =>
+        {
+          if (slow && !whileMade) Wait();
+        });
+      }
+
+      await WithConnectionsOfYourOwn(Source, async () =>
+      {
+        var config = Track(new EdgeFeatureHubConfig(Server.Url, ServerKey));
+        var context = await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+        slow = true;
+        config.EdgeService = null;
+        var read = Task.Run(() => context["pastry"].StringValue);
+        Assert.That(begun.Wait(TimeSpan.FromSeconds(5)));
+        var changes = Task.Run(() => config.NewContext().UserKey("ling").Attr("plan", "paid").Build());
+        if (whileMade) await Task.Delay(50);
+        else await changes.WaitAsync(TimeSpan.FromSeconds(5));
+        goOn.Set();
+        await read;
+        await changes;
+        await Eventually(() => applied.Last() == paid);
+        Assert.That(config.NewContext()["pastry"].StringValue, Is.EqualTo("own " + paid));
+      });
+    }
+
+    private sealed class Applies : IEdgeService
+    {
+      private readonly Plain _plain;
+      private readonly ConcurrentQueue<string> _applied;
+      private readonly Action _before;
+
+      public Applies(IFeatureRepositoryContext repository, ConcurrentQueue<string> applied, Action before) =>
+        (_plain, _applied, _before) = (new Plain(repository), applied, before);
+
+      public bool ClientEvaluation => false;
+      public bool IsRequiresReplacementOnHeaderChange => false;
+      public Task Poll() => Task.CompletedTask;
+
+      public Task ContextChange(string newHeader)
+      {
+        _before();
+        _applied.Enqueue(newHeader);
+        return _plain.ContextChange(newHeader);
+      }
+
+      public void Close()
+      {
+      }
+    }
+
+    // initialisation.store_has_features: .NET's provider is one that may choose
+    [Test]
+    public async Task AProviderWhoseConnectionFailsIsReadyWithAStoresFeatures([Values(Failure.Fails, Failure.FailsLater)] Failure how)
+    {
+      var config = Connect(ConnectionMode.PassivePolling, ServerKey).AddStore(new AtOnceStore());
+      config.EdgeService = new Failing(config.Repository, how, 1);
+      var provider = new FeatureHubProvider(config);
+      OpenFeature.Model.EvaluationContext On(string plan) => OpenFeature.Model.EvaluationContext.Builder().SetTargetingKey("ling").Set("plan", plan).Build();
+      await provider.InitializeAsync(On("free"));
+      Assert.That((await provider.ResolveStringValueAsync("pastry", "x", On("free"))).Value, Is.EqualTo("stored"));
+      Assert.That((await provider.ResolveStringValueAsync("pastry", "x", On("paid"))).Value, Is.EqualTo("own plan=paid,userkey=ling"));
+      await provider.ShutdownAsync();
     }
 
     // listeners-still-true: the first listener's replacement cannot be made
@@ -1226,6 +1648,279 @@ namespace FeatureHubTest
         stop.Cancel();
         await Task.WhenAll(reading);
         Assert.That(Server.Requests.Length - before, Is.EqualTo(key == ServerKey ? 2 : 1));
+      }
+    }
+
+    // connection_events.no_locks: a provider, and a store, still hear of what happens while a listener of the application's is blocked
+    [Test]
+    public async Task AProviderHearsOfEverythingWhileAListenerIsBlocked([Values(ServerKey, ClientKey)] string key,
+      [Values("connection", "readyness", "feature", "updates")] string blocked)
+    {
+      using var release = new ManualResetEventSlim();
+      var told = new ManualResetEventSlim();
+      void Block()
+      {
+        told.Set();
+        release.Wait(TimeSpan.FromSeconds(8));
+      }
+
+      var config = Connect(ConnectionMode.PassivePolling, key);
+      var provider = new FeatureHubProvider(config);
+      await provider.InitializeAsync(OpenFeature.Model.EvaluationContext.Builder().SetTargetingKey("ling").Build());
+      await Task.Delay(150);
+      var repository = (FeatureHubRepository) config.Repository;
+      var stored = 0;
+      using var following = repository.Follow(update => Interlocked.Increment(ref stored), out _);
+      if (blocked == "connection") config.AddConnectionEventListener(happened => Block());
+      if (blocked == "readyness") repository.ReadynessHandler += (sender, now) => Block();
+      if (blocked == "feature") repository.GetFeature("pastry").FeatureUpdateHandler += (sender, feature) => Block();
+      if (blocked == "updates") repository.AddFeatureUpdateListener(update => Block());
+
+      void Bring(int version) => repository.UpdateFeatures(new[] {new FeatureState("id-pastry", "pastry", false, version, FeatureValueType.STRING, "kwong" + version)});
+      async Task<OpenFeature.Constant.ProviderEventTypes> Next()
+      {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        return ((OpenFeature.Model.ProviderEventPayload) await provider.GetEventChannel().Reader.ReadAsync(limit.Token)).Type;
+      }
+
+      var events = new List<OpenFeature.Constant.ProviderEventTypes>();
+      try
+      {
+        Bring(5);
+        events.Add(await Next());
+        Bring(6);
+        events.Add(await Next());
+        await Eventually(() => stored == 2, "the store is told", 1000);
+        repository.Notify(SSEResultState.Failure, null);
+        events.Add(await Next());
+        Assert.That(told.Wait(1000));
+        config.EdgeService = null;
+        Bring(7);
+        while (events.Last() != OpenFeature.Constant.ProviderEventTypes.ProviderReady) events.Add(await Next());
+      }
+      finally
+      {
+        release.Set();
+      }
+
+      Assert.That(events.Take(3), Is.EqualTo(new[]
+      {
+        OpenFeature.Constant.ProviderEventTypes.ProviderConfigurationChanged, OpenFeature.Constant.ProviderEventTypes.ProviderConfigurationChanged,
+        OpenFeature.Constant.ProviderEventTypes.ProviderStale
+      }));
+      await provider.ShutdownAsync();
+    }
+
+    // same_context: asking again once the interval has passed is an ordinary refresh, which nothing waits for
+    [Test]
+    public async Task BuildingTheSameContextAgainDoesNotWaitForARefresh([Values("passive", "own")] string how, [Values] bool fails)
+    {
+      var config = Connect(ConnectionMode.PassivePolling, ServerKey);
+      var refresh = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      var own = new Refreshes(config.Repository, refresh.Task);
+      if (how == "own") config.EdgeService = own;
+      var context = await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+      await Task.Delay(80);
+      var answered = Server.Handler;
+      Server.Handler = async r =>
+      {
+        await refresh.Task;
+        await answered(r);
+      };
+      var before = Server.Requests.Length;
+      var again = context.Build();
+      var inTime = await Task.WhenAny(again, Task.Delay(1500)) == again;
+      if (how == "own") Assert.That(own.Polls, Is.EqualTo(1));
+      else await Eventually(() => Server.Requests.Length == before + 1);
+      if (fails) refresh.SetException(new InvalidOperationException("no char-siu"));
+      else refresh.SetResult(true);
+      await again;
+      Assert.That(inTime, "it waited");
+    }
+
+    private sealed class Refreshes : IEdgeService
+    {
+      private readonly Plain _plain;
+      private readonly Task _refresh;
+      public int Polls;
+      public Refreshes(IFeatureRepositoryContext repository, Task refresh) => (_plain, _refresh) = (new Plain(repository), refresh);
+      public bool ClientEvaluation => false;
+      public bool IsRequiresReplacementOnHeaderChange => false;
+      public Task ContextChange(string newHeader) => _plain.ContextChange(newHeader);
+
+      public Task Poll()
+      {
+        Polls++;
+        return _refresh;
+      }
+
+      public void Close()
+      {
+      }
+    }
+
+    // same_context: only a full set for this context is an answer, an empty one too, however its request then ends
+    [Test]
+    public async Task OnlyAFullSetIsAnAnswer([Values("one feature", "a set", "an empty set")] string brings, [Values] bool thenFails)
+    {
+      var config = Connect(ConnectionMode.PassivePolling, ServerKey);
+      var told = 0;
+      var own = new Applying(header =>
+      {
+        told++;
+        var receiver = ((FeatureHubRepository) config.Repository).ForContext(header);
+        var pastry = new FeatureState("id-pastry", "pastry", false, 1, FeatureValueType.STRING, "tofu");
+        if (brings == "one feature") receiver.UpdateFeature(pastry);
+        else receiver.UpdateFeatures(brings == "a set" ? new[] {pastry} : new FeatureState[0]);
+        return thenFails ? Task.FromException(new InvalidOperationException("no char-siu")) : Task.CompletedTask;
+      });
+      config.EdgeService = own;
+      var context = config.NewContext().UserKey("ling").Attr("plan", "free");
+      for (var i = 0; i < 2; i++)
+      {
+        try
+        {
+          await context.Build();
+        }
+        catch (InvalidOperationException)
+        {
+        }
+      }
+
+      Assert.That(told, Is.EqualTo(brings == "one feature" ? 2 : 1));
+    }
+
+    private sealed class Applying : IEdgeService
+    {
+      private readonly Func<string, Task> _change;
+      public Applying(Func<string, Task> change) => _change = change;
+      public bool ClientEvaluation => false;
+      public bool IsRequiresReplacementOnHeaderChange => false;
+      public Task ContextChange(string newHeader) => _change(newHeader);
+      public Task Poll() => Task.CompletedTask;
+
+      public void Close()
+      {
+      }
+    }
+
+    // transport-context-again: what the connection it replaced brought is not the new one's answer
+    [Test]
+    public async Task ANewConnectionWhoseRequestFailsIsAskedAgain([Values(Own.Sdk, Own.Plain)] Own first, [Values] bool ownSecond,
+      [Values] bool rejected)
+    {
+      var config = Connect(ConnectionMode.PassivePolling, ServerKey).UsePassivePolling(TimeSpan.Zero);
+      if (first == Own.Plain) config.EdgeService = new Plain(config.Repository);
+      var context = await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+      if (rejected) ((FeatureHubRepository) config.Repository).Notify(SSEResultState.Failure, null);
+
+      var works = Server.Handler;
+      Server.Handler = r => r.Answer(503);
+      var own = new Failing(config.Repository, Failure.Fails, 1);
+      if (ownSecond) config.EdgeService = own;
+      else config.EdgeService = null;
+      var before = Server.Requests.Length;
+      int Asked() => ownSecond ? own.Calls.Count(c => c != "poll") : Server.Requests.Length - before;
+      _ = context["pastry"].StringValue;
+      await Eventually(() => Asked() == 1);
+      await Task.Delay(50);
+      Assert.That(Asked(), Is.EqualTo(1));
+
+      Server.Handler = works;
+      await context.Build();
+      Assert.That(Asked(), Is.EqualTo(2));
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.Ready));
+      await context.Build();
+      Assert.That(Asked(), Is.EqualTo(2));
+    }
+
+    // found by C++: a listener changes the user's own plan when it is told of what a refresh brought
+    [Test]
+    public async Task AListenerChangesThePlanOnceTheIntervalHasPassed([Values(ConnectionMode.PassivePolling, ConnectionMode.ActivePolling)] ConnectionMode mode,
+      [Values] bool waits)
+    {
+      var version = 1;
+      var config = Config(ServerKey);
+      Server.Handler = r => r.Answer(200, Environment(Feature(value: $"\"{r.Header("x-featurehub")}\"", version: version)));
+      Use(config, mode);
+      var context = await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+      var changes = 0;
+      ((FeatureHubRepository) config.Repository).FeaturesChangedHandler += (sender, keys) =>
+      {
+        if (Interlocked.Increment(ref changes) != 1) return;
+        Thread.Sleep(70); // the interval passes again
+        var build = config.NewContext().UserKey("ling").Attr("plan", "paid").Build();
+        if (waits) build.Wait(TimeSpan.FromSeconds(3));
+      };
+      version = 2;
+      await Reading(context, () => context["pastry"].StringValue == "plan=paid,userkey=ling");
+      var paid = Server.Requests.SkipWhile(r => !r.Header("x-featurehub").Contains("paid")).ToList();
+      Assert.That(paid, Is.All.Matches<FakeRequest>(r => r.Header("x-featurehub") == "plan=paid,userkey=ling"));
+      Assert.That((changes > 0, config.Readyness), Is.EqualTo((true, Readyness.Ready)));
+    }
+
+    // the user's plan changes, and a listener told so changes it again at once: only the newest is asked for after that
+    [Test]
+    public async Task AListenerChangesThePlanAgainAsItIsToldItChanges([Values("streaming", "active", "passive", "own server", "own")] string how,
+      [Values("build", "flag")] string by, [Values] bool waits)
+    {
+      if (how == "own" && by == "flag") return; // it answers at once, so it is Ready again before a listener is told
+
+      var config = Connect(how == "streaming" ? ConnectionMode.Streaming : ConnectionMode.PassivePolling, ServerKey);
+      if (how == "own server")
+      {
+        config = Track(EdgeFeatureHubConfig.ForFeaturesUrl(Server.Url, true));
+        Server.Handler = r => r.Answer(200, $"{{\"features\":[{Feature(value: $"\"{r.Url}\"")}]}}");
+      }
+
+      if (how == "active") config.UseActivePolling(TimeSpan.FromMinutes(1));
+      else if (how != "streaming") config.UsePassivePolling(TimeSpan.FromMinutes(1));
+      var own = new Plain(config.Repository);
+      if (how == "own") config.EdgeService = own;
+      string[] Asked() => how == "own" ? own.Headers.ToArray()
+        : Server.Requests.Select(r => how == "own server" ? r.Url : r.Header("x-featurehub")).ToArray();
+
+      OpenFeature.Model.EvaluationContext On(string plan) => OpenFeature.Model.EvaluationContext.Builder().SetTargetingKey("ling").Set("plan", plan).Build();
+      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromSeconds(1)});
+      await provider.InitializeAsync(On("free"));
+      var context = await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+      Task again = null;
+      config.Repository.ReadynessHandler += (sender, now) =>
+      {
+        if (now != Readyness.Stale || again != null) return;
+        again = config.NewContext().UserKey("ling").Attr("plan", "gold").Build();
+        if (waits) again.Wait(TimeSpan.FromSeconds(3));
+      };
+      var told = new ConcurrentQueue<string>();
+      using var following = ((FeatureHubRepository) config.Repository).Follow(update => told.Enqueue((string) update.Features[0].Value), out _);
+
+      if (by == "build") await context.Attr("plan", "paid").Build();
+      else await provider.ResolveStringValueAsync("pastry", "x", On("paid"));
+      await Eventually(() => again != null);
+      await again.WaitAsync(TimeSpan.FromSeconds(5));
+      await Eventually(() => config.Readyness == Readyness.Ready, "gold's features come", 2000);
+      await Task.Delay(100);
+      var asked = string.Join(" | ", Asked());
+      Assert.That(Asked().Last(), Does.Contain("gold"), asked);
+      Assert.That(config.NewContext()["pastry"].StringValue, Does.Contain("gold"), asked);
+      Assert.That(told.Last(), Does.Contain("gold"));
+      Assert.That(Asked().SkipWhile(a => !a.Contains("gold")), Is.All.Contains("gold"), asked);
+      Assert.That(told.SkipWhile(a => !a.Contains("gold")), Is.All.Contains("gold"));
+      await provider.ShutdownAsync();
+    }
+
+    // the connection fills another repository than the context's, which has yet to be told of the change
+    [Test]
+    public async Task AContextWithItsOwnRepositoryChangesThePlanOfAConnectionItIsGiven([Values] ConnectionMode mode)
+    {
+      var config = Connect(mode, ServerKey);
+      config.EdgeService = mode == ConnectionMode.Streaming ? (IEdgeService) new EventServiceListener(config.Repository, config)
+        : new EdgeClientPoll(config.Repository, config, mode == ConnectionMode.ActivePolling, TimeSpan.FromMinutes(1));
+      var context = config.NewContext(new FeatureHubRepository()).UserKey("ling");
+      foreach (var plan in new[] {"free", "paid"})
+      {
+        await context.Attr("plan", plan).Build();
+        Assert.That(config.Repository.GetFeature("pastry").StringValue, Is.EqualTo($"works plan={plan},userkey=ling"));
       }
     }
   }

@@ -135,7 +135,8 @@ There is an example in the [`ToDoWebApi`](https://github.com/featurehub-io/featu
 The interval is at least 5 seconds, or 0 to get the features once only. FeatureHub can set a different interval.
 
 Calling `config.Init()` again keeps the connection you have. With passive polling it makes one request if the interval has passed,
-with the user's current context if the key is server-evaluated. Otherwise it makes none.
+with the user's current context if the key is server-evaluated. Otherwise it makes none. Building the same context again does the
+same, but does not wait for the request.
 
 An application can find out that it will get no more updates:
 
@@ -209,7 +210,13 @@ If you write your own connection (`IEdgeService`) and use a server-evaluated key
 `repository.ForContext(header)`, with the header that `ContextChange` was given, rather than to the repository itself. Features that
 arrive after the context has changed again are then ignored, not taken for the new context's. If your connection replaces another,
 the first time it is needed the SDK calls `ContextChange` with your user's current context, in place of `Poll`. If that fails
-it is not called again until you `Build()` the context, or an OpenFeature evaluation has other attributes.
+it is not called again until you `Build()` the context, or an OpenFeature evaluation has other attributes. Once your connection
+has brought a full set of features for the context, even an empty one, building the same context again calls `Poll` instead, and does
+not wait for it. If you name a source when you give the repository features, use `FeatureSources.Edge`: any other name is taken for a
+feature store's.
+
+If your connection is replaced while it is still being made (by your own code, in its constructor), say nothing more from it. The SDK
+cannot tell which connection reported something, so it would take that for the newer one's.
 
 ## Rollout strategies
 FeatureHub supports rollout strategies that are applied to individual feature values in a specific environment. This includes support of preset rules, e.g. per **_user key_**, **_country_**, **_device type_**, **_platform type_** as well as **_percentage splits_** rules and custom rules that you can create according to your application needs.
@@ -532,7 +539,8 @@ So a full diagnostic, as we have in our ASP.NET example looks like this:
   FeatureLogging.ExceptionLogger += (sender, s) => Console.WriteLine("ERROR: " + s.Message + "\n" + s.Exception); 
 ```
 
-You can connect it to the logger of your choice.
+You can connect it to the logger of your choice. A logger must not wait for another thread that uses the SDK, as the SDK can hold a
+lock while it logs.
 
 The SDK keeps API keys, the user's context, passwords and URLs with any of these out of what it logs. It cannot do so for a client
 that you give it. What that logs, and what an error's stack trace or a trace can reach through it, is your application's

@@ -351,6 +351,7 @@ namespace FeatureHubTest
       await Provide(config, late ? 50 : 2000);
       up.TrySetResult(true);
       await Eventually(() => _client.ProviderStatus == ProviderStatus.Fatal);
+      if (late) await Eventually(() => errors.Contains(ErrorType.ProviderFatal)); // handlers run after the status changes
       errors.Clear();
 
       var answer = new TaskCompletionSource<bool>();
@@ -363,10 +364,12 @@ namespace FeatureHubTest
       Use(config, mode);
       await Eventually(() => _client.ProviderStatus == ProviderStatus.Error);
       Assert.That((await _client.GetStringDetailsAsync("pastry", "x")).ErrorType, Is.EqualTo(ErrorType.ProviderNotReady));
+      await Eventually(() => errors.Count >= 1);
       Assert.That(errors, Is.EqualTo(new ErrorType?[] {ErrorType.General}));
 
       answer.SetResult(true);
       await Eventually(() => _client.ProviderStatus == (rejectedAgain ? ProviderStatus.Fatal : ProviderStatus.Ready));
+      await Eventually(() => errors.Count >= (rejectedAgain ? 2 : 1));
       Assert.That(errors.Count, Is.EqualTo(rejectedAgain ? 2 : 1));
       if (!rejectedAgain) return;
 
@@ -374,6 +377,7 @@ namespace FeatureHubTest
       Server.Handler = EchoInMode;
       Use(config, mode);
       await Eventually(() => _client.ProviderStatus == ProviderStatus.Ready);
+      await Eventually(() => errors.Count >= 3);
       Assert.That(errors, Is.EqualTo(new ErrorType?[] {ErrorType.General, ErrorType.ProviderFatal, ErrorType.General}));
     }
 
@@ -1315,13 +1319,21 @@ namespace FeatureHubTest
       var config = Polling();
       var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {CloseConfigOnShutdown = closesConfig});
       _providers.Add(provider);
-      config.AddConnectionEventListener(_ => provider.ShutdownAsync().Wait());
+      var after = new ConcurrentQueue<bool>();
+      config.AddConnectionEventListener(_ =>
+      {
+        provider.ShutdownAsync().Wait();
+        // the provider can have said so before that, as it does not wait for this listener
+        while (provider.GetEventChannel().Reader.TryRead(out var _)) { }
+        after.Enqueue(true);
+      });
       await provider.InitializeAsync(EvaluationContext.Empty);
       await Task.Delay(150);
       ((FeatureHubRepository) config.Repository).MarkEnvironmentStale();
 
       var again = Assert.ThrowsAsync<ProviderFatalException>(() => provider.InitializeAsync(EvaluationContext.Empty));
       Assert.That(again.Message, Does.Contain("create a new"));
+      await Eventually(() => after.Count == 1);
       await Task.Delay(300);
       Assert.That(provider.GetEventChannel().Reader.TryRead(out var _), Is.False);
     }
