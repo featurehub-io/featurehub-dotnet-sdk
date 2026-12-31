@@ -49,7 +49,7 @@ namespace FeatureHubSDK
     private readonly object _lock = new object();
     private readonly SemaphoreSlim _oneContext = new SemaphoreSlim(1);
     private readonly CancellationTokenSource _shutdown = new CancellationTokenSource();
-    private readonly Channel<ProviderEventPayload> _events = Channel.CreateUnbounded<ProviderEventPayload>();
+    private readonly Channel<Happened> _events = Channel.CreateUnbounded<Happened>();
 
     private FeatureHubRepository _repository;
     private Task _initialised;
@@ -57,7 +57,16 @@ namespace FeatureHubSDK
     private volatile bool _started;
     private volatile bool _becameReady; // after its initialisation had failed. From then on it is running
     private IDisposable _connectionEvents;
-    private int _stale;
+
+    /// <summary>
+    /// An event to tell OpenFeature of, if it is still true by then.
+    /// </summary>
+    private sealed class Happened
+    {
+      public ProviderEventPayload Payload;
+      public int? StoppedConnection; // it is stale because this one stopped for good
+      public bool EndsStale; // it is only told if we have said we are stale, and no longer are
+    }
 
     /// <param name="config">not yet connected: the provider does that when OpenFeature initialises it</param>
     public FeatureHubProvider(EdgeFeatureHubConfig config, FeatureHubProviderOptions options = null)
@@ -82,7 +91,8 @@ namespace FeatureHubSDK
         if (_initialised == null || _refused)
         {
           _refused = false;
-          return _initialised = Initialise(context, cancellationToken);
+          // not with the lock, as listeners can be told of something
+          return _initialised = Task.Run(() => Initialise(context, cancellationToken));
         }
 
         var failed = _initialised.IsFaulted || _initialised.IsCanceled;
@@ -109,7 +119,7 @@ namespace FeatureHubSDK
           return _initialised;
         }
 
-        return _initialised = InitialiseAgain(attributes, cancellationToken);
+        return _initialised = Task.Run(() => InitialiseAgain(attributes, cancellationToken));
       }
     }
 
@@ -121,10 +131,9 @@ namespace FeatureHubSDK
     /// </summary>
     private async Task InitialiseAgain(EvaluationAttributes attributes, CancellationToken cancel)
     {
-      var edge = _config.EdgeService;
       if (attributes == null)
       {
-        _ = edge.PollSafely();
+        _ = _config.PollSafely();
       }
       else
       {
@@ -139,7 +148,7 @@ namespace FeatureHubSDK
           throw Refusal(e);
         }
 
-        ChangeContext(edge, attributes);
+        ChangeContext(attributes);
       }
 
       var settled = await WaitForFeatures(_repository.WaitUntilSettled, cancel).ConfigureAwait(false);
@@ -194,8 +203,10 @@ namespace FeatureHubSDK
 
       if (_repository.Readyness == Readyness.Failed)
       {
+        // the stores stay open, as another connection can replace this one. They are closed with the provider
         _started = true;
-        await _config.CloseStores().ConfigureAwait(false);
+        BecomeReadyLater(true);
+        SendEvents();
         throw Rejected();
       }
 
@@ -258,20 +269,23 @@ namespace FeatureHubSDK
           if (await settled.ConfigureAwait(false)) return true;
           if (step < AskAgain) return false;
 
-          _ = _config.EdgeService.PollSafely();
+          using (OrderedDispatcher.Later()) _ = _config.PollSafely();
+          TellInBackground();
         }
       }
     }
+
+    private void TellInBackground() => Task.Run(_repository.TellListeners);
 
     // null if FeatureHub is asked more than once
     private Task OnlyRequest => (_config.EdgeService as PollingEdgeService)?.OnlyRequest;
 
     private void Connect(EvaluationAttributes attributes)
     {
-      var edge = _config.EdgeService;
+      _ = _config.EdgeService; // which may be impossible to make
       // without one of their own, a user the configuration already has goes on with the context they built
-      if (attributes != null && _config.User.Start(attributes.Header)) ChangeContext(edge, attributes);
-      else Observe(edge.Poll());
+      if (attributes != null && _config.User.Start(attributes.Header)) ChangeContext(attributes);
+      else Observe(_config.Poll());
     }
 
     // null if FeatureHub cannot represent them
@@ -288,11 +302,20 @@ namespace FeatureHubSDK
       }
     }
 
-    private void ChangeContext(IEdgeService edge, EvaluationAttributes context)
+    private void ChangeContext(EvaluationAttributes context)
     {
+      var edge = _config.EdgeService;
       _repository.ContextChanging(context.Header);
-      (edge as PollingEdgeService)?.SetContext(context);
-      Observe(edge.ContextChange(context.Header));
+      while (true)
+      {
+        (edge as PollingEdgeService)?.SetContext(context);
+        Observe(_config.ChangeContext(edge, context.Header));
+
+        // one that replaced it meanwhile can have asked for the last context's
+        var now = _config.EdgeService;
+        if (now == edge || _repository.HeaderWanted != context.Header) return;
+        edge = now;
+      }
     }
 
     // we wait for the repository rather than for the connection
@@ -300,21 +323,52 @@ namespace FeatureHubSDK
       t => Log.Exception(this, "featurehub: the connection failed unexpectedly", t.Exception),
       CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
 
-    private void BecomeReadyLater() => Task.Run(async () =>
+    /// <param name="fatal">the connection has been rejected, and OpenFeature knows</param>
+    private void BecomeReadyLater(bool fatal = false) => Task.Run(async () =>
     {
       try
       {
-        await _repository.WaitUntilSettled(Timeout.InfiniteTimeSpan, _shutdown.Token).ConfigureAwait(false);
+        string problem = null;
+        while (true)
+        {
+          if (fatal)
+          {
+            // Only another connection can bring features. OpenFeature asks us for no flags until then, and the application
+            // may not either, so this connects, and asks again if that fails or yet another replaces it. The connection
+            // decides whether it is time to.
+            await _repository.WaitWhileFailed(() => _config.AwaitsConnection, _shutdown.Token).ConfigureAwait(false);
+            if (_repository.Readyness == Readyness.Failed)
+            {
+              // it stays so until the application's own provider has made the next, which can fail
+              problem = Ask(problem);
+              if (_config.AwaitsConnection) await Task.Delay(AskAgain, _shutdown.Token).ConfigureAwait(false);
+              continue;
+            }
+
+            Emit(ProviderEventTypes.ProviderError, "The connection that FeatureHub rejected has been replaced", ErrorType.General);
+            do problem = Ask(problem);
+            while (!await _repository.WaitUntilSettled(AskAgain, _shutdown.Token).ConfigureAwait(false));
+          }
+          else
+          {
+            await _repository.WaitUntilSettled(Timeout.InfiniteTimeSpan, _shutdown.Token).ConfigureAwait(false);
+          }
+
+          var readyness = _repository.Readyness;
+          if (readyness == Readyness.Ready || readyness == Readyness.Stale) break;
+
+          if (readyness != Readyness.Failed)
+          {
+            problem = Ask(problem); // it has been replaced since
+            continue;
+          }
+
+          fatal = true;
+          Emit(ProviderEventTypes.ProviderError, "FeatureHub rejected the connection", ErrorType.ProviderFatal);
+        }
       }
       catch (OperationCanceledException)
       {
-        return;
-      }
-
-      if (_repository.Readyness == Readyness.Failed)
-      {
-        Emit(ProviderEventTypes.ProviderError, "FeatureHub rejected the connection", ErrorType.ProviderFatal);
-        await _config.CloseStores().ConfigureAwait(false);
         return;
       }
 
@@ -323,43 +377,88 @@ namespace FeatureHubSDK
       FollowEvents();
     });
 
+    /// <summary>
+    /// Asks the connection there is now for features. If it cannot be made that is logged, once for each problem.
+    /// </summary>
+    /// <param name="problem">the last one, or null</param>
+    /// <returns>what is wrong now, or null</returns>
+    private string Ask(string problem)
+    {
+      try
+      {
+        _ = _config.PollSafely();
+        return null;
+      }
+      catch (Exception e)
+      {
+        var now = EdgeFeatureHubConfig.WhatIsWrong(e);
+        if (now != problem) Log.Error(this, $"featurehub: the new connection could not be made: {now}");
+        return now;
+      }
+    }
+
     private void FollowEvents()
     {
       _repository.FeaturesChangedHandler += FeaturesChanged;
-      _connectionEvents = _repository.AddConnectionEventListener(happened =>
+      _repository.ReadynessHandler += ReadynessChanged;
+      _connectionEvents = _repository.AddConnectionEventListener(happened => Emit(new Happened
       {
-        // it will never be anything else
-        if (Interlocked.Exchange(ref _stale, 1) == 0)
-        {
-          Emit(ProviderEventTypes.ProviderStale, happened == ConnectionEvent.EnvironmentStale
-            ? "The environment is stale: its features will not be updated again"
-            : "The connection has permanently failed: features will not be updated again");
-        }
+        Payload = Event(ProviderEventTypes.ProviderStale, happened == ConnectionEvent.EnvironmentStale
+          ? "The environment is stale: its features will not be updated again"
+          : "The connection has permanently failed: features will not be updated again"),
+        StoppedConnection = _repository.Connection
+      }));
+    }
+
+    private void FeaturesChanged(object sender, IReadOnlyCollection<string> keys)
+    {
+      var changed = Event(ProviderEventTypes.ProviderConfigurationChanged, "Features have changed");
+      changed.FlagsChanged = keys.ToList();
+      Emit(new Happened {Payload = changed});
+    }
+
+    // it never is once the connection has stopped for good, so another has replaced it
+    private void ReadynessChanged(object sender, Readyness readyness)
+    {
+      if (readyness != Readyness.Ready) return;
+
+      Emit(new Happened
+      {
+        Payload = Event(ProviderEventTypes.ProviderReady, "Another connection has brought the features up to date"), EndsStale = true
       });
     }
 
-    private void FeaturesChanged(object sender, IReadOnlyCollection<string> keys) => _events.Writer.TryWrite(
-      new ProviderEventPayload
-      {
-        ProviderName = GetMetadata().Name,
-        Type = ProviderEventTypes.ProviderConfigurationChanged,
-        Message = "Features have changed",
-        FlagsChanged = keys.ToList()
-      });
+    private ProviderEventPayload Event(ProviderEventTypes type, string message, ErrorType? error = null) =>
+      new ProviderEventPayload {ProviderName = GetMetadata().Name, Type = type, Message = message, ErrorType = error};
 
-    private void Emit(ProviderEventTypes type, string message, ErrorType? error = null) => _events.Writer.TryWrite(
-      new ProviderEventPayload {ProviderName = GetMetadata().Name, Type = type, Message = message, ErrorType = error});
+    private void Emit(ProviderEventTypes type, string message, ErrorType? error = null) =>
+      Emit(new Happened {Payload = Event(type, message, error)});
+
+    private void Emit(Happened happened) => _events.Writer.TryWrite(happened);
 
     private void SendEvents() => Task.Run(async () =>
     {
+      var stale = false; // have we said so?
       try
       {
         await Task.Delay(AfterReady, _shutdown.Token).ConfigureAwait(false);
         while (await _events.Reader.WaitToReadAsync(_shutdown.Token).ConfigureAwait(false))
         {
-          while (_events.Reader.TryRead(out var payload))
+          while (_events.Reader.TryRead(out var happened))
           {
-            await EventChannel.Writer.WriteAsync(payload, _shutdown.Token).ConfigureAwait(false);
+            if (happened.StoppedConnection is int stopped)
+            {
+              if (stale || !_repository.IsConnection(stopped)) continue;
+              stale = true;
+            }
+            else if (happened.EndsStale)
+            {
+              // that one can have stopped as well by now, and even been replaced: we are still stale
+              if (!stale || !_repository.HasRecovered) continue;
+              stale = false;
+            }
+
+            await EventChannel.Writer.WriteAsync(happened.Payload, _shutdown.Token).ConfigureAwait(false);
           }
         }
       }
@@ -374,7 +473,12 @@ namespace FeatureHubSDK
       _started = false;
       _shutdown.Cancel();
       _connectionEvents?.Dispose();
-      if (_repository != null) _repository.FeaturesChangedHandler -= FeaturesChanged;
+      if (_repository != null)
+      {
+        _repository.FeaturesChangedHandler -= FeaturesChanged;
+        _repository.ReadynessHandler -= ReadynessChanged;
+      }
+
       if (_options.CloseConfigOnShutdown) await _config.Close().ConfigureAwait(false);
     }
 
@@ -443,10 +547,11 @@ namespace FeatureHubSDK
           _config.User.Claim(attributes.Header);
         }
 
-        if (!_repository.HasFeatures)
+        // if there are none, a context that differs from the one they were asked for has its own asked for, below
+        if (!_repository.HasFeatures && (attributes == null || _repository.HeaderWanted == attributes.Header))
         {
           // when polling passively, nothing else asks for them again
-          _ = _config.EdgeService.PollSafely();
+          _ = _config.PollSafely();
           return Error(ErrorType.ProviderNotReady, "There are no features yet.");
         }
 
@@ -525,7 +630,9 @@ namespace FeatureHubSDK
     {
       if (_repository.HeaderWanted != context.Header)
       {
-        ChangeContext(_config.EdgeService, context);
+        // Only one flag is read at a time, so one that a listener has another thread read must not wait for this
+        using (OrderedDispatcher.Later()) ChangeContext(context);
+        TellInBackground();
       }
       else
       {
@@ -547,12 +654,17 @@ namespace FeatureHubSDK
     /// </summary>
     private async Task Refresh(CancellationToken cancel)
     {
-      var refresh = _config.EdgeService.PollSafely();
+      var before = _repository.FeatureHubUpdates;
+      Task refresh;
+      using (OrderedDispatcher.Later()) refresh = _config.PollSafely();
+      TellInBackground();
       if (refresh.IsCompleted || _repository.Readyness != Readyness.Ready) return;
 
       using (var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel))
       {
-        await Task.WhenAny(refresh, Task.Delay(_options.WaitForReady, stop.Token)).ConfigureAwait(false);
+        // the features can be used before listeners have been told of them
+        await Task.WhenAny(refresh, _repository.WaitForUpdate(before, stop.Token), Task.Delay(_options.WaitForReady, stop.Token))
+          .ConfigureAwait(false);
         stop.Cancel();
         cancel.ThrowIfCancellationRequested();
       }

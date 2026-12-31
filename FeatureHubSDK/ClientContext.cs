@@ -208,6 +208,7 @@ namespace FeatureHubSDK
     private readonly EdgeServiceSource _edgeServiceSource;
     private readonly object _connecting = new object();
     private IEdgeService _currentEdgeService;
+    private bool _replaces; // the next connection replaces one of this context's own
     private string _xHeader;
     private readonly OneUser _user;
     private Dictionary<string, List<string>> _built = new Dictionary<string, List<string>>();
@@ -225,7 +226,12 @@ namespace FeatureHubSDK
       get
       {
         // we tell edge to poll if it hasn't already, it also lets the timeout go do an update in the background
-        if (_currentEdgeService != null) Connection().PollSafely();
+        if (_currentEdgeService != null)
+        {
+          var edgeService = Connection();
+          if (SharesConnection && _config is EdgeFeatureHubConfig config) config.PollSafely();
+          else edgeService.PollSafely();
+        }
 
         return _repository.GetFeature(name);
       }
@@ -268,6 +274,7 @@ namespace FeatureHubSDK
         {
           _currentEdgeService.Close();
           _currentEdgeService = null;
+          _replaces = !SharesConnection;
         }
       }
 
@@ -280,11 +287,47 @@ namespace FeatureHubSDK
     {
       if (SharesConnection) return _currentEdgeService = _edgeServiceSource(_repository, _config);
 
-      lock (_connecting)
+      var repository = _repository as FeatureHubRepository;
+      IEdgeService edgeService;
+      var held = false;
+      try
       {
-        // one connection, however many threads are the first to build this
-        return _currentEdgeService ?? (_currentEdgeService = _edgeServiceSource(_repository, _config));
+        lock (_connecting)
+        {
+          // one connection, however many threads are the first to build this
+          if (_currentEdgeService == null)
+          {
+            // it can say something as it is made, and listeners must not be told with the lock
+            var before = repository?.SaidSoFar;
+            repository?.HoldEvents();
+            held = true;
+            try
+            {
+              _currentEdgeService = _edgeServiceSource(_repository, _config) ?? throw new NoConnectionException();
+            }
+            catch (Exception)
+            {
+              if (before != null) repository.CouldNotBeMade(before.Value);
+              throw;
+            }
+
+            if (_replaces) repository?.StartAfresh(before);
+            _replaces = false;
+          }
+
+          edgeService = _currentEdgeService;
+        }
       }
+      finally
+      {
+        if (held)
+        {
+          repository?.ReleaseEvents();
+          repository?.TellListeners();
+        }
+      }
+
+      return edgeService;
     }
 
     /// <summary>
@@ -296,7 +339,8 @@ namespace FeatureHubSDK
       {
         var edgeService = Connection();
         if (attributes != null) (edgeService as PollingEdgeService)?.SetContext(attributes);
-        await edgeService.ContextChange(header).ConfigureAwait(false);
+        await (_config is EdgeFeatureHubConfig config ? config.ChangeContext(edgeService, header)
+          : edgeService.ContextChange(header)).ConfigureAwait(false);
         if (!SharesConnection || Connection() == edgeService) return;
 
         // another context may have changed it since

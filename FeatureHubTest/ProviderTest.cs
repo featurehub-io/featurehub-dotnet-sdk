@@ -148,6 +148,531 @@ namespace FeatureHubTest
       Assert.That(Summary(await _client.GetStringDetailsAsync("pastry", "x")), Is.EqualTo("tofu STATIC -"));
     }
 
+    // replaced-connection-starts-afresh
+    [Test]
+    public async Task AStaleProviderIsReadyOnceAnotherConnectionWorks([Values] bool setToNull, [Values] bool stale,
+      [Values(ServerKey, ClientKey)] string key, [Values] bool streaming)
+    {
+      var answer = stale ? "stale" : "works";
+      Server.Handler = r => answer == "rejects" ? r.Answer(403)
+        : r.Answer(answer == "stale" ? 236 : 200, Environment(Feature(value: $"\"{answer} {r.Header("x-featurehub")}\"")));
+      // the one it is initialised with, as nothing is fetched for another once it is stale
+      var plan = stale ? EvaluationContext.Empty : OnPlan("free");
+      var config = Polling(key, 50);
+      await Provide(config);
+      Task<string> Read() => _client.GetStringValueAsync("pastry", "x", plan);
+      async Task Reading(Func<bool> until)
+      {
+        for (var i = 0; !until() && i < 200; i++)
+        {
+          await Read();
+          await Task.Delay(10);
+        }
+
+        Assert.That(until());
+      }
+
+      await Read();
+      if (!stale) answer = "rejects";
+      await Reading(() => _events.Contains("Stale"));
+      Assert.That(_client.ProviderStatus, Is.EqualTo(ProviderStatus.Stale));
+      var held = await Read();
+      Assert.That(held, Does.StartWith(stale ? "stale " : "works "));
+
+      // another that does not answer: what is held is used, without waiting
+      Server.Handler = r => r.Hold();
+      if (setToNull) config.EdgeService = null;
+      else config.UsePassivePolling(TimeSpan.FromMilliseconds(50));
+      var clock = Stopwatch.StartNew();
+      Assert.That(await Read(), Is.EqualTo(held));
+      Assert.That(clock.ElapsedMilliseconds, Is.LessThan(1000));
+      Assert.That(_client.ProviderStatus, Is.EqualTo(ProviderStatus.Stale));
+
+      Server.Handler = async r =>
+      {
+        var feature = Feature(value: $"\"again {r.Header("x-featurehub")}\"");
+        if (!streaming)
+        {
+          await r.Answer(200, Environment(feature));
+          return;
+        }
+
+        await r.OpenStream();
+        await r.Event("features", $"[{feature}]");
+        await r.Hold();
+      };
+      if (streaming) config.UseStreaming();
+      else if (setToNull) config.EdgeService = null;
+      else config.UsePassivePolling(TimeSpan.FromMilliseconds(50));
+      await Reading(() => _client.ProviderStatus == ProviderStatus.Ready);
+      Assert.That(await Read(), Is.EqualTo("again " + (key == ServerKey && !stale ? "plan=free" : "")));
+      plan = OnPlan("paid");
+      if (key == ServerKey) Assert.That(await Read(), Is.EqualTo("again plan=paid"));
+      await Task.Delay(50);
+      Assert.That(_events.Where(e => !e.StartsWith("Configuration")), Is.EqualTo(new[] {"Ready", "Stale", "Ready"}));
+
+      ((FeatureHubRepository) config.Repository).MarkEnvironmentStale();
+      await Eventually(() => _client.ProviderStatus == ProviderStatus.Stale);
+    }
+
+    // it has been STALE all along
+    [Test]
+    public async Task AStaleProviderWhoseNextConnectionStopsTooIsNotStaleAgain([Values(236, 403)] int first, [Values(ServerKey, ClientKey)] string key)
+    {
+      Server.Handler = Echo;
+      var config = Polling(key, 50);
+      await Provide(config);
+      if (first == 236) ((FeatureHubRepository) config.Repository).MarkEnvironmentStale();
+      Server.Handler = r => r.Answer(403);
+      async Task Stopped()
+      {
+        await Eventually(() =>
+        {
+          _ = _client.GetStringValueAsync("pastry", "x");
+          return config.ConnectionFailed || config.EnvironmentStale;
+        });
+        await Eventually(() => _client.ProviderStatus == ProviderStatus.Stale);
+      }
+
+      await Stopped();
+      for (var i = 0; i < 2; i++)
+      {
+        config.UsePassivePolling(TimeSpan.FromMilliseconds(50));
+        Assert.That(config.ConnectionFailed || config.EnvironmentStale, Is.False);
+        await Stopped();
+      }
+
+      await Task.Delay(200);
+      Assert.That(_events.Where(e => !e.StartsWith("Configuration")), Is.EqualTo(new[] {"Ready", "Stale"}));
+    }
+
+    [Test]
+    public async Task AFatalProviderIsReadyOnceAnotherConnectionWorks([Values] bool late, [Values] bool setToNull,
+      [Values(ServerKey, ClientKey)] string key)
+    {
+      var up = new TaskCompletionSource<bool>();
+      if (!late) up.SetResult(true);
+      Server.Handler = async r =>
+      {
+        await up.Task;
+        await r.Answer(403);
+      };
+      var config = Polling(key);
+      await Provide(config, late ? 50 : 2000);
+      up.TrySetResult(true);
+      await Eventually(() => _client.ProviderStatus == ProviderStatus.Fatal);
+
+      Server.Handler = Echo;
+      if (setToNull) config.EdgeService = null;
+      else config.UsePassivePolling(TimeSpan.FromMinutes(1));
+      await Eventually(() => _client.ProviderStatus == ProviderStatus.Ready);
+      Assert.That((await _client.GetStringDetailsAsync("pastry", "x")).ErrorType, Is.EqualTo(ErrorType.None));
+    }
+
+    private static void Use(EdgeFeatureHubConfig config, ConnectionMode mode)
+    {
+      if (mode == ConnectionMode.Streaming) config.UseStreaming();
+      else if (mode == ConnectionMode.ActivePolling) config.UseActivePolling(TimeSpan.FromMilliseconds(50));
+      else config.UsePassivePolling(TimeSpan.FromMilliseconds(50));
+    }
+
+    private static async Task EchoInMode(FakeRequest r)
+    {
+      if (r.Header("Accept") != "text/event-stream")
+      {
+        await Echo(r);
+        return;
+      }
+
+      await r.OpenStream();
+      await r.Event("features", $"[{Feature()}]");
+      await r.Hold();
+    }
+
+    private async Task<EdgeFeatureHubConfig> Rejected(string key)
+    {
+      Server.Handler = r => r.Answer(403);
+      var config = Track(new EdgeFeatureHubConfig(Server.Url, key)
+        {Options = new ConnectionOptions {ReconnectPolicy = Quickly()}}).UsePassivePolling(TimeSpan.FromMilliseconds(50));
+      await Provide(config);
+      Assert.That(_client.ProviderStatus, Is.EqualTo(ProviderStatus.Fatal));
+      return config;
+    }
+
+    // OpenFeature asks a fatal provider for no flags, so nothing but the provider asks again
+    [Test]
+    public async Task AFatalProviderIsReadyOnceAnotherConnectionWorksAfterFailing([Values] ConnectionMode mode, [Values(1, 3)] int failures,
+      [Values(ServerKey, ClientKey)] string key)
+    {
+      var config = await Rejected(key);
+      var asked = 0;
+      Server.Handler = r => Interlocked.Increment(ref asked) <= failures ? r.Answer(503) : EchoInMode(r);
+      Use(config, mode);
+      await Eventually(() => _client.ProviderStatus == ProviderStatus.Ready);
+      Assert.That((await _client.GetStringDetailsAsync("pastry", "x")).ErrorType, Is.EqualTo(ErrorType.None));
+      Assert.That(_events.Count(e => e == "Ready"), Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task AFatalProviderIsReadyOnceTheLastOfSeveralConnectionsWorks([Values] ConnectionMode first, [Values] ConnectionMode last,
+      [Values(ServerKey, ClientKey)] string key)
+    {
+      var config = await Rejected(key);
+      var before = Server.Requests.Length;
+      Server.Handler = r => r.Hold();
+      Use(config, first);
+      await Eventually(() => Server.Requests.Length > before);
+      Server.Handler = EchoInMode;
+      Use(config, last);
+      await Eventually(() => _client.ProviderStatus == ProviderStatus.Ready);
+      Assert.That((await _client.GetStringDetailsAsync("pastry", "x")).ErrorType, Is.EqualTo(ErrorType.None));
+    }
+
+    // providers.events: it is no longer fatal as soon as its connection is replaced, so flags can be asked for
+    [Test]
+    public async Task AFatalProviderHasAnOrdinaryErrorOnceItsConnectionIsReplaced([Values] bool late, [Values] ConnectionMode mode,
+      [Values] bool rejectedAgain, [Values(ServerKey, ClientKey)] string key)
+    {
+      var up = new TaskCompletionSource<bool>();
+      if (!late) up.SetResult(true);
+      Server.Handler = async r =>
+      {
+        await up.Task;
+        await r.Answer(403);
+      };
+      var config = Track(new EdgeFeatureHubConfig(Server.Url, key)
+        {Options = new ConnectionOptions {ReconnectPolicy = Quickly()}}).UsePassivePolling(TimeSpan.FromMilliseconds(50));
+      var errors = new ConcurrentQueue<ErrorType?>();
+      _client.AddHandler(ProviderEventTypes.ProviderError, e =>
+      {
+        // OpenFeature's own, as it could not be initialised, has no type
+        if (e.ProviderName == "FeatureHub" && e.ErrorType != null) errors.Enqueue(e.ErrorType);
+      });
+      await Provide(config, late ? 50 : 2000);
+      up.TrySetResult(true);
+      await Eventually(() => _client.ProviderStatus == ProviderStatus.Fatal);
+      errors.Clear();
+
+      var answer = new TaskCompletionSource<bool>();
+      Server.Handler = async r =>
+      {
+        await answer.Task;
+        if (rejectedAgain) await r.Answer(403);
+        else await EchoInMode(r);
+      };
+      Use(config, mode);
+      await Eventually(() => _client.ProviderStatus == ProviderStatus.Error);
+      Assert.That((await _client.GetStringDetailsAsync("pastry", "x")).ErrorType, Is.EqualTo(ErrorType.ProviderNotReady));
+      Assert.That(errors, Is.EqualTo(new ErrorType?[] {ErrorType.General}));
+
+      answer.SetResult(true);
+      await Eventually(() => _client.ProviderStatus == (rejectedAgain ? ProviderStatus.Fatal : ProviderStatus.Ready));
+      Assert.That(errors.Count, Is.EqualTo(rejectedAgain ? 2 : 1));
+      if (!rejectedAgain) return;
+
+      // and once more
+      Server.Handler = EchoInMode;
+      Use(config, mode);
+      await Eventually(() => _client.ProviderStatus == ProviderStatus.Ready);
+      Assert.That(errors, Is.EqualTo(new ErrorType?[] {ErrorType.General, ErrorType.ProviderFatal, ErrorType.General}));
+    }
+
+    // back to the plan whose features are held, while nothing could be fetched
+    [Test]
+    public async Task FeaturesOfAPlanThatWasLeftAndReturnedToAreUsedUntilTheNextConnections([Values] bool leaves)
+    {
+      Server.Handler = Echo;
+      var config = Polling(ServerKey);
+      await Provide(config, 300);
+      var free = await _client.GetStringValueAsync("pastry", "x", OnPlan("free"));
+      ((FeatureHubRepository) config.Repository).MarkEnvironmentStale();
+      if (leaves) await _client.GetStringValueAsync("pastry", "x", OnPlan("paid"));
+      Assert.That(await _client.GetStringValueAsync("pastry", "x", OnPlan("free")), Is.EqualTo(free));
+
+      Server.Handler = r => r.Hold();
+      config.EdgeService = null;
+      Assert.That(await _client.GetStringValueAsync("pastry", "x", OnPlan("free")), Is.EqualTo(free));
+      // these are not held, and those that were are not used again until they have been fetched
+      Assert.That(await _client.GetStringValueAsync("pastry", "x", OnPlan("paid")), Is.EqualTo("x"));
+      Assert.That(await _client.GetStringValueAsync("pastry", "x", OnPlan("free")), Is.EqualTo("x"));
+    }
+
+    [Test]
+    public async Task APlanThatChangesAsTheConnectionIsReplacedIsAskedFor([Values] ConnectionMode mode)
+    {
+      Server.Handler = async r =>
+      {
+        if (r.Header("Accept") != "text/event-stream")
+        {
+          await Echo(r);
+          return;
+        }
+
+        await r.OpenStream();
+        await r.Event("features", $"[{Feature(value: $"\"{r.Header("x-featurehub")}\"")}]");
+        await r.Hold();
+      };
+      void Connect(EdgeFeatureHubConfig c)
+      {
+        if (mode == ConnectionMode.Streaming) c.UseStreaming();
+        else if (mode == ConnectionMode.ActivePolling) c.UseActivePolling(TimeSpan.FromMinutes(1));
+        else c.UsePassivePolling(TimeSpan.FromMinutes(1));
+      }
+
+      var config = Config(ServerKey, new ConnectionOptions {ReconnectPolicy = Quickly()});
+      Connect(config);
+      await Provide(config, 1000);
+      using var stop = new CancellationTokenSource();
+      for (var i = 0; i < 150; i++)
+      {
+        var turn = i;
+        var replacing = Task.Run(() =>
+        {
+          Thread.SpinWait(turn * 37 % 3000);
+          Connect(config);
+          _ = config.EdgeService.Poll(); // and it asks for what is wanted by then
+        });
+        var plan = "plan" + i;
+        var value = await _client.GetStringValueAsync("pastry", "x", OnPlan(plan));
+        await replacing;
+        Assert.That(value, Does.EndWith("plan=" + plan), $"turn {i}");
+      }
+    }
+
+    // the user's plan changes while nothing can be fetched, or before the new connection has brought anything
+    [Test]
+    public async Task APlanThatChangedWhileTheProviderWasFatalIsAskedFor([Values] ConnectionMode mode,
+      [Values("built", "read", "read, after a failure")] string how)
+    {
+      var config = await Rejected(ServerKey);
+      if (how == "built") await config.NewContext().Attr("plan", "paid").Build();
+
+      var before = Server.Requests.Length;
+      Server.Handler = async r =>
+      {
+        if (r.Header("x-featurehub") != "plan=paid")
+        {
+          if (how == "read") await r.Hold();
+          else await r.Answer(503);
+        }
+        else if (r.Header("Accept") != "text/event-stream") await Echo(r);
+        else
+        {
+          await r.OpenStream();
+          await r.Event("features", $"[{Feature(value: "\"plan=paid\"")}]");
+          await r.Hold();
+        }
+      };
+      Use(config, mode);
+      await Eventually(() => _client.ProviderStatus != ProviderStatus.Fatal);
+      if (how != "built")
+      {
+        await Eventually(() => Server.Requests.Length > before);
+        Assert.That(await _client.GetStringValueAsync("pastry", "x", OnPlan("paid")), Does.EndWith("plan=paid"));
+      }
+
+      await Eventually(() => _client.ProviderStatus == ProviderStatus.Ready);
+      Assert.That(await _client.GetStringValueAsync("pastry", "x", OnPlan("paid")), Does.EndWith("plan=paid"));
+      if (how == "built") Assert.That(Server.Requests.Skip(before).Select(r => r.Header("x-featurehub")), Is.All.EqualTo("plan=paid"));
+    }
+
+    // it is told that the first replacement is NotReady, and replaces that
+    [Test]
+    public async Task AProviderUsesTheNewestConnectionIfAListenerReplacesItAgain([Values] ConnectionMode mode, [Values] bool given)
+    {
+      var config = await Rejected(ServerKey);
+      IEdgeService newest = null;
+      config.Repository.ReadynessHandler += (sender, now) =>
+      {
+        if (now != Readyness.NotReady || newest != null) return;
+        if (given) config.EdgeService = newest = new EdgeClientPoll(config.Repository, config, false, TimeSpan.FromMilliseconds(50));
+        else
+        {
+          Use(config, mode);
+          newest = config.EdgeService;
+        }
+      };
+      Server.Handler = async r =>
+      {
+        if (r.Header("Accept") != "text/event-stream")
+        {
+          await Echo(r);
+          return;
+        }
+
+        await r.OpenStream();
+        await r.Event("features", $"[{Feature(value: $"\"{r.Header("x-featurehub")}\"")}]");
+        await r.Hold();
+      };
+      Use(config, mode);
+      await Eventually(() => _client.ProviderStatus == ProviderStatus.Ready);
+      foreach (var plan in new[] {"free", "paid"})
+      {
+        Assert.That(await _client.GetStringValueAsync("pastry", "x", OnPlan(plan)), Does.EndWith("plan=" + plan));
+      }
+
+      Assert.That(config.EdgeService, Is.SameAs(newest));
+    }
+
+    [Test]
+    public async Task AFatalProviderWithAnIntervalOfZeroAsksOnce()
+    {
+      var config = await Rejected(ServerKey);
+      var before = Server.Requests.Length;
+      Server.Handler = r => r.Answer(503);
+      config.UsePassivePolling(TimeSpan.Zero);
+      await Task.Delay(1500);
+      Assert.That(Server.Requests.Length, Is.EqualTo(before + 1));
+    }
+
+    [Test]
+    public async Task AFatalProviderIsReadyOnceTheSettingsAreCorrected([Values(ServerKey, ClientKey)] string key)
+    {
+      const string name = "FEATUREHUB_POLLING_REQ_TIMEOUT";
+      var errors = new ConcurrentQueue<string>();
+      var logger = FeatureLogging.ErrorLogger;
+      FeatureLogging.ErrorLogger = (sender, message) => errors.Enqueue(message);
+      try
+      {
+        var config = await Rejected(key);
+        Server.Handler = Echo;
+        System.Environment.SetEnvironmentVariable(name, "kwong");
+        Use(config, ConnectionMode.PassivePolling);
+        await Eventually(() => errors.Any(e => e.Contains(name)));
+        Assert.That((_client.ProviderStatus, config.ConnectionFailed), Is.EqualTo((ProviderStatus.Fatal, true)));
+
+        System.Environment.SetEnvironmentVariable(name, null);
+        Use(config, ConnectionMode.PassivePolling);
+        await Eventually(() => _client.ProviderStatus == ProviderStatus.Ready);
+        Assert.That(errors.Count(e => e.Contains(name)), Is.EqualTo(1));
+      }
+      finally
+      {
+        System.Environment.SetEnvironmentVariable(name, null);
+        FeatureLogging.ErrorLogger = logger;
+      }
+    }
+
+    [Test]
+    public async Task AFatalProviderGoesOnIfAConnectionCannotBeMade([Values] bool unexpectedly)
+    {
+      var provider = FeatureHubConfig.defaultEdgeProvider;
+      var errors = new ConcurrentQueue<string>();
+      var logger = FeatureLogging.ErrorLogger;
+      FeatureLogging.ErrorLogger = (sender, message) => errors.Enqueue(message);
+      try
+      {
+        var made = 0;
+        FeatureHubConfig.defaultEdgeProvider = (repository, c) =>
+        {
+          var count = Interlocked.Increment(ref made);
+          if (count == 2 || count == 3) throw unexpectedly ? new InvalidOperationException("no char-siu") : new FeatureHubConfigurationException("no char-siu");
+          return new EdgeClientPoll(repository, c, false, TimeSpan.FromMinutes(1));
+        };
+        Server.Handler = r => r.Answer(403);
+        var config = Config();
+        await Provide(config);
+        Assert.That(_client.ProviderStatus, Is.EqualTo(ProviderStatus.Fatal));
+
+        Server.Handler = Echo;
+        config.EdgeService = null;
+        await Eventually(() => _client.ProviderStatus == ProviderStatus.Ready);
+        // what another's message has in it is not known, so only its kind is logged
+        var said = unexpectedly ? "InvalidOperationException" : "no char-siu";
+        Assert.That((made, errors.Count(e => e.EndsWith(": " + said)), errors.Count(e => e.Contains("char-siu"))),
+          Is.EqualTo((4, 1, unexpectedly ? 0 : 1)));
+      }
+      finally
+      {
+        FeatureHubConfig.defaultEdgeProvider = provider;
+        FeatureLogging.ErrorLogger = logger;
+      }
+    }
+
+    // it is asked for once, and then once more when the application replaces it
+    [Test]
+    public async Task AFatalProviderThatIsGivenNoConnectionAsksOnce()
+    {
+      var provider = FeatureHubConfig.defaultEdgeProvider;
+      var made = 0;
+      try
+      {
+        FeatureHubConfig.defaultEdgeProvider = (repository, c) =>
+          Interlocked.Increment(ref made) == 2 ? null : new EdgeClientPoll(repository, c, false, TimeSpan.FromMinutes(1));
+        Server.Handler = r => r.Answer(403);
+        var config = Config();
+        await Provide(config);
+        Assert.That(_client.ProviderStatus, Is.EqualTo(ProviderStatus.Fatal));
+        Server.Handler = Echo;
+        config.EdgeService = null;
+        await Task.Delay(1200);
+        Assert.That((made, _client.ProviderStatus, config.ConnectionFailed), Is.EqualTo((2, ProviderStatus.Fatal, true)));
+        config.EdgeService = null;
+        await Eventually(() => _client.ProviderStatus == ProviderStatus.Ready);
+        Assert.That(made, Is.EqualTo(3));
+      }
+      finally
+      {
+        FeatureHubConfig.defaultEdgeProvider = provider;
+      }
+    }
+
+    [Test]
+    public async Task ReadyIsNotToldOnceItIsNoLongerTrue([Values] bool replacedAgain, [Values(ServerKey, ClientKey)] string key)
+    {
+      Server.Handler = Echo;
+      var config = Polling(key);
+      var provider = new FeatureHubProvider(config);
+      _providers.Add(provider);
+      await provider.InitializeAsync(EvaluationContext.Empty);
+      var repository = (FeatureHubRepository) config.Repository;
+      var events = provider.GetEventChannel().Reader;
+      async Task<ProviderEventPayload> Next()
+      {
+        using var limit = new CancellationTokenSource(1000);
+        try
+        {
+          return (ProviderEventPayload) await events.ReadAsync(limit.Token);
+        }
+        catch (OperationCanceledException)
+        {
+          return null;
+        }
+      }
+
+      repository.MarkEnvironmentStale();
+      Assert.That((await Next()).Type, Is.EqualTo(ProviderEventTypes.ProviderStale));
+
+      // OpenFeature takes one at a time, so what comes after these waits
+      foreach (var flag in new[] {"char-siu", "juad", "uni"})
+      {
+        repository.UpdateFeature(new FeatureState(flag, flag, false, 1, FeatureValueType.STRING, "tofu"));
+      }
+
+      await Task.Delay(100);
+      config.EdgeService = null;
+      await config.EdgeService.Poll();
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.Ready));
+      repository.MarkEnvironmentStale();
+      Server.Handler = r => r.Hold();
+      if (replacedAgain) config.EdgeService = null;
+      Assert.That(config.Readyness, Is.EqualTo(Readyness.Stale));
+
+      var told = new List<ProviderEventTypes>();
+      while (await Next() is ProviderEventPayload payload) told.Add(payload.Type);
+      Assert.That(told, Is.Not.Empty.And.All.EqualTo(ProviderEventTypes.ProviderConfigurationChanged));
+
+      Server.Handler = Echo;
+      config.EdgeService = null;
+      await config.EdgeService.Poll();
+      ProviderEventPayload last;
+      while ((last = await Next())?.Type == ProviderEventTypes.ProviderConfigurationChanged)
+      {
+      }
+
+      Assert.That(last?.Type, Is.EqualTo(ProviderEventTypes.ProviderReady));
+    }
+
     [Test]
     public async Task AnEnvironmentThatIsAlreadyStaleIsReadyThenStale()
     {

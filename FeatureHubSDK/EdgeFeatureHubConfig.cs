@@ -71,6 +71,13 @@ namespace FeatureHubSDK
     }
   }
 
+  internal sealed class NoConnectionException : FeatureHubConfigurationException
+  {
+    public NoConnectionException() : base("The application's own provider of connections returned no connection.")
+    {
+    }
+  }
+
   public class EdgeFeatureHubConfig : IFeatureHubConfig
   {
     private readonly object _lock = new object();
@@ -84,6 +91,14 @@ namespace FeatureHubSDK
     private TimeSpan? _interval;
     private IEdgeService _edgeService;
     private bool _edgeServiceGiven;
+    private bool _replaces; // the next connection replaces one, and the repository has not been told
+    private IEdgeService _untold; // one of the application's own, which has not been told the user's context
+    private int _making; // connections being made
+    private int _changes; // how many times the connection has been replaced or made
+    private bool _givenNone; // the application's own provider of connections returned nothing, and is not asked again
+    private volatile bool _awaitsOwn;
+    private IEdgeService _new; // the listeners have yet to be told of what it said as it was made
+    private IEdgeService _leftOpen; // that one, if another was given meanwhile
     private EvaluationAttributes _replacedContext; // the last one, for a connection that is not given it again
     private readonly HashSet<IEdgeService> _contextEdgeServices = new HashSet<IEdgeService>();
     private IFeatureRepositoryContext _repository;
@@ -292,6 +307,7 @@ namespace FeatureHubSDK
       }
 
       replaced?.CloseForGood();
+      TellListeners();
       return this;
     }
 
@@ -305,19 +321,82 @@ namespace FeatureHubSDK
       var replaced = _edgeService;
       _replacedContext = (replaced as PollingEdgeService)?.Context ?? _replacedContext;
       _edgeService = null;
-      _edgeServiceGiven = false;
+      _edgeServiceGiven = _givenNone = false;
+      _changes++;
 
-      if (replaced != null) (_repository as FeatureHubRepository)?.Replaced(EdgeServices.ReplacementOf(replaced));
+      var replacement = EdgeServices.ReplacementOf(replaced);
+      if (replacement != null) (_repository as FeatureHubRepository)?.Replaced(replacement);
+
+      _replaces |= replaced != null || _making > 0;
+      // Whether one of the application's own can be made is only known once it has been. Until then what is true of the last
+      // one stays so.
+      _awaitsOwn = _replaces && !_storesOnly && HasOwnProvider;
+      if (_awaitsOwn) (_repository as FeatureHubRepository)?.Wake();
+      else if (CanConnect()) StartAfresh();
       return replaced;
     }
+
+    /// <summary>
+    /// The connection has been replaced, and the application's own provider has yet to be asked for the next, or failed to
+    /// make it.
+    /// </summary>
+    internal bool AwaitsConnection => _awaitsOwn;
+
+    // With settings that are not valid the next connection cannot be made, and what is true of the last one stays so.
+    // This checks all that its constructor does.
+    private bool CanConnect()
+    {
+      try
+      {
+        if (_storesOnly) return true;
+
+        var (mode, interval) = ChooseMode(false);
+        if (mode != ConnectionMode.Streaming)
+        {
+          PollingLimits.Validate(interval);
+          _ = Options.PollingTimeout;
+        }
+        else
+        {
+          (Options.ReconnectPolicy ?? EnvironmentSettings.ReconnectPolicy()).Validate();
+          _ = (Options.ConnectTimeout, Options.ReadTimeout);
+        }
+
+        return true;
+      }
+      catch (Exception e)
+      {
+        // nothing need read a flag, which would throw this: OpenFeature does not for a provider that was rejected
+        if (_replaces) Log.Error(this, $"featurehub: the new connection cannot be made: {WhatIsWrong(e)}");
+        return false;
+      }
+    }
+
+    // only what we say of it: another's message could have anything in it
+    internal static string WhatIsWrong(Exception e) => e is FeatureHubConfigurationException ? e.Message : e.GetType().Name;
+
+    // called with the lock, so call TellListeners without it
+    private void StartAfresh(FeatureHubRepository.Said? before = null)
+    {
+      if (!_replaces || _closed) return;
+
+      _replaces = false;
+      (_repository as FeatureHubRepository)?.StartAfresh(before);
+    }
+
+    private void TellListeners() => (_repository as FeatureHubRepository)?.TellListeners();
+
+    // the application's
+    private bool HasOwnProvider => _mode == null && _featuresUrl == null &&
+                                   FeatureHubConfig.defaultEdgeProvider != FeatureHubConfig.Streaming;
 
     private IEdgeService CreateEdgeService(IFeatureRepositoryContext repository)
     {
       if (_storesOnly) return new NoEdgeService();
 
-      if (_mode == null && _featuresUrl == null && FeatureHubConfig.defaultEdgeProvider != FeatureHubConfig.Streaming)
+      if (HasOwnProvider)
       {
-        return FeatureHubConfig.defaultEdgeProvider(repository, this);
+        return FeatureHubConfig.defaultEdgeProvider(repository, this) ?? throw new NoConnectionException();
       }
 
       var (mode, interval) = ChooseMode();
@@ -333,7 +412,7 @@ namespace FeatureHubSDK
         : new EdgeClientPoll(repository, this, active, interval);
     }
 
-    private (ConnectionMode, TimeSpan) ChooseMode()
+    private (ConnectionMode, TimeSpan) ChooseMode(bool warns = true)
     {
       const string typeName = "FEATUREHUB_CONNECT_TYPE", intervalName = "FEATUREHUB_CONNECT_INTERVAL";
       const string legacyName = "FEATUREHUB_POLL_TIMEOUT";
@@ -364,7 +443,7 @@ namespace FeatureHubSDK
 
       if (mode == null && environmentInterval == null && legacy != null)
       {
-        EnvironmentSettings.Deprecated(legacyName, $"{typeName} and {intervalName}");
+        if (warns) EnvironmentSettings.Deprecated(legacyName, $"{typeName} and {intervalName}");
         return int.TryParse(legacy, out var seconds)
           ? (ConnectionMode.PassivePolling, TimeSpan.FromSeconds(seconds))
           : throw new FeatureHubConfigurationException($"{legacyName} is `{legacy}`, but must be a number of seconds.");
@@ -385,7 +464,7 @@ namespace FeatureHubSDK
             $"{typeName} is streaming, but your own server's features can only be polled.");
         }
 
-        if (environmentInterval != null)
+        if (environmentInterval != null && warns)
         {
           Log.Warn(this, $"featurehub: {intervalName} is not used when streaming");
         }
@@ -415,6 +494,78 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
+    /// Makes the connection, unless a listener told of something it says meanwhile replaces it. Called with the lock.
+    /// </summary>
+    /// <returns>the one that was made, if it is to be closed as it has been replaced already</returns>
+    private IEdgeService Make()
+    {
+      if (_givenNone) throw new NoConnectionException();
+
+      var repository = Repository as FeatureHubRepository;
+      var before = repository?.SaidSoFar;
+      var change = _changes;
+      IEdgeService made;
+      _making++;
+      try
+      {
+        made = CreateEdgeService(Repository);
+      }
+      catch (Exception e)
+      {
+        if (change != _changes)
+        {
+          Log.Error(this, $"featurehub: a connection that has been replaced could not be made: {WhatIsWrong(e)}");
+          return null;
+        }
+
+        _givenNone = e is NoConnectionException;
+        if (_givenNone) _awaitsOwn = false;
+        if (before != null) repository.CouldNotBeMade(before.Value);
+        throw;
+      }
+      finally
+      {
+        _making--;
+      }
+
+      if (change != _changes)
+      {
+        if (made == _edgeService) return null;
+        var replacement = EdgeServices.ReplacementOf(made);
+        if (replacement != null) repository?.Replaced(replacement);
+        return made;
+      }
+
+      _changes++;
+      _awaitsOwn = false;
+      _edgeService = _untold = made;
+      if (_replacedContext != null) (made as PollingEdgeService)?.SetContext(_replacedContext);
+      if (_closed) made.CloseForGood();
+      StartAfresh(before);
+      if (repository != null)
+      {
+        _new = made;
+        repository.OnceTold(() => IsNoLongerNew(made));
+      }
+
+      return null;
+    }
+
+    private void IsNoLongerNew(IEdgeService made)
+    {
+      IEdgeService unwanted;
+      lock (_lock)
+      {
+        if (_new != made) return;
+        _new = null;
+        unwanted = _leftOpen;
+        _leftOpen = null;
+      }
+
+      unwanted?.CloseForGood();
+    }
+
+    /// <summary>
     /// The connection, made when it is first needed. Every context shares it, and uses the new one if it is replaced.
     /// Setting it to null closes it, and has another made.
     /// </summary>
@@ -422,16 +573,30 @@ namespace FeatureHubSDK
     {
       get
       {
-        lock (_lock)
+        while (true)
         {
-          if (_edgeService == null)
+          IEdgeService replaced;
+          FeatureHubRepository held = null;
+          try
           {
-            _edgeService = CreateEdgeService(Repository);
-            if (_replacedContext != null) (_edgeService as PollingEdgeService)?.SetContext(_replacedContext);
-            if (_closed) _edgeService.CloseForGood();
+            lock (_lock)
+            {
+              if (_edgeService != null) return _edgeService;
+
+              // it can say something as it is made, and listeners must not be told with the lock
+              held = Repository as FeatureHubRepository;
+              held?.HoldEvents();
+              replaced = Make();
+            }
+          }
+          finally
+          {
+            held?.ReleaseEvents();
+            held?.TellListeners();
           }
 
-          return _edgeService;
+          // a listener can have replaced it once more
+          replaced?.CloseForGood();
         }
       }
       set
@@ -445,13 +610,21 @@ namespace FeatureHubSDK
           }
           else
           {
-            // which can be one that uses the last one, so that stays open
+            // which can be one that uses the last one, so that stays open, unless a listener replaces one that has only
+            // just been made
+            _replaces |= _edgeService != null && (_edgeService != value || _new == value) || _making > 0;
+            if (_new != null && _edgeService == _new && _new != value) _leftOpen = _new;
+            if (_edgeService != value) _untold = value;
             _edgeService = value;
             _edgeServiceGiven = true;
+            _givenNone = _awaitsOwn = false;
+            _changes++;
+            StartAfresh();
           }
         }
 
         replaced?.CloseForGood();
+        TellListeners();
       }
     }
 
@@ -479,7 +652,52 @@ namespace FeatureHubSDK
     public async Task Init()
     {
       await AttachStores().ConfigureAwait(false);
-      await EdgeService.Poll().ConfigureAwait(false);
+      await Poll().ConfigureAwait(false);
+    }
+
+    internal Task Poll() => Fetch(EdgeService);
+
+    /// <summary>
+    /// Has the connection there is now fetch features, if it is time to. A failure is logged.
+    /// </summary>
+    internal Task PollSafely()
+    {
+      var edgeService = EdgeService;
+      return edgeService.PollSafely(() => Fetch(edgeService));
+    }
+
+    // Ours ask the repository for the user's context. One of the application's own cannot, so if it replaces another it is
+    // told, once, in place of its first poll. Otherwise it would not know it until the context is built again. If that fails
+    // it is for the application to build it again.
+    private Task Fetch(IEdgeService edgeService)
+    {
+      string header = null;
+      lock (_lock)
+      {
+        if (_untold == edgeService)
+        {
+          _untold = null;
+          if (ServerEvaluation && !(edgeService is PollingEdgeService) && !(edgeService is EventServiceListener))
+          {
+            header = (_repository as FeatureHubRepository)?.HeaderWanted;
+          }
+        }
+      }
+
+      return header == null ? edgeService.Poll() : edgeService.ContextChange(header);
+    }
+
+    /// <summary>
+    /// Tells this connection the user's context.
+    /// </summary>
+    internal Task ChangeContext(IEdgeService edgeService, string header)
+    {
+      lock (_lock)
+      {
+        if (_untold == edgeService) _untold = null;
+      }
+
+      return edgeService.ContextChange(header);
     }
 
     /// <param name="repository">if not this config's, the context has its own connection to fill it, which closing
@@ -544,18 +762,18 @@ namespace FeatureHubSDK
     public Readyness Readyness => Repository.Readyness;
 
     /// <summary>
-    /// True once the connection has permanently failed. Features already received are still used.
+    /// True once the connection has permanently failed, until you replace it. Features already received are still used.
     /// </summary>
     public bool ConnectionFailed => OwnRepository.ConnectionFailed;
 
     /// <summary>
-    /// True once FeatureHub has said it will not update this environment again.
+    /// True once FeatureHub has said it will not update this environment again, until you replace the connection.
     /// </summary>
     public bool EnvironmentStale => OwnRepository.EnvironmentStale;
 
     /// <summary>
     /// Tells the listener, once each, if the connection fails for good or the environment becomes stale. What has
-    /// already happened is told straight away. Dispose of the result to stop listening.
+    /// already happened is told straight away. A connection that replaces another can have events of its own. Dispose of the result to stop listening.
     /// </summary>
     public IDisposable AddConnectionEventListener(Action<ConnectionEvent> listener) =>
       OwnRepository.AddConnectionEventListener(listener);
@@ -636,7 +854,8 @@ namespace FeatureHubSDK
         throw new FeatureHubConfigurationException("Read-only mode is for one environment, and there are several API keys.");
       }
 
-      lock (_lock) return _storesAttached ?? (_storesAttached = Attach(_stores.ToList()));
+      // not with the lock, as a store can bring features at once, which listeners are told of
+      lock (_lock) return _storesAttached ?? (_storesAttached = Task.Run(() => Attach(_stores.ToList())));
     }
 
     private async Task Attach(List<IFeatureStore> stores)

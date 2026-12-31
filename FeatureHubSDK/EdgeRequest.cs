@@ -38,7 +38,7 @@ namespace FeatureHubSDK
       {
         try
         {
-          var uri = new UriBuilder(Base).Uri;
+          var uri = Parse(Base);
           if (uri.Scheme == "http" || uri.Scheme == "https") return uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped);
         }
         catch (UriFormatException)
@@ -47,6 +47,25 @@ namespace FeatureHubSDK
 
         return "FeatureHub, whose URL is not valid";
       }
+    }
+
+    // up to the host name, with what a mistyped URL can have before it
+    private static readonly Regex HostName = new Regex(
+      @"^\s*(?:[A-Za-z][A-Za-z0-9+.\-]*:(?=[/\\]))?[/\\]*(?:[^/\\?#]*@)?(?<name>[^/\\?#]*)", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// A host name with a % in it is most likely a password, and Uri would decode it. An IPv6 address can have one.
+    /// </summary>
+    /// <exception cref="UriFormatException">it is not a URL. The message has none of it</exception>
+    public static Uri Parse(string url)
+    {
+      var name = HostName.Match(url).Groups["name"].Value;
+      if (name.Contains("%") && !name.StartsWith("[", StringComparison.Ordinal))
+      {
+        throw new UriFormatException("the URL's host name is not valid");
+      }
+
+      return new UriBuilder(url).Uri;
     }
 
     public EdgeHost(string host)
@@ -178,7 +197,7 @@ namespace FeatureHubSDK
     /// </summary>
     internal static Uri AsWritten(string url)
     {
-      var uri = new UriBuilder(url).Uri;
+      var uri = EdgeHost.Parse(url);
       var written = Absolute.Match(url.Trim());
       if (!written.Success) return uri;
 

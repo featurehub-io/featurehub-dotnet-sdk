@@ -239,7 +239,12 @@ namespace FeatureHubSDK
     private bool _hasFeatures;
     private bool _connectionFailed;
     private bool _environmentStale;
-    private int _replacements; // of connections
+    private int _connection; // counts those that have replaced another
+    private int _changes;
+    private int _readynessChange; // the one that last changed it
+    private bool _startsAfresh; // the connection that stopped has been replaced, and the new one's features are to come
+    private ContextOf _contextHeldFor; // as it was then, if the features held are for it, though it was left meanwhile
+    private Said _said;
     // The context features are wanted for. It is only decided once ContextChanging, or features, say so: until then it is
     // what the first connection asked for.
     private volatile ContextOf _context;
@@ -274,7 +279,7 @@ namespace FeatureHubSDK
     public bool ServerSideEvaluation { get; set; }
 
     /// <summary>
-    /// True once the connection has permanently failed. Features already held are kept.
+    /// True once the connection has permanently failed, until another replaces it. Features already held are kept.
     /// </summary>
     public bool ConnectionFailed
     {
@@ -285,7 +290,8 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// True once FeatureHub has said it will not update this environment again.
+    /// True once FeatureHub has said it will not update this environment again, until another connection replaces the one
+    /// it said so to.
     /// </summary>
     public bool EnvironmentStale
     {
@@ -296,7 +302,7 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// Nothing will fetch features again.
+    /// Nothing will fetch features again, unless another connection replaces this one.
     /// </summary>
     internal bool StoppedForGood
     {
@@ -332,7 +338,8 @@ namespace FeatureHubSDK
 
     /// <summary>
     /// Calls the listener once for each event, after any change of readyness it causes. Events that have already
-    /// happened are told straight away. Dispose of the result to stop listening.
+    /// happened are told straight away. A connection that replaces another can have events of its own. Dispose of the
+    /// result to stop listening.
     /// </summary>
     public IDisposable AddConnectionEventListener(Action<ConnectionEvent> listener)
     {
@@ -341,8 +348,8 @@ namespace FeatureHubSDK
       lock (_lock)
       {
         _connectionListeners.Add(listener);
-        if (_connectionFailed) _events.Enqueue(() => listener(ConnectionEvent.ConnectionFailed));
-        if (_environmentStale) _events.Enqueue(() => listener(ConnectionEvent.EnvironmentStale));
+        if (_connectionFailed) Tell(listener, ConnectionEvent.ConnectionFailed);
+        if (_environmentStale) Tell(listener, ConnectionEvent.EnvironmentStale);
       }
 
       _events.Drain();
@@ -412,18 +419,22 @@ namespace FeatureHubSDK
       if (_readyness == readyness) return;
 
       _readyness = readyness;
-      var replacements = _replacements;
+      var change = _readynessChange = _changes;
       _events.Enqueue(() =>
       {
-        lock (_lock)
-        {
-          // what is true now is queued after it
-          if (_replacements != replacements && _readyness != readyness) return;
-        }
-
         try
         {
-          ReadynessHandler?.Invoke(this, readyness);
+          foreach (var listener in ReadynessHandler?.GetInvocationList() ?? new Delegate[0])
+          {
+            lock (_lock)
+            {
+              // Not what is no longer true, which the last listener can have seen to: what is true now is queued after
+              // it. One change can go through two, and both are told.
+              if (_readyness != readyness && _readynessChange != change) return;
+            }
+
+            ((EventHandler<Readyness>) listener)(this, readyness);
+          }
         }
         catch (Exception e)
         {
@@ -446,10 +457,47 @@ namespace FeatureHubSDK
 
     private void Broadcast(ConnectionEvent connectionEvent)
     {
-      foreach (var listener in _connectionListeners.ToArray())
+      foreach (var listener in _connectionListeners.ToArray()) Tell(listener, connectionEvent);
+    }
+
+    // unless another connection has replaced the one it is about by then
+    private void Tell(Action<ConnectionEvent> listener, ConnectionEvent connectionEvent)
+    {
+      var connection = _connection;
+      _events.Enqueue(() =>
       {
-        _events.Enqueue(() => listener(connectionEvent));
+        if (IsConnection(connection)) listener(connectionEvent);
+      });
+    }
+
+    /// <summary>
+    /// The connection there is now, for IsConnection.
+    /// </summary>
+    internal int Connection
+    {
+      get
+      {
+        lock (_lock) return _connection;
       }
+    }
+
+    /// <summary>
+    /// Has the connection there is now brought features up to date (or a store has), and not stopped since?
+    /// </summary>
+    internal bool HasRecovered
+    {
+      get
+      {
+        lock (_lock) return !_startsAfresh && !_connectionFailed && !_environmentStale;
+      }
+    }
+
+    /// <summary>
+    /// Is it still this one, as no other has replaced it?
+    /// </summary>
+    internal bool IsConnection(int connection)
+    {
+      lock (_lock) return _connection == connection;
     }
 
     private void Publish(FeatureUpdateKind kind, IReadOnlyList<FeatureState> features, string source)
@@ -469,16 +517,21 @@ namespace FeatureHubSDK
     private void Change(Action change)
     {
       TaskCompletionSource<bool> changed;
-      lock (_lock)
-      {
-        change();
-        changed = _stateChanged;
-        _stateChanged = NewSignal();
-      }
+      lock (_lock) changed = Changing(change);
 
+      // before the listeners are told, as one can wait for another thread that waits for this
+      changed.TrySetResult(true);
       _events.Drain();
       _updates.DrainInBackground();
-      changed.TrySetResult(true);
+    }
+
+    private TaskCompletionSource<bool> Changing(Action change)
+    {
+      _changes++;
+      change();
+      var changed = _stateChanged;
+      _stateChanged = NewSignal();
+      return changed;
     }
 
     #endregion
@@ -598,6 +651,9 @@ namespace FeatureHubSDK
           }
         }
 
+        _startsAfresh = false;
+        _said.Sets++;
+
         Tell(changes, first);
         Publish(FeatureUpdateKind.FeaturesReceived, states, source);
       });
@@ -695,18 +751,119 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// From now on nothing its connection brings is used, and listeners are not told of a readyness from before now that
-    /// is no longer true. It waits for what is being used already.
+    /// From now on nothing its connection brings is used. It waits for what is being used already.
     /// </summary>
-    /// <param name="replacement">null for a connection of the application's own</param>
     internal void Replaced(Replacement replacement)
     {
-      lock (_lock)
+      lock (_lock) replacement.Made = true;
+    }
+
+    /// <summary>
+    /// How many times connections have said each of these.
+    /// </summary>
+    internal struct Said
+    {
+      public int Sets;
+      public int Failures;
+      public int Stales;
+    }
+
+    internal Said SaidSoFar
+    {
+      get
       {
-        _replacements++;
-        if (replacement != null) replacement.Made = true;
+        lock (_lock) return _said;
       }
     }
+
+    /// <summary>
+    /// Another connection replaces the last one. If that had stopped for good this one has not, so features are fetched
+    /// again. Those held are used until then. Call TellListeners afterwards, with no lock.
+    /// </summary>
+    /// <param name="before">what had been said before the new one was made, if that was just now. Since then it can have
+    /// said something of itself, which stays true</param>
+    internal void StartAfresh(Said? before = null)
+    {
+      TaskCompletionSource<bool> changed;
+      lock (_lock)
+      {
+        changed = Changing(() =>
+        {
+          _connection++;
+          if (!_connectionFailed && !_environmentStale) return;
+
+          var since = before ?? _said;
+          _connectionFailed = _environmentStale = false;
+          _startsAfresh = _said.Sets == since.Sets;
+          _contextHeldFor = _featuresContext?.Header == ContextWanted?.Header ? ContextWanted : null;
+          // a store can have brought features since it failed
+          if (_readyness == Readyness.Failed) SetReadyness(_hasFeatures ? Readyness.Stale : Readyness.NotReady);
+          if (!_startsAfresh) SetReadyness(Readyness.Ready);
+          // nobody has been told of this yet: see HoldEvents
+          if (_said.Failures != since.Failures) Failed();
+          if (_said.Stales != since.Stales) BecomeStale();
+        });
+      }
+
+      changed.TrySetResult(true);
+    }
+
+    /// <summary>
+    /// The connection that was being made could not be, so what was true of the last one stays so. If this one brought
+    /// features first, nothing will bring them up to date. Call TellListeners afterwards, with no lock.
+    /// </summary>
+    internal void CouldNotBeMade(Said before)
+    {
+      TaskCompletionSource<bool> changed;
+      lock (_lock)
+      {
+        changed = Changing(() =>
+        {
+          if (_said.Sets != before.Sets && _readyness == Readyness.Failed) SetReadyness(Readyness.Stale);
+        });
+      }
+
+      changed.TrySetResult(true);
+    }
+
+    /// <summary>
+    /// Has whatever waits for a change look again.
+    /// </summary>
+    internal void Wake()
+    {
+      TaskCompletionSource<bool> changed;
+      lock (_lock) changed = Changing(() => { });
+      changed.TrySetResult(true);
+    }
+
+    internal void TellListeners() => _events.Drain();
+
+    /// <summary>
+    /// Tells listeners, and waits for them, but only for so long: one can wait for another thread, which can wait for what
+    /// comes after this. Call it with no lock.
+    /// </summary>
+    internal Task TellListenersInTime() => Task.WhenAny(Task.Run(TellListeners), Task.Delay(ForListeners));
+
+    private static readonly TimeSpan ForListeners = TimeSpan.FromMilliseconds(100);
+
+    /// <summary>
+    /// Tells nobody anything until this is released, on any thread, as a connection is being made with a lock. Call
+    /// TellListeners after that.
+    /// </summary>
+    internal void HoldEvents() => _events.Hold();
+
+    internal void ReleaseEvents() => _events.Release();
+
+    /// <summary>
+    /// Does this once the listeners have been told of everything so far.
+    /// </summary>
+    internal void OnceTold(Action action) => _events.Enqueue(action);
+
+    /// <summary>
+    /// Waits until FeatureHub has sent something since, or never will.
+    /// </summary>
+    internal Task WaitForUpdate(long since, CancellationToken cancel) =>
+      WaitUntil(() => _featureHubUpdates != since || _connectionFailed || _environmentStale, Timeout.InfiniteTimeSpan, cancel);
 
     /// <summary>
     /// A request or stream of a connection.
@@ -969,15 +1126,21 @@ namespace FeatureHubSDK
       {
         if (!(used = IsNotSuperseded(from))) return;
         stopping?.Invoke();
-        if (_connectionFailed) return;
-        _connectionFailed = true;
-
-        if (!_hasFeatures) SetReadyness(Readyness.Failed);
-        else if (_readyness == Readyness.Ready) SetReadyness(Readyness.Stale);
-
-        Broadcast(ConnectionEvent.ConnectionFailed);
+        _said.Failures++;
+        Failed();
       });
       return used;
+    }
+
+    private void Failed()
+    {
+      if (_connectionFailed) return;
+      _connectionFailed = true;
+
+      if (!_hasFeatures) SetReadyness(Readyness.Failed);
+      else if (_readyness == Readyness.Ready) SetReadyness(Readyness.Stale);
+
+      Broadcast(ConnectionEvent.ConnectionFailed);
     }
 
     private bool NotifyFeatures(SSEResultState state, string data, Sender from)
@@ -1017,15 +1180,20 @@ namespace FeatureHubSDK
       {
         if (!(used = IsNotSuperseded(from))) return;
         stopping?.Invoke();
-        if (_environmentStale) return;
-        _environmentStale = true;
-        _events.Enqueue(() => Log.Warn(this,
-          "featurehub: this environment is stale, its features will not be updated again"));
-
-        if (_readyness == Readyness.Ready) SetReadyness(Readyness.Stale);
-        Broadcast(ConnectionEvent.EnvironmentStale);
+        _said.Stales++;
+        BecomeStale();
       });
       return used;
+    }
+
+    private void BecomeStale()
+    {
+      if (_environmentStale) return;
+      _environmentStale = true;
+      if (_readyness == Readyness.Ready) SetReadyness(Readyness.Stale);
+      _events.Enqueue(() => Log.Warn(this,
+        "featurehub: this environment is stale, its features will not be updated again"));
+      Broadcast(ConnectionEvent.EnvironmentStale);
     }
 
     #endregion
@@ -1116,7 +1284,8 @@ namespace FeatureHubSDK
       await WaitUntil(() =>
       {
         state = _hasFeatures && ContextWanted?.Header == header && _featuresContext?.Header == header &&
-                (_readyness == Readyness.Ready || StoppedForGood) ? ContextState.Held
+                (_readyness == Readyness.Ready || StoppedForGood || _startsAfresh && (ContextWanted == _contextHeldFor || !HoldsLastContexts))
+          ? ContextState.Held
           : StoppedForGood ? ContextState.Unavailable
           : ContextState.Waiting;
         if (state == ContextState.Held && _features.TryGetValue(key, out var holder)) feature = holder.State;
@@ -1124,6 +1293,10 @@ namespace FeatureHubSDK
       }, timeout, cancel).ConfigureAwait(false);
       return (state, feature);
     }
+
+    /// <param name="ends">also ends the wait. It is called with the lock</param>
+    internal Task WaitWhileFailed(Func<bool> ends, CancellationToken cancel) =>
+      WaitUntil(() => _readyness != Readyness.Failed || ends(), Timeout.InfiniteTimeSpan, cancel);
 
     /// <summary>
     /// Waits until features have arrived, or never will.

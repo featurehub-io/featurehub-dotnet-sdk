@@ -339,6 +339,53 @@ namespace FeatureHubTest
       return $"[{feature.ToString(Newtonsoft.Json.Formatting.None)}]";
     }
 
+    // hears of every host name that .NET looks up
+    private sealed class Lookups : System.Diagnostics.Tracing.EventListener
+    {
+      public readonly ConcurrentQueue<string> Names = new ConcurrentQueue<string>();
+
+      protected override void OnEventSourceCreated(System.Diagnostics.Tracing.EventSource source)
+      {
+        if (source.Name == "System.Net.NameResolution") EnableEvents(source, System.Diagnostics.Tracing.EventLevel.LogAlways);
+      }
+
+      protected override void OnEventWritten(System.Diagnostics.Tracing.EventWrittenEventArgs written)
+      {
+        if (written.EventName == "ResolutionStart") Names?.Enqueue(string.Join(",", written.Payload));
+      }
+    }
+
+    // it is most likely a password
+    [Test]
+    public async Task AHostNameWithAPercentInItIsNotLookedUp([Values("stream", "poll", "snapshot", "update")] string what,
+      [Values("http://charsiu%40omu.invalid", "https://charsiu%2Fomu", "charsiu%40omu.invalid", "http://sirilak:tofu@charsiu%40omu.invalid",
+        "http:/charsiu%40omu.invalid", "http://charsiu%.invalid", "http://charsiu%25x/", "charsiu%25x/", "\u0001http://charsiu%40omu.invalid",
+        "http:///charsiu%61x/", "https:///ling@charsiu%C3%A9", "http:/\\charsiu%61x/", "http:\\/charsiu%61x/", "http:////\\charsiu%61x/", "/charsiu%61x/", "\\/charsiu%61x/", "charsiu%61x/",
+        "http:charsiu%61x/", "http:/charsiu%61x/", "http://\\/charsiu%61x/",
+        "http://charsiu.invalid")] string host)
+    {
+      using var lookups = new Lookups();
+      using var http = new HttpClient(new HttpClientHandler {UseProxy = false}); // which would look it up instead
+      var config = what == "snapshot"
+        ? Track(EdgeFeatureHubConfig.ForFeaturesUrl(host, true))
+        : Track(new EdgeFeatureHubConfig(host, "kwong/lingorm"));
+      config.Options = new ConnectionOptions {ReconnectPolicy = Quickly(2), HttpClient = http};
+      if (what == "stream") config.UseStreaming();
+      else config.UsePassivePolling(TimeSpan.FromMinutes(1));
+      try
+      {
+        if (what == "update") await new FeatureHubFeatureUpdater(config).SetValue("pastry", "tofu");
+        else await Task.WhenAny(config.Init(), Task.Delay(1000));
+      }
+      catch (Exception)
+      {
+        // that is as it should be
+      }
+
+      Assert.That(lookups.Names.Any(n => n.Contains("charsiu")), Is.EqualTo(!host.Contains("%")));
+      await config.Close();
+    }
+
     // urls-in-logs
     [Test]
     public async Task NothingLoggedHasAUrlsSecrets([Values("stream", "poll", "snapshot", "update")] string what,
@@ -346,7 +393,8 @@ namespace FeatureHubTest
         "no scheme, with a login", "no host name", "no host name, with a slash", "at sign in the password", "only a login",
         "only a login, with a path", "one slash", "no slashes", "other scheme",
         "only slashes", "question mark in the password", "hash in the password", "encoded at sign",
-        "encoded at sign in the host name", "repeats", "array", "object",
+        "encoded at sign in the host name", "encoded slash in the host name", "encoded letter in the host name",
+        "encoded at sign, no scheme", "encoded slash, no scheme", "encoded letter, no scheme", "encoded at sign, one slash", "encoded percent in the host name", "encoded percent, no scheme", "three slashes", "three slashes, with a user", "slash and backslash", "backslash and slash", "slash and backslash, no scheme", "no slashes, encoded", "one slash, encoded", "backslash after two slashes", "repeats", "array", "object",
         "type", "version", "id", "key", "value", "l", "key no id", "key no version", "key no type", "key no value", "key no l")] string how)
     {
       var fields = new[] {"type", "version", "id", "key", "value", "l"};
@@ -402,6 +450,22 @@ namespace FeatureHubTest
         "hash in the password" => "http://sirilak:1/charsiu#tofu@omu.invalid/edge?token=keepsilent",
         "encoded at sign" => "http://sirilak:1/charsiu%40omu.invalid/edge?token=keepsilent",
         "encoded at sign in the host name" => "http://charsiu%40omu.invalid/edge?token=keepsilent",
+        "encoded slash in the host name" => "http://Charsiu%2Fomu/edge?token=keepsilent",
+        "encoded letter in the host name" => "http://Charsiu%C3%A9/edge?token=keepsilent",
+        "encoded at sign, no scheme" => "Charsiu%40omu.invalid/edge?token=keepsilent",
+        "encoded slash, no scheme" => "Charsiu%2Fomu/edge?token=keepsilent",
+        "encoded letter, no scheme" => "Charsiu%C3%A9/edge?token=keepsilent",
+        "encoded percent in the host name" => "http://Charsiu%25x/edge?token=keepsilent",
+        "encoded percent, no scheme" => "Charsiu%25x/edge?token=keepsilent",
+        "encoded at sign, one slash" => "http:/Charsiu%40omu.invalid/edge?token=keepsilent",
+        "three slashes" => "http:///Charsiu%61x/edge?token=keepsilent",
+        "three slashes, with a user" => "https:///ling@Charsiu%C3%A9/edge?token=keepsilent",
+        "slash and backslash" => "http:/\\Charsiu%61x/edge?token=keepsilent",
+        "backslash and slash" => "http:\\/Charsiu%61x/edge?token=keepsilent",
+        "no slashes, encoded" => "http:Charsiu%61x/edge?token=keepsilent",
+        "one slash, encoded" => "http:/Charsiu%61x/edge?token=keepsilent",
+        "backslash after two slashes" => "http://\\/Charsiu%61x/edge?token=keepsilent",
+        "slash and backslash, no scheme" => "/\\Charsiu%61x/edge?token=keepsilent",
         "at sign in the password" => "http://sirilak:tofu@charsiu@omu.invalid/edge?token=keepsilent",
         _ => host
       };
@@ -458,12 +522,12 @@ namespace FeatureHubTest
       if (what != "update" || how != "works" && how != "rejected" && how != "repeats" && how != "array" && how != "object" && !fields.Contains(how.Split(' ')[0])) Assert.That(logged, Is.Not.Empty);
       foreach (var secret in new[] {"charsiu", "keepsilent", "lingorm", "kornaphat", "contextSha"})
       {
-        Assert.That(logged.Where(l => l.Contains(secret)), Is.Empty, secret);
+        Assert.That(logged.Where(l => l.Contains(secret, StringComparison.OrdinalIgnoreCase)), Is.Empty, secret);
       }
 
-      if (how == "encoded at sign in the host name")
+      if (how.StartsWith("encoded") && how != "encoded at sign")
       {
-        Assert.That(logged.Where(l => l.Contains("omu.invalid")), Is.Empty);
+        Assert.That(logged.Where(l => l.Contains("omu")), Is.Empty);
         if (what == "stream") Assert.That(logged, Has.Some.Contains("UriFormatException"));
       }
     }

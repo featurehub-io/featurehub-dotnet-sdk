@@ -12,6 +12,33 @@ namespace FeatureHubSDK
   {
     private readonly Queue<Action> _queue = new Queue<Action>();
     private bool _draining;
+    private int _held;
+    [ThreadStatic] private static int _later;
+
+    /// <summary>
+    /// What this thread does, until the result is disposed of, tells nobody anything, as it is done with a lock (or
+    /// something else that others wait for), which a listener, or a thread it waits for, may need. Drain after that.
+    /// </summary>
+    public static IDisposable Later() => new Scope();
+
+    private sealed class Scope : IDisposable
+    {
+      public Scope() => _later++;
+      public void Dispose() => _later--;
+    }
+
+    /// <summary>
+    /// The same, whichever thread it is on. Release it, and then Drain.
+    /// </summary>
+    public void Hold()
+    {
+      lock (_queue) _held++;
+    }
+
+    public void Release()
+    {
+      lock (_queue) _held--;
+    }
 
     public void Enqueue(Action action)
     {
@@ -26,9 +53,11 @@ namespace FeatureHubSDK
     /// </summary>
     public void Drain()
     {
+      if (_later > 0) return;
+
       lock (_queue)
       {
-        if (_draining) return;
+        if (_draining || _held > 0) return;
         _draining = true;
       }
 
@@ -37,7 +66,7 @@ namespace FeatureHubSDK
         Action action;
         lock (_queue)
         {
-          if (_queue.Count == 0)
+          if (_queue.Count == 0 || _held > 0)
           {
             _draining = false;
             return;

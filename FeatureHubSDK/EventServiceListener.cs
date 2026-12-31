@@ -36,11 +36,12 @@ namespace FeatureHubSDK
     /// Polls because a feature is being used. A failure, which only a connection of the application's own can have, is
     /// logged, and the features held are used.
     /// </summary>
-    public static Task PollSafely(this IEdgeService edge)
+    /// <param name="instead">tells it the user's context, if that is to be done instead</param>
+    public static Task PollSafely(this IEdgeService edge, Func<Task> instead = null)
     {
       try
       {
-        var poll = edge.Poll() ?? Task.CompletedTask;
+        var poll = (instead == null ? edge.Poll() : instead()) ?? Task.CompletedTask;
         if (poll.Status != TaskStatus.RanToCompletion)
         {
           poll.ContinueWith(t => Failed(edge, t.Exception), CancellationToken.None,
@@ -109,10 +110,8 @@ namespace FeatureHubSDK
       _options = EdgeFeatureHubConfig.OptionsOf(config);
       _policy = _options.ReconnectPolicy ?? EnvironmentSettings.ReconnectPolicy();
       _policy.Validate();
-      _connectTimeout = _options.StreamConnectTimeout ??
-                        EnvironmentSettings.Duration("FEATUREHUB_SSE_CONNECT_TIMEOUT") ?? TimeSpan.FromSeconds(30);
-      ReadTimeout = _options.StreamReadTimeout ??
-                    EnvironmentSettings.Duration("FEATUREHUB_SSE_READ_TIMEOUT") ?? TimeSpan.FromMinutes(6);
+      _connectTimeout = _options.ConnectTimeout;
+      ReadTimeout = _options.ReadTimeout;
       if (ReadTimeout > TimeSpan.Zero && ReadTimeout <= TimeSpan.FromMinutes(5))
       {
         Log.Warn(this,
@@ -333,14 +332,20 @@ namespace FeatureHubSDK
       {
         if (_cancel.IsCancellationRequested) return false;
 
-        if (!notify(() =>
+        using (OrderedDispatcher.Later())
         {
-          lock (_owner._lock) _owner._stopped = true;
-        })) return false;
+          if (!notify(() =>
+          {
+            lock (_owner._lock) _owner._stopped = true;
+          })) return false;
+        }
 
+        TellListeners();
         _arrived.TrySetResult(true);
         return true;
       }
+
+      private void TellListeners() => (_owner._repository as FeatureHubRepository)?.TellListenersInTime().Wait();
 
       /// <summary>
       /// Makes one connection, and handles its events until it ends.
@@ -516,7 +521,9 @@ namespace FeatureHubSDK
           valid = data != "";
           if (valid)
           {
-            valid = _receiver.Notify(state, data);
+            using (OrderedDispatcher.Later()) valid = _receiver.Notify(state, data);
+            // first, as one can change the context, and what waits for these features then waits for that one's
+            TellListeners();
             if (state == SSEResultState.Features && valid) _arrived.TrySetResult(true);
           }
         }
