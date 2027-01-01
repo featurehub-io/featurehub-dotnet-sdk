@@ -112,7 +112,12 @@ namespace FeatureHubSDK
         }
 
         // the next flag used asks for the features of a context that differs
-        if (running) return failed ? Task.CompletedTask : _initialised;
+        if (running)
+        {
+          // unless its features are a store's, and the one request there is has failed. Not with the lock, as above
+          if (attributes == null && _started) Task.Run(AskOnceMore);
+          return failed ? Task.CompletedTask : _initialised;
+        }
 
         // one that never can is not started again
         if (!_started || _repository.Readyness == Readyness.Failed)
@@ -121,6 +126,18 @@ namespace FeatureHubSDK
         }
 
         return _initialised = Task.Run(() => InitialiseAgain(attributes, cancellationToken));
+      }
+    }
+
+    private void AskOnceMore()
+    {
+      try
+      {
+        if (_config.InitialisedAgain()) _ = _config.PollSafely();
+      }
+      catch (Exception e)
+      {
+        Log.Exception(this, "featurehub: the connection could not be made", e);
       }
     }
 
@@ -134,6 +151,7 @@ namespace FeatureHubSDK
     {
       if (attributes == null)
       {
+        _config.InitialisedAgain();
         _ = _config.PollSafely();
       }
       else

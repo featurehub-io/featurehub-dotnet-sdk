@@ -135,7 +135,8 @@ There is an example in the [`ToDoWebApi`](https://github.com/featurehub-io/featu
 The interval is at least 5 seconds, or 0 to get the features once only. FeatureHub can set a different interval.
 
 Calling `config.Init()` again keeps the connection you have. With passive polling it makes one request if the interval has passed,
-with the user's current context if the key is server-evaluated. Otherwise it makes none. Building the same context again does the
+with the user's current context if the key is server-evaluated. With a client-evaluated key and an interval of 0 it makes one more
+if none has succeeded yet, and so does initialising the OpenFeature provider again. Otherwise it makes none. Building the same context again does the
 same, but does not wait for the request.
 
 An application can find out that it will get no more updates:
@@ -212,8 +213,8 @@ arrive after the context has changed again are then ignored, not taken for the n
 the first time it is needed the SDK calls `ContextChange` with your user's current context, in place of `Poll`. If that fails
 it is not called again until you `Build()` the context, or an OpenFeature evaluation has other attributes. Once your connection
 has brought a full set of features for the context, even an empty one, building the same context again calls `Poll` instead, and does
-not wait for it. If you name a source when you give the repository features, use `FeatureSources.Edge`: any other name is taken for a
-feature store's.
+not wait for it. If you name a source when you give the repository features, use `FeatureSources.Edge`. A name that ends in `-store`
+is taken for a feature store's.
 
 If your connection is replaced while it is still being made (by your own code, in its constructor), say nothing more from it. The SDK
 cannot tell which connection reported something, so it would take that for the newer one's.
@@ -373,6 +374,9 @@ var config = EdgeFeatureHubConfig.ForStores(new LocalYamlFeatureStore("featurehu
 
 The interceptor overrides the values of features that exist, and picks up changes to the file. You can also use it with a
 connection to FeatureHub, to override some of its features. Write your own with `IValueInterceptor` or `IFeatureStore`.
+
+A feature store of your own must name its source when it gives the repository features, and that name must end in `-store`:
+`repository.UpdateFeatures(features, "my-cache-store")`, say. With any other name its features are taken for FeatureHub's.
 
 ## Serving features to your own clients
 

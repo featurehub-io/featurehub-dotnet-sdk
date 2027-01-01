@@ -412,7 +412,7 @@ namespace FeatureHubSDK
     private void OnUpdate(FeatureUpdate update)
     {
       // what another store supplied is not FeatureHub's
-      if (_closed || update.Source != FeatureSources.Edge) return;
+      if (_closed || FeatureSources.IsStore(update.Source)) return;
 
       Run("write the features", () =>
       {

@@ -195,6 +195,23 @@ namespace FeatureHubSDK
       }
     }
 
+    /// <summary>
+    /// The application initialises again. With an interval of 0 the next Poll asks once more if no request has succeeded, as
+    /// nothing else would. With a server-evaluated key building the context does that.
+    /// </summary>
+    /// <returns>whether it will</returns>
+    internal bool InitialisedAgain()
+    {
+      lock (_lock)
+      {
+        if (_closed || Finished || SendsContext || _configuredInterval > TimeSpan.Zero) return false;
+        if (_start == null || !_firstRequest.IsCompleted || _contextFetched) return false;
+        _start = null;
+        _contextAsked = false;
+        return true;
+      }
+    }
+
     private Task Start(Task first)
     {
       if (_active && _configuredInterval > TimeSpan.Zero)

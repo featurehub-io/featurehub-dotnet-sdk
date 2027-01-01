@@ -623,8 +623,8 @@ namespace FeatureHubSDK
     /// <summary>
     /// Replaces all the features held with these.
     /// </summary>
-    /// <param name="source">FeatureSources.Edge for a connection. Any other name is a feature store's, whose features are not
-    /// taken for FeatureHub's answer</param>
+    /// <param name="source">FeatureSources.Edge for a connection. A name that ends in "-store" is a feature store's, whose
+    /// features are not taken for FeatureHub's answer</param>
     public void UpdateFeatures(IEnumerable<FeatureState> features, string source) =>
       UpdateFeatures(features, source, null);
 
@@ -635,7 +635,7 @@ namespace FeatureHubSDK
       Replace(features, source, () => IsCurrent(from),
         IsFeatureHub(source) ? Replaces.OtherFeatures : Replaces.OlderVersions);
 
-    private static bool IsFeatureHub(string source) => (source ?? FeatureSources.Edge) == FeatureSources.Edge;
+    private static bool IsFeatureHub(string source) => !FeatureSources.IsStore(source);
 
     /// <summary>
     /// Replaces all the features held with these, whatever their versions, as nothing else is a source of them.
@@ -690,10 +690,13 @@ namespace FeatureHubSDK
         var changes = new Changes();
         // whatever the versions, the first set for a new context replaces all of the last one's
         var isNewContext = HoldsLastContexts;
+        var applies = isNewContext ? Replaces.Everything : replaces;
+        // before one is chosen for each key, as another feature can have the key that one of these gave up
+        var outOfDate = IsStoresCopy(applies, source) ? RenamedSince(states) : new HashSet<FeatureState>();
         // Several environments can have the same key: the highest version is used, then the last. A store is for one,
         // and adds to the end, so its last is the one made again.
         var byKey = new Dictionary<string, FeatureState>();
-        foreach (var feature in states)
+        foreach (var feature in states.Where(f => !outOfDate.Contains(f)))
         {
           if (replaces != Replaces.OtherFeatures || !byKey.TryGetValue(feature.Key, out var other) ||
               feature.VarVersion >= other.VarVersion)
@@ -702,7 +705,7 @@ namespace FeatureHubSDK
           }
         }
 
-        var ignored = Apply(byKey.Values, changes, isNewContext ? Replaces.Everything : replaces, source);
+        var ignored = Apply(byKey.Values.Concat(outOfDate), changes, applies, source);
 
         foreach (var held in _features)
         {
@@ -1035,21 +1038,42 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// Adds or replaces features, each with a different key. A feature is its id: one held under another key has been
-    /// renamed, and moves.
+    /// FeatureHub renames a feature, or changes its type, without a new version. A store can still have it as it was.
     /// </summary>
-    /// <returns>the ids of those that are older than what is held, so are not used</returns>
-    private HashSet<string> Apply(IEnumerable<FeatureState> features, Changes changes, Replaces replaces, string source)
-    {
-      // FeatureHub renames a feature, or changes its type, without a new version. A store can still have it as it was.
-      var isStoresCopy = _featureHubHasSentAll && replaces == Replaces.OlderVersions && !IsFeatureHub(source);
-      var kept = new HashSet<FeatureStateBaseHolder>();
+    private bool IsStoresCopy(Replaces replaces, string source) =>
+      _featureHubHasSentAll && replaces == Replaces.OlderVersions && !IsFeatureHub(source);
 
+    private Dictionary<string, FeatureStateBaseHolder> HeldById()
+    {
       var held = new Dictionary<string, FeatureStateBaseHolder>();
       foreach (var holder in _features.Values)
       {
         if (!string.IsNullOrEmpty(holder.State?.Id)) held[holder.State.Id] = holder;
       }
+
+      return held;
+    }
+
+    /// <summary>
+    /// Those that are held under another key, and are no newer.
+    /// </summary>
+    private HashSet<FeatureState> RenamedSince(IEnumerable<FeatureState> features)
+    {
+      var held = HeldById();
+      return new HashSet<FeatureState>(features.Where(f => !string.IsNullOrEmpty(f.Id) &&
+        held.TryGetValue(f.Id, out var holder) && f.VarVersion <= holder.State.VarVersion &&
+        !(_features.TryGetValue(f.Key, out var sameKey) && sameKey.State?.Id == f.Id)));
+    }
+
+    /// <summary>
+    /// Adds or replaces features, each with a different key, but for a store's that are out of date. A feature is its id: one held under another key has been
+    /// renamed, and moves.
+    /// </summary>
+    /// <returns>the ids of those that are older than what is held, so are not used</returns>
+    private HashSet<string> Apply(IEnumerable<FeatureState> features, Changes changes, Replaces replaces, string source)
+    {
+      var kept = new HashSet<FeatureStateBaseHolder>();
+      var held = HeldById();
 
       var incoming = features.Select(feature =>
       {
@@ -1059,7 +1083,7 @@ namespace FeatureHubSDK
         return new Incoming {Feature = feature, Holder = holder, From = from};
       }).ToList();
 
-      if (isStoresCopy)
+      if (IsStoresCopy(replaces, source))
       {
         kept.UnionWith(incoming.Where(IsOutOfDate).Select(i => i.From ?? i.Holder));
       }
@@ -1094,13 +1118,14 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// Is this the version held, with another key or type?
+    /// Is this one held under another key, and no newer? Or the version held, with another type?
     /// </summary>
     private static bool IsOutOfDate(Incoming one)
     {
       var held = (one.From ?? one.Holder).State;
       return held != null && !string.IsNullOrEmpty(held.Id) && held.Id == one.Feature.Id &&
-             held.VarVersion == one.Feature.VarVersion && (one.From != null || held.Type != one.Feature.Type);
+             (one.From != null ? one.Feature.VarVersion <= held.VarVersion
+               : one.Feature.VarVersion == held.VarVersion && held.Type != one.Feature.Type);
     }
 
     private static bool IsOlder(Incoming one, ICollection<FeatureStateBaseHolder> leaving, Replaces replaces)

@@ -155,6 +155,19 @@ namespace FeatureHubTest
       Assert.That(_server.Writes, Is.Zero);
     }
 
+    // own-store-is-a-store
+    [TestCase("my-cache-store", null), TestCase("my-cache", "ling:2")]
+    public async Task OnlyWhatIsNotFromAStoreIsWritten(string source, string expected)
+    {
+      var store = new Store(_server, false);
+      await Attach(store);
+      _repository.UpdateFeatures(Features("ling:2"), source);
+      if (expected != null) await Holds(expected);
+      await Task.Delay(50);
+      Assert.That(Stored, Is.EqualTo(expected));
+      await store.Close();
+    }
+
     [Test]
     public async Task ReadOnlyNeverWrites([Values] bool isCache, [Values(null, "ling:1")] string stored)
     {

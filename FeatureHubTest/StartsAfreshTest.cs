@@ -934,7 +934,7 @@ namespace FeatureHubTest
 
       public Task Attach(FeatureStoreTarget target)
       {
-        target.Repository.UpdateFeatures(new[] {new FeatureState("id-pastry", "pastry", false, 0, FeatureValueType.STRING, "stored")}, "fwend");
+        target.Repository.UpdateFeatures(new[] {new FeatureState("id-pastry", "pastry", false, 0, FeatureValueType.STRING, "stored")}, "fwend-store");
         return Task.CompletedTask;
       }
 
@@ -988,6 +988,33 @@ namespace FeatureHubTest
       Assert.That(Server.Requests.Length, Is.EqualTo(2));
       await Build();
       Assert.That(Server.Requests.Length, Is.EqualTo(2));
+    }
+
+    // own-store-is-a-store
+    [TestCase("my-cache-store", 2), TestCase("my-cache", 1)]
+    public async Task ASourceIsAStoreIfItsNameSaysSo(string source, int expected)
+    {
+      var config = Connect(ConnectionMode.PassivePolling, ServerKey);
+      var told = 0;
+      config.EdgeService = new Applying(header =>
+      {
+        told++;
+        ((FeatureHubRepository) config.Repository).UpdateFeatures(new[] {new FeatureState("id-pastry", "pastry", false, 0, FeatureValueType.STRING, "stored")}, source);
+        return Task.FromException(new InvalidOperationException("no char-siu"));
+      });
+      var context = config.NewContext().UserKey("ling").Attr("plan", "free");
+      for (var i = 0; i < 2; i++)
+      {
+        try
+        {
+          await context.Build();
+        }
+        catch (InvalidOperationException)
+        {
+        }
+      }
+
+      Assert.That(told, Is.EqualTo(expected));
     }
 
     // connection_events.no_locks: nothing is left waiting for a listener to finish, lock or no lock

@@ -661,8 +661,11 @@ namespace FeatureHubSDK
     public async Task Init()
     {
       await AttachStores().ConfigureAwait(false);
+      InitialisedAgain();
       await Poll().ConfigureAwait(false);
     }
+
+    internal bool InitialisedAgain() => (EdgeService as PollingEdgeService)?.InitialisedAgain() == true;
 
     internal Task Poll() => Fetch(EdgeService);
 

@@ -154,6 +154,50 @@ namespace FeatureHubTest
       }
     }
 
+    // out_of_date_store.key_in_use: the store's set is from before the rename, whatever version its copy has
+    [Test]
+    public void AStoresOlderCopyDoesNotLoseTheNewKey([Values(1, 2)] int older, [Values(1, 5)] int version, [Values] bool storedFirst)
+    {
+      Hold(State("1", 2, "new"));
+      var stored = new[] {State("1", older, "old"), State("2", version, "new", "char-siu")};
+      FromStore(true, storedFirst ? stored : stored.Reverse().ToArray());
+      Assert.That(Held(), Is.EqualTo("new:tofu"));
+      Assert.That(_told, Is.Empty);
+    }
+
+    // out_of_date_store.key_held_twice: 1 and 2 were renamed with no new version, and 1 has changed since
+    [Test]
+    public void AnOutOfDateCopyIsSetAsideBeforeOneIsChosenForAKey([Values] bool changedFirst, [Values(1, 2)] int older)
+    {
+      Hold(State("1", older, "new", "one"), State("2", older, "other", "two"));
+      var stored = new[] {State("1", 3, "new", "newer"), State("2", 1, "new", "two")};
+      FromStore(true, changedFirst ? stored : stored.Reverse().ToArray());
+      Assert.That(Held(), Is.EqualTo("new:newer other:two"));
+      Assert.That(_told, Is.EquivalentTo(new[] {"new=newer", "changed new"}));
+    }
+
+    // renamed-feature-store, every set of old copies, with keys held twice
+    [Test]
+    public void NoSetOfOldCopiesChangesAnything([Values] bool fullSet)
+    {
+      var keys = new[] {"old", "new", "other", "fwend"};
+      var orders = new[] {new[] {0, 1, 2}, new[] {0, 2, 1}, new[] {1, 0, 2}, new[] {1, 2, 0}, new[] {2, 0, 1}, new[] {2, 1, 0}};
+      for (var layout = 0; layout < 64; layout++)
+      for (var older = 0; older < 8; older++)
+      foreach (var order in orders)
+      {
+        var at = new[] {layout % 4, layout / 4 % 4, layout / 16};
+        // a copy with the key held is the one held
+        if (Enumerable.Range(0, 3).Any(i => at[i] == i && (older >> i & 1) == 1)) continue;
+        Setup();
+        Hold(Enumerable.Range(0, 3).Select(i => State(i.ToString(), 2, keys[i], "id" + i)).ToArray());
+        FromStore(fullSet, order.Select(i => State(i.ToString(), (older >> i & 1) == 1 ? 1 : 2, keys[at[i]], "id" + i)).ToArray());
+        Assert.That(Held(), Is.EqualTo("old:id0 new:id1 other:id2"), $"{string.Join(",", at)} older {older}, {string.Join(",", order)}");
+        Assert.That(_repository.Exists("fwend"), Is.False);
+        Assert.That(_told, Is.Empty);
+      }
+    }
+
     [Test]
     public void AReadOnlyStoreRenamesAtTheSameVersion()
     {
