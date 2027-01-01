@@ -17,7 +17,8 @@ namespace FeatureHubSDK
   public interface IFeatureStore
   {
     /// <summary>
-    /// Loads the features held, if any, into target.Repository with UpdateFeatures and a source of its own, and
+    /// Loads the features held, if any, into target.Repository with UpdateFeatures and a source of its own,
+    /// whose name must end in "-store" ("my-cache-store", say), as its features are taken for FeatureHub's if not. It also
     /// follows AddFeatureUpdateListener to keep its copy up to date, ignoring updates from its own source. Completes
     /// once the features are loaded.
     /// </summary>

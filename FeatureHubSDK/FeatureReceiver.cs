@@ -40,6 +40,8 @@ namespace FeatureHubSDK
       _from = new FeatureHubRepository.Sender(header == null ? null : _own?.ContextFor(header), unwanted, replacement);
     }
 
+    internal FeatureHubRepository.ContextOf Context => _from.Context;
+
     /// <summary>
     /// Replaces all the features held with these.
     /// </summary>

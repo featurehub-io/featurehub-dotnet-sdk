@@ -41,7 +41,9 @@ namespace FeatureHubSDK
     private Task _contextRequest = Task.CompletedTask;
     private bool _contextFetched;
     private bool _contextAsked; // a request for the context has finished, whether or not it worked
+    private bool _hasSucceeded; // for any context
     private string _header;
+    private FeatureHubRepository.ContextOf _for; // what _header was asked for. A later one can have the same header
     private string _etag;
     private string _etagRequest;
     private bool _closed;
@@ -65,6 +67,7 @@ namespace FeatureHubSDK
 
     private protected ConnectionOptions Options { get; }
     private protected abstract bool SendsContext { get; }
+    internal IFeatureRepositoryContext Repository => _repository;
     internal OneUser User { get; set; } = new OneUser();
     internal FeatureHubRepository.Replacement Replacement { get; } = new FeatureHubRepository.Replacement();
 
@@ -176,7 +179,12 @@ namespace FeatureHubSDK
         if (_start == null)
         {
           // a flag can be read before we are told of the context, and so can one with a connection that we replaced
-          if (SendsContext && _header == null) _header = (_repository as FeatureHubRepository)?.HeaderToAskFor;
+          if (SendsContext && _header == null)
+          {
+            _for = (_repository as FeatureHubRepository)?.ContextToAskFor;
+            _header = _for?.Header;
+          }
+
           _firstRequest = Task.Run(() => Request(true));
           _start = Start(_firstRequest);
           return _start;
@@ -191,6 +199,23 @@ namespace FeatureHubSDK
         }
 
         return _refresh.IsCompleted ? _refresh = Task.Run(() => Request(false)) : _refresh;
+      }
+    }
+
+    /// <summary>
+    /// The application initialises again. With an interval of 0 the next Poll asks once more if no request has succeeded, as
+    /// nothing else would. With a server-evaluated key it is for the user's current context.
+    /// </summary>
+    /// <returns>whether it will</returns>
+    internal bool InitialisedAgain()
+    {
+      lock (_lock)
+      {
+        if (_closed || Finished || _configuredInterval > TimeSpan.Zero) return false;
+        if (_start == null || !_firstRequest.IsCompleted || !_contextRequest.IsCompleted || _hasSucceeded) return false;
+        _start = null;
+        _contextAsked = false;
+        return true;
       }
     }
 
@@ -239,7 +264,11 @@ namespace FeatureHubSDK
     /// Fetches the features for a new context. Once closed this makes one request, and no more. If another context
     /// replaces it meanwhile, waits for that one's request, as this one's features are not kept.
     /// </summary>
-    public Task ContextChange(string header)
+    public Task ContextChange(string header) => ContextChange(header, true);
+
+    /// <param name="isNew">false if the repository knows of it already. It can then have been told of a newer one since, which
+    /// is fetched instead</param>
+    internal Task ContextChange(string header, bool isNew)
     {
       if (SendsContext)
       {
@@ -252,10 +281,11 @@ namespace FeatureHubSDK
           return Task.FromException(e);
         }
 
-        (_repository as FeatureHubRepository)?.ContextChanging(header);
+        if (isNew) (_repository as FeatureHubRepository)?.ContextChanging(header);
       }
 
-      var change = Change(header);
+      var change = Change(header, out var unwanted);
+      unwanted?.Cancel(); // not with the lock
       return change.IsCompleted ? change : UntilNewest(change);
     }
 
@@ -269,25 +299,34 @@ namespace FeatureHubSDK
       }
     }
 
-    private Task Change(string header)
+    /// <param name="unwanted">what is being fetched, if it no longer is, to be cancelled without the lock</param>
+    private Task Change(string header, out CancellationTokenSource unwanted)
     {
+      unwanted = null;
       header = header ?? "";
+      bool answered;
 
       lock (_lock)
       {
         if (Finished || _closedForGood) return Task.CompletedTask;
 
-        if (!_contextRequest.IsCompleted && header == (_header ?? "")) return _contextRequest;
+        // a listener told that the context changes can have changed it again by now, which is then what is wanted
+        var wanted = SendsContext ? (_repository as FeatureHubRepository)?.ContextToAskFor : null;
+        if (wanted != null) header = wanted.Header;
+
+        var isOther = header != (_header ?? "") || _start != null && wanted != _for;
+        if (!_contextRequest.IsCompleted && !isOther) return _contextRequest;
 
         // the application asking again for a context whose request failed is a reason to try again
-        if (SendsContext && (header != (_header ?? "") ||
+        if (SendsContext && (isOther ||
                              _start != null && _firstRequest.IsCompleted && !_contextFetched))
         {
           _header = header;
+          _for = wanted;
           _contextFetched = _contextAsked = false;
           // even if this context comes back, its features have to be sent again
           _etag = _etagRequest = null;
-          _context.Cancel(); // what is being fetched is no longer wanted
+          unwanted = _context;
           _context = new CancellationTokenSource();
           var request = _contextRequest = Task.Run(() => Request(true, true));
 
@@ -299,9 +338,13 @@ namespace FeatureHubSDK
 
           return request;
         }
+
+        answered = SendsContext && _contextFetched;
       }
 
-      return Poll();
+      // once this context's features are here, this is as if a flag was read, which waits for no refresh
+      var poll = Poll();
+      return answered ? Task.CompletedTask : poll;
     }
 
     /// <summary>
@@ -352,6 +395,7 @@ namespace FeatureHubSDK
 
         lock (_lock)
         {
+          _hasSucceeded |= succeeded;
           _lastFinished = _clock.Elapsed;
           // after a failure, wait as long again before trying
           if (context == _context.Token)
@@ -371,7 +415,7 @@ namespace FeatureHubSDK
       // be can also replace this, which is then not stale.
       await TellListeners().ConfigureAwait(false);
       if (stale == null) return;
-      using (OrderedDispatcher.Later()) stale();
+      using ((_repository as FeatureHubRepository)?.Later()) stale();
       await TellListeners().ConfigureAwait(false);
     }
 
@@ -397,7 +441,22 @@ namespace FeatureHubSDK
           }
         }
 
-        using (var response = await _http.SendAsync(request, cancel).ConfigureAwait(false))
+        string answer = null;
+        using (var response = await SdkHttp.Send(async client =>
+               {
+                 var received = await _http.SendAsync(request, client).ConfigureAwait(false);
+                 try
+                 {
+                   var code = (int) received.StatusCode;
+                   if (code == 200 || IsStale(code)) answer = await received.Content.ReadAsStringAsync().ConfigureAwait(false);
+                   return received;
+                 }
+                 catch (Exception)
+                 {
+                   received.Dispose();
+                   throw;
+                 }
+               }, cancel, unwanted => unwanted.Dispose()).ConfigureAwait(false))
         {
           var status = (int) response.StatusCode;
           if (status == 304)
@@ -406,7 +465,7 @@ namespace FeatureHubSDK
           }
           else if (status == 200 || IsStale(status))
           {
-            var body = Decode(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
+            var body = Decode(answer);
             cancel.ThrowIfCancellationRequested();
             Apply(response, body, url, context, receiver);
             if (IsStale(status))
@@ -421,7 +480,7 @@ namespace FeatureHubSDK
           {
             // for an earlier context it means nothing: the new one's request finds out for itself
             bool failed;
-            using (OrderedDispatcher.Later())
+            using ((_repository as FeatureHubRepository)?.Later())
             {
               failed = receiver.Fail(() =>
               {
@@ -448,14 +507,14 @@ namespace FeatureHubSDK
     {
       lock (_lock)
       {
-        if (context.IsCancellationRequested) return; // it has changed
+        if (context.IsCancellationRequested || context != _context.Token) return; // it has changed
 
         _etag = response.Headers.TryGetValues("ETag", out var etags) ? etags.First() : body.Etag;
         _etagRequest = url;
         _interval = body.Interval ?? _configuredInterval;
       }
 
-      using (OrderedDispatcher.Later()) receiver.UpdateFeatures(body.Features);
+      using ((_repository as FeatureHubRepository)?.Later()) receiver.UpdateFeatures(body.Features);
     }
 
     public void Close()

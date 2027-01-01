@@ -272,7 +272,7 @@ namespace FeatureHubSDK
 
         if (_currentEdgeService != null && _currentEdgeService.IsRequiresReplacementOnHeaderChange)
         {
-          _currentEdgeService.Close();
+          _currentEdgeService.CloseSafely();
           _currentEdgeService = null;
           _replaces = !SharesConnection;
         }
@@ -339,7 +339,7 @@ namespace FeatureHubSDK
       {
         var edgeService = Connection();
         if (attributes != null) (edgeService as PollingEdgeService)?.SetContext(attributes);
-        await (_config is EdgeFeatureHubConfig config ? config.ChangeContext(edgeService, header)
+        await (_config is EdgeFeatureHubConfig config ? config.ChangeContext(edgeService, header, _repository)
           : edgeService.ContextChange(header)).ConfigureAwait(false);
         if (!SharesConnection || Connection() == edgeService) return;
 

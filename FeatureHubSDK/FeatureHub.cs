@@ -228,6 +228,11 @@ namespace FeatureHubSDK
     private readonly object _lock = new object();
     private readonly OrderedDispatcher _events = new OrderedDispatcher();
     private readonly OrderedDispatcher _updates = new OrderedDispatcher();
+    // the SDK's own listeners are told on their own, as one of the application's can block the others
+    private readonly OrderedDispatcher _providerEvents = new OrderedDispatcher();
+    private readonly OrderedDispatcher _storeUpdates = new OrderedDispatcher();
+    private readonly List<ProviderListener> _providers = new List<ProviderListener>();
+    private readonly List<Action<FeatureUpdate>> _stores = new List<Action<FeatureUpdate>>();
     private readonly List<Action<ConnectionEvent>> _connectionListeners = new List<Action<ConnectionEvent>>();
     private readonly List<Action<FeatureUpdate>> _updateListeners = new List<Action<FeatureUpdate>>();
     private readonly ApplyFeature _applyFeature;
@@ -251,6 +256,7 @@ namespace FeatureHubSDK
     private bool _contextDecided;
     private ContextOf _featuresContext; // whose features are held
     private long _featureHubUpdates;
+    private long _featureHubSets;
     private bool _featureHubHasSentAll;
     private bool _featureHubHasAnswered; // with a full set, for any context
     private bool _onlySourceHasLoaded;
@@ -334,6 +340,17 @@ namespace FeatureHubSDK
       }
     }
 
+    /// <summary>
+    /// How many full sets FeatureHub, or a connection of the application's own, has sent. Not those of stores.
+    /// </summary>
+    internal long FeatureHubSets
+    {
+      get
+      {
+        lock (_lock) return _featureHubSets;
+      }
+    }
+
     #region listeners
 
     /// <summary>
@@ -375,7 +392,7 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// Follows every update, as AddFeatureUpdateListener does.
+    /// Follows every update, as AddFeatureUpdateListener does, whatever the application's listeners do.
     /// </summary>
     /// <param name="before">how many updates from FeatureHub there were before those the listener is told of</param>
     internal IDisposable Follow(Action<FeatureUpdate> listener, out long before)
@@ -383,8 +400,42 @@ namespace FeatureHubSDK
       lock (_lock)
       {
         before = _featureHubUpdates;
-        return AddFeatureUpdateListener(listener);
+        _stores.Add(listener);
       }
+
+      return new Subscription(() =>
+      {
+        lock (_lock) _stores.Remove(listener);
+      });
+    }
+
+    /// <summary>
+    /// An OpenFeature provider's. What it does must wait for nothing.
+    /// </summary>
+    internal sealed class ProviderListener
+    {
+      public Action<ConnectionEvent, int> Stopped; // with the connection it is about, for IsConnection
+      public Action Ready;
+      public Action<IReadOnlyCollection<string>> FeaturesChanged;
+    }
+
+    /// <summary>
+    /// Tells a provider what the application's listeners are told, even while one of those is blocked.
+    /// </summary>
+    internal IDisposable Follow(ProviderListener provider)
+    {
+      lock (_lock)
+      {
+        _providers.Add(provider);
+        if (_connectionFailed) Tell(provider, ConnectionEvent.ConnectionFailed);
+        if (_environmentStale) Tell(provider, ConnectionEvent.EnvironmentStale);
+      }
+
+      _providerEvents.DrainHere();
+      return new Subscription(() =>
+      {
+        lock (_lock) _providers.Remove(provider);
+      });
     }
 
     /// <summary>
@@ -420,18 +471,25 @@ namespace FeatureHubSDK
 
       _readyness = readyness;
       var change = _readynessChange = _changes;
+      if (readyness == Readyness.Ready)
+      {
+        foreach (var provider in _providers.ToArray())
+        {
+          _providerEvents.Enqueue(() =>
+          {
+            if (IsStillSo(readyness, change)) provider.Ready();
+          });
+        }
+      }
+
       _events.Enqueue(() =>
       {
         try
         {
           foreach (var listener in ReadynessHandler?.GetInvocationList() ?? new Delegate[0])
           {
-            lock (_lock)
-            {
-              // Not what is no longer true, which the last listener can have seen to: what is true now is queued after
-              // it. One change can go through two, and both are told.
-              if (_readyness != readyness && _readynessChange != change) return;
-            }
+            // which the last listener can have seen to
+            if (!IsStillSo(readyness, change)) return;
 
             ((EventHandler<Readyness>) listener)(this, readyness);
           }
@@ -441,6 +499,12 @@ namespace FeatureHubSDK
           Log.Exception(this, $"Failed to indicate readyness change to {readyness}", e);
         }
       });
+    }
+
+    // What no longer is so is not told: what is so now is queued after it. One change can go through two, and both are told.
+    private bool IsStillSo(Readyness readyness, int change)
+    {
+      lock (_lock) return _readyness == readyness || _readynessChange == change;
     }
 
     private void TriggerNewUpdate()
@@ -457,7 +521,17 @@ namespace FeatureHubSDK
 
     private void Broadcast(ConnectionEvent connectionEvent)
     {
+      foreach (var provider in _providers.ToArray()) Tell(provider, connectionEvent);
       foreach (var listener in _connectionListeners.ToArray()) Tell(listener, connectionEvent);
+    }
+
+    private void Tell(ProviderListener provider, ConnectionEvent connectionEvent)
+    {
+      var connection = _connection;
+      _providerEvents.Enqueue(() =>
+      {
+        if (IsConnection(connection)) provider.Stopped(connectionEvent, connection);
+      });
     }
 
     // unless another connection has replaced the one it is about by then
@@ -509,6 +583,11 @@ namespace FeatureHubSDK
       {
         _updates.Enqueue(() => listener(update));
       }
+
+      foreach (var store in _stores.ToArray())
+      {
+        _storeUpdates.Enqueue(() => store(update));
+      }
     }
 
     /// <summary>
@@ -521,7 +600,8 @@ namespace FeatureHubSDK
 
       // before the listeners are told, as one can wait for another thread that waits for this
       changed.TrySetResult(true);
-      _events.Drain();
+      _storeUpdates.DrainInBackground();
+      TellListeners();
       _updates.DrainInBackground();
     }
 
@@ -543,6 +623,8 @@ namespace FeatureHubSDK
     /// <summary>
     /// Replaces all the features held with these.
     /// </summary>
+    /// <param name="source">FeatureSources.Edge for a connection. A name that ends in "-store" is a feature store's, whose
+    /// features are not taken for FeatureHub's answer</param>
     public void UpdateFeatures(IEnumerable<FeatureState> features, string source) =>
       UpdateFeatures(features, source, null);
 
@@ -553,7 +635,7 @@ namespace FeatureHubSDK
       Replace(features, source, () => IsCurrent(from),
         IsFeatureHub(source) ? Replaces.OtherFeatures : Replaces.OlderVersions);
 
-    private static bool IsFeatureHub(string source) => (source ?? FeatureSources.Edge) == FeatureSources.Edge;
+    private static bool IsFeatureHub(string source) => !FeatureSources.IsStore(source);
 
     /// <summary>
     /// Replaces all the features held with these, whatever their versions, as nothing else is a source of them.
@@ -608,10 +690,16 @@ namespace FeatureHubSDK
         var changes = new Changes();
         // whatever the versions, the first set for a new context replaces all of the last one's
         var isNewContext = HoldsLastContexts;
+        var applies = isNewContext ? Replaces.Everything : replaces;
+        var isStoresCopy = IsStoresCopy(applies, source);
+        // an old copy of a feature says nothing if there is a newer one with it
+        var current = isStoresCopy ? NewestOfEach(states) : states;
+        // before one is chosen for each key, as another feature can have the key that one of these gave up
+        var outOfDate = isStoresCopy ? RenamedSince(current) : new HashSet<FeatureState>();
         // Several environments can have the same key: the highest version is used, then the last. A store is for one,
         // and adds to the end, so its last is the one made again.
         var byKey = new Dictionary<string, FeatureState>();
-        foreach (var feature in states)
+        foreach (var feature in current.Where(f => !outOfDate.Contains(f)))
         {
           if (replaces != Replaces.OtherFeatures || !byKey.TryGetValue(feature.Key, out var other) ||
               feature.VarVersion >= other.VarVersion)
@@ -620,7 +708,7 @@ namespace FeatureHubSDK
           }
         }
 
-        var ignored = Apply(byKey.Values, changes, isNewContext ? Replaces.Everything : replaces, source);
+        var ignored = Apply(byKey.Values.Concat(outOfDate), changes, applies, source);
 
         foreach (var held in _features)
         {
@@ -653,6 +741,7 @@ namespace FeatureHubSDK
 
         _startsAfresh = false;
         _said.Sets++;
+        if (IsFeatureHub(source)) _featureHubSets++;
 
         Tell(changes, first);
         Publish(FeatureUpdateKind.FeaturesReceived, states, source);
@@ -836,23 +925,38 @@ namespace FeatureHubSDK
       changed.TrySetResult(true);
     }
 
-    internal void TellListeners() => _events.Drain();
+    internal void TellListeners()
+    {
+      _providerEvents.DrainHere();
+      _events.Drain();
+    }
 
     /// <summary>
-    /// Tells listeners, and waits for them, but only for so long: one can wait for another thread, which can wait for what
-    /// comes after this. Call it with no lock.
+    /// Has what this thread does tell listeners nothing until the result is disposed of. Call TellListeners after that.
     /// </summary>
-    internal Task TellListenersInTime() => Task.WhenAny(Task.Run(TellListeners), Task.Delay(ForListeners));
+    internal IDisposable Later() => _events.Later();
 
-    private static readonly TimeSpan ForListeners = TimeSpan.FromMilliseconds(100);
+    internal Task TellListenersInTime()
+    {
+      _providerEvents.DrainHere();
+      return _events.DrainInTime();
+    }
 
     /// <summary>
     /// Tells nobody anything until this is released, on any thread, as a connection is being made with a lock. Call
     /// TellListeners after that.
     /// </summary>
-    internal void HoldEvents() => _events.Hold();
+    internal void HoldEvents()
+    {
+      _events.Hold();
+      _providerEvents.Hold();
+    }
 
-    internal void ReleaseEvents() => _events.Release();
+    internal void ReleaseEvents()
+    {
+      _events.Release();
+      _providerEvents.Release();
+    }
 
     /// <summary>
     /// Does this once the listeners have been told of everything so far.
@@ -890,6 +994,11 @@ namespace FeatureHubSDK
         _replacement = replacement;
       }
     }
+
+    /// <summary>
+    /// What a connection is to ask for now. The same header can be another context: see ContextOf. It takes no lock.
+    /// </summary>
+    internal ContextOf ContextToAskFor => ContextFor(HeaderToAskFor);
 
     /// <summary>
     /// What a request that is about to be made with this header is for. It takes no lock.
@@ -937,21 +1046,60 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// Adds or replaces features, each with a different key. A feature is its id: one held under another key has been
-    /// renamed, and moves.
+    /// FeatureHub renames a feature, or changes its type, without a new version. A store can still have it as it was.
     /// </summary>
-    /// <returns>the ids of those that are older than what is held, so are not used</returns>
-    private HashSet<string> Apply(IEnumerable<FeatureState> features, Changes changes, Replaces replaces, string source)
-    {
-      // FeatureHub renames a feature, or changes its type, without a new version. A store can still have it as it was.
-      var isStoresCopy = _featureHubHasSentAll && replaces == Replaces.OlderVersions && !IsFeatureHub(source);
-      var kept = new HashSet<FeatureStateBaseHolder>();
+    private bool IsStoresCopy(Replaces replaces, string source) =>
+      _featureHubHasSentAll && replaces == Replaces.OlderVersions && !IsFeatureHub(source);
 
+    private Dictionary<string, FeatureStateBaseHolder> HeldById()
+    {
       var held = new Dictionary<string, FeatureStateBaseHolder>();
       foreach (var holder in _features.Values)
       {
         if (!string.IsNullOrEmpty(holder.State?.Id)) held[holder.State.Id] = holder;
       }
+
+      return held;
+    }
+
+    /// <summary>
+    /// Without any that the same feature is newer than, in the order they came.
+    /// </summary>
+    private static List<FeatureState> NewestOfEach(IReadOnlyCollection<FeatureState> features)
+    {
+      var newest = new Dictionary<string, long>();
+      foreach (var feature in features.Where(f => !string.IsNullOrEmpty(f.Id)))
+      {
+        if (!newest.TryGetValue(feature.Id, out var version) || feature.VarVersion > version) newest[feature.Id] = feature.VarVersion;
+      }
+
+      return features.Where(f => string.IsNullOrEmpty(f.Id) || f.VarVersion == newest[f.Id]).ToList();
+    }
+
+    /// <summary>
+    /// Those that are held under another key, and are no newer. And any with the key that one of those is held under, as it
+    /// is still in use: they are ignored too, though they count as in the set.
+    /// </summary>
+    private HashSet<FeatureState> RenamedSince(IReadOnlyCollection<FeatureState> features)
+    {
+      var held = HeldById();
+      var renamed = new HashSet<FeatureState>(features.Where(f => !string.IsNullOrEmpty(f.Id) &&
+        held.TryGetValue(f.Id, out var holder) && f.VarVersion <= holder.State.VarVersion &&
+        !(_features.TryGetValue(f.Key, out var sameKey) && sameKey.State?.Id == f.Id)));
+      var inUse = new HashSet<string>(renamed.Select(f => held[f.Id].State.Key));
+      renamed.UnionWith(features.Where(f => inUse.Contains(f.Key) && _features[f.Key].State.Id != f.Id));
+      return renamed;
+    }
+
+    /// <summary>
+    /// Adds or replaces features, each with a different key, but for a store's that are out of date. A feature is its id: one held under another key has been
+    /// renamed, and moves.
+    /// </summary>
+    /// <returns>the ids of those that are older than what is held, so are not used</returns>
+    private HashSet<string> Apply(IEnumerable<FeatureState> features, Changes changes, Replaces replaces, string source)
+    {
+      var kept = new HashSet<FeatureStateBaseHolder>();
+      var held = HeldById();
 
       var incoming = features.Select(feature =>
       {
@@ -961,7 +1109,7 @@ namespace FeatureHubSDK
         return new Incoming {Feature = feature, Holder = holder, From = from};
       }).ToList();
 
-      if (isStoresCopy)
+      if (IsStoresCopy(replaces, source))
       {
         kept.UnionWith(incoming.Where(IsOutOfDate).Select(i => i.From ?? i.Holder));
       }
@@ -996,13 +1144,14 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// Is this the version held, with another key or type?
+    /// Is this one held under another key, and no newer? Or the version held, with another type?
     /// </summary>
     private static bool IsOutOfDate(Incoming one)
     {
       var held = (one.From ?? one.Holder).State;
       return held != null && !string.IsNullOrEmpty(held.Id) && held.Id == one.Feature.Id &&
-             held.VarVersion == one.Feature.VarVersion && (one.From != null || held.Type != one.Feature.Type);
+             (one.From != null ? one.Feature.VarVersion <= held.VarVersion
+               : one.Feature.VarVersion == held.VarVersion && held.Type != one.Feature.Type);
     }
 
     private static bool IsOlder(Incoming one, ICollection<FeatureStateBaseHolder> leaving, Replaces replaces)
@@ -1069,6 +1218,7 @@ namespace FeatureHubSDK
 
       if (!first && changes.Keys.Count > 0)
       {
+        foreach (var provider in _providers.ToArray()) _providerEvents.Enqueue(() => provider.FeaturesChanged(changes.Keys));
         _events.Enqueue(() => FeaturesChangedHandler?.Invoke(this, changes.Keys));
       }
     }
@@ -1251,11 +1401,16 @@ namespace FeatureHubSDK
     /// <summary>
     /// The context features are wanted for, or null if there has not been one.
     /// </summary>
-    internal string HeaderWanted
+    internal string HeaderWanted => LastContext?.Header;
+
+    /// <summary>
+    /// The context itself, which another with the same header is not: see ContextOf.
+    /// </summary>
+    internal ContextOf LastContext
     {
       get
       {
-        lock (_lock) return ContextWanted?.Header;
+        lock (_lock) return ContextWanted;
       }
     }
 
@@ -1286,7 +1441,8 @@ namespace FeatureHubSDK
         state = _hasFeatures && ContextWanted?.Header == header && _featuresContext?.Header == header &&
                 (_readyness == Readyness.Ready || StoppedForGood || _startsAfresh && (ContextWanted == _contextHeldFor || !HoldsLastContexts))
           ? ContextState.Held
-          : StoppedForGood ? ContextState.Unavailable
+          // or a listener, say, has changed it to another since
+          : StoppedForGood || ContextWanted != null && ContextWanted.Header != header ? ContextState.Unavailable
           : ContextState.Waiting;
         if (state == ContextState.Held && _features.TryGetValue(key, out var holder)) feature = holder.State;
         return state != ContextState.Waiting;

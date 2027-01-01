@@ -100,6 +100,7 @@ namespace FeatureHubSDK
 
     // the rest is only used by the operations, which run one at a time
     private long _handled;
+    private readonly Dictionary<string, long> _again = new Dictionary<string, long>(); // whose stored copies are replaced at this same version
     private long _whileConnecting; // how many updates had arrived by the time it had connected
     private bool _skipped;
     private bool _hasRead;
@@ -411,7 +412,7 @@ namespace FeatureHubSDK
     private void OnUpdate(FeatureUpdate update)
     {
       // what another store supplied is not FeatureHub's
-      if (_closed || update.Source != FeatureSources.Edge) return;
+      if (_closed || FeatureSources.IsStore(update.Source)) return;
 
       Run("write the features", () =>
       {
@@ -446,12 +447,16 @@ namespace FeatureHubSDK
         case FeatureUpdateKind.FeatureReceived:
           // These are written one after the other, though they arrived before any could be, so the server has just been given
           // the copy that this one replaces
-          var again = _handled <= _whileConnecting && _knownFeatures != null &&
-                      _sent.TryGetValue(update.Features[0].Id, out var earlier) && earlier.VarVersion == update.Features[0].VarVersion;
+          if (_handled <= _whileConnecting && _knownFeatures != null &&
+              _sent.TryGetValue(update.Features[0].Id, out var earlier) && earlier.VarVersion == update.Features[0].VarVersion)
+          {
+            _again[update.Features[0].Id] = update.Features[0].VarVersion;
+          }
+
           RememberSent(update.Features);
           if (_knownFeatures != null) _knownFeatures = AsSent(Merge(update.Features, _knownFeatures));
           ToWrite(update.Features);
-          await Save(update.Features, f => false, again).ConfigureAwait(false);
+          await Save(update.Features, f => false).ConfigureAwait(false);
           break;
         default:
           var deleted = update.Features[0];
@@ -465,8 +470,7 @@ namespace FeatureHubSDK
       }
     }
 
-    /// <param name="again">the one incoming also replaces a stored copy with the same version</param>
-    private async Task Save(IReadOnlyList<FeatureState> incoming, Func<FeatureState, bool> isRemoved, bool again = false)
+    private async Task Save(IReadOnlyList<FeatureState> incoming, Func<FeatureState, bool> isRemoved)
     {
       if (_owed) incoming = Merge(incoming, _unwritten.Values);
 
@@ -483,11 +487,14 @@ namespace FeatureHubSDK
           }
 
           IReadOnlyList<FeatureState> features;
+          var again = false;
           if (stored.Features != null)
           {
             ToRemove(stored.Features.Where(isRemoved));
             features = Merge(incoming, WithoutUnremoved(stored.Features));
-            if (again) features = AsSent(features);
+            bool IsOwed(FeatureState f) => _again.TryGetValue(f.Id, out var version) && version == f.VarVersion;
+            again = features.Any(IsOwed);
+            if (again) features = features.Select(f => IsOwed(f) ? AsSent(new[] {f})[0] : f).ToList();
             // If this then fails, and the server loses them, they are written again with the next update: what FeatureHub sent
             // can be older. Not while the first write is owed, which is for what the first read found.
             if (!_owed && _knownFeatures != null && (_lastFeatures == null || _onlySeen))
@@ -518,6 +525,7 @@ namespace FeatureHubSDK
           if (result == WriteResult.Written)
           {
             _hasSeenFeatures = true;
+            _again.Clear();
             RememberWritten(features, sha);
             _owed &= MoreIsWaiting;
             return;

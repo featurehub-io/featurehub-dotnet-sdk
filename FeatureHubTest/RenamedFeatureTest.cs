@@ -30,7 +30,7 @@ namespace FeatureHubTest
     private static FeatureState State(string id, long version, string key, string value = "tofu", string strategies = null) =>
       SpecVectorsTest.State(id, version, key, value, strategies: strategies);
 
-    private string Held() => string.Join(" ", new[] {"old", "new", "other"}.Where(_repository.Exists)
+    private string Held() => string.Join(" ", new[] {"old", "new", "other", "third"}.Where(_repository.Exists)
       .Select(k => $"{k}:{_repository[k].StringValue}"));
 
     private void Hold(params FeatureState[] features)
@@ -128,6 +128,125 @@ namespace FeatureHubTest
       FromStore(true, madeAgainFirst ? stored.Reverse().ToArray() : stored);
       Assert.That(_repository["new"].Value.ToString(), Is.EqualTo(expected));
       Assert.That(_told.Count, Is.EqualTo(madeAgainFirst ? 0 : 2));
+    }
+
+    // found by C++: whatever keys FeatureHub has moved them between, an old copy changes nothing
+    [Test]
+    public void NoOldCopyOfAStoresUndoesAnyRename([Values] bool fullSet)
+    {
+      var keys = new[] {"old", "new", "other"};
+      var layouts = (from a in keys from b in keys from c in keys where a != b && b != c && a != c select new[] {a, b, c}).ToList();
+      foreach (var size in new[] {2, 3})
+      foreach (var now in layouts)
+      foreach (var before in layouts)
+      foreach (var reversed in new[] {false, true})
+      for (var older = 0; older < 1 << size; older++) // which of them also have an older version
+      {
+        Setup();
+        FeatureState[] Set(string[] layout, int old) => Enumerable.Range(0, size)
+          .Select(i => State((i + 1).ToString(), (old >> i & 1) == 1 ? 1 : 2, layout[i], "id" + i)).ToArray();
+        Hold(Set(now, 0));
+        var expected = Held();
+        var stored = Set(before, older);
+        FromStore(fullSet, reversed ? stored.Reverse().ToArray() : stored);
+        Assert.That(Held(), Is.EqualTo(expected), $"{string.Join(",", now)} was {string.Join(",", before)}, {size}");
+        Assert.That(_told, Is.Empty);
+      }
+    }
+
+    // out_of_date_store.key_in_use: the store's set is from before the rename, whatever version its copy has
+    [Test]
+    public void AStoresOlderCopyDoesNotLoseTheNewKey([Values(1, 2)] int older, [Values(1, 5)] int version, [Values] bool storedFirst)
+    {
+      Hold(State("1", 2, "new"));
+      var stored = new[] {State("1", older, "old"), State("2", version, "new", "char-siu")};
+      FromStore(true, storedFirst ? stored : stored.Reverse().ToArray());
+      Assert.That(Held(), Is.EqualTo("new:tofu"));
+      Assert.That(_told, Is.Empty);
+    }
+
+    // out_of_date_store.key_held_twice: 1 and 2 were renamed with no new version, and 1 has changed since
+    [Test]
+    public void AnOutOfDateCopyIsSetAsideBeforeOneIsChosenForAKey([Values] bool changedFirst, [Values(1, 2)] int older)
+    {
+      Hold(State("1", older, "new", "one"), State("2", older, "other", "two"));
+      var stored = new[] {State("1", 3, "new", "newer"), State("2", 1, "new", "two")};
+      FromStore(true, changedFirst ? stored : stored.Reverse().ToArray());
+      Assert.That(Held(), Is.EqualTo("new:newer other:two"));
+      Assert.That(_told, Is.EquivalentTo(new[] {"new=newer", "changed new"}));
+    }
+
+    // key_in_use: one that is ignored still counts as in the store's set, so what is held of it is kept
+    [Test]
+    public void AFeatureIgnoredAsItsNewKeyIsInUseIsKeptUnderItsOwn([Values] bool withAnother, [Values(0, 1, 2)] int first)
+    {
+      Hold(State("1", 2, "new", "ling"), State("2", 1, "other", "orm"));
+      var stored = new[] {State("1", 1, "old", "ling"), State("2", 2, "new", "orm two"), State("3", 1, "new", "fiona")}
+        .Take(withAnother ? 3 : 2).ToList();
+      FromStore(true, stored.Skip(first).Concat(stored.Take(first)).ToArray());
+      Assert.That(Held(), Is.EqualTo("new:ling other:orm"));
+      Assert.That(_told, Is.Empty);
+    }
+
+    // renamed-feature-store, with two others under the key
+    [Test]
+    public void EveryOtherFeatureUnderAKeyInUseIsIgnored([Values(1, 2)] int version, [Values(0, 1, 2)] int first, [Values] bool reversed)
+    {
+      Hold(State("1", 2, "new", "ling"), State("2", 1, "other", "orm"), State("3", 1, "third", "fiona"));
+      var stored = new[] {State("1", 1, "old", "x"), State("2", 2, "new", "y"), State("3", version, "new", "z")};
+      var set = stored.Skip(first).Concat(stored.Take(first));
+      FromStore(true, (reversed ? set.Reverse() : set).ToArray());
+      Assert.That(Held(), Is.EqualTo("new:ling other:orm third:fiona"));
+      Assert.That(_told, Is.Empty);
+    }
+
+    [Test]
+    public void AStoresSetCanHaveAnOldCopyTwice()
+    {
+      Hold(State("1", 2, "new", "ling"));
+      FromStore(true, State("1", 1, "old"), State("1", 2, "other"), State("2", 1, "new", "orm"));
+      Assert.That(Held(), Is.EqualTo("new:ling"));
+      Assert.That(_told, Is.Empty);
+    }
+
+    [Test]
+    public void TheNewestOfTwoCopiesInAStoresSetIsUsed([Values] bool newestFirst, [Values("old", "older")] string key)
+    {
+      Hold(State("1", 2, "new", "ling"), State("2", 1, "other", "orm"));
+      var set = new[] {State("1", 1, key, "x"), State("2", 1, "other", "orm"), State("1", 3, "old", "kwong")};
+      FromStore(true, newestFirst ? set.Reverse().ToArray() : set);
+      Assert.That(Held(), Is.EqualTo("old:kwong other:orm"));
+    }
+
+    // update_rule_other_feature: a store adds to the end, an application's own too
+    [Test]
+    public void TheLastInAStoresSetIsTaken([Values(FeatureSources.Redis, "my-cache-store")] string source, [Values] bool newerFirst)
+    {
+      var set = new[] {State("1", 5, "new", "ling"), State("2", 1, "new", "orm")};
+      _repository.UpdateFeatures(newerFirst ? set : set.Reverse().ToArray(), source);
+      Assert.That(Held(), Is.EqualTo(newerFirst ? "new:orm" : "new:ling"));
+    }
+
+    // renamed-feature-store, every set of old copies, with keys held twice
+    [Test]
+    public void NoSetOfOldCopiesChangesAnything([Values] bool fullSet)
+    {
+      var keys = new[] {"old", "new", "other", "fwend"};
+      var orders = new[] {new[] {0, 1, 2}, new[] {0, 2, 1}, new[] {1, 0, 2}, new[] {1, 2, 0}, new[] {2, 0, 1}, new[] {2, 1, 0}};
+      for (var layout = 0; layout < 64; layout++)
+      for (var older = 0; older < 8; older++)
+      foreach (var order in orders)
+      {
+        var at = new[] {layout % 4, layout / 4 % 4, layout / 16};
+        // a copy with the key held is the one held
+        if (Enumerable.Range(0, 3).Any(i => at[i] == i && (older >> i & 1) == 1)) continue;
+        Setup();
+        Hold(Enumerable.Range(0, 3).Select(i => State(i.ToString(), 2, keys[i], "id" + i)).ToArray());
+        FromStore(fullSet, order.Select(i => State(i.ToString(), (older >> i & 1) == 1 ? 1 : 2, keys[at[i]], "id" + i)).ToArray());
+        Assert.That(Held(), Is.EqualTo("old:id0 new:id1 other:id2"), $"{string.Join(",", at)} older {older}, {string.Join(",", order)}");
+        Assert.That(_repository.Exists("fwend"), Is.False);
+        Assert.That(_told, Is.Empty);
+      }
     }
 
     [Test]

@@ -713,6 +713,76 @@ namespace FeatureHubTest
       Assert.That(config.Readyness, Is.EqualTo(Readyness.Ready));
     }
 
+    // polling-zero-interval, initialised_again
+    [Test]
+    public async Task InitialisingAgainAsksOnceMoreIfNoRequestHasSucceeded([Values] bool active, [Values] bool ownServer,
+      [Values(503, 403)] int status, [Values(1, 2)] int failures)
+    {
+      Server.Handler = r => r.Number <= failures ? r.Answer(status)
+        : r.Answer(200, ownServer ? $"{{\"features\":[{Feature(value: "\"tofu\"")}]}}" : Environment(Feature(value: "\"tofu\"")));
+      var config = ownServer ? Track(EdgeFeatureHubConfig.ForFeaturesUrl(Server.Url)) : Config();
+      if (active) config.UseActivePolling(TimeSpan.Zero);
+      else config.UsePassivePolling(TimeSpan.Zero);
+      for (var i = 1; i <= failures; i++)
+      {
+        await config.Init();
+        var context = await config.NewContext().Build();
+        for (var j = 0; j < 5; j++) context.IsEnabled("pastry");
+        await Task.Delay(30);
+        Assert.That(Server.Requests.Length, Is.EqualTo(status == 403 ? 1 : i), "only initialising asks again");
+      }
+
+      await Task.WhenAll(config.Init(), config.Init());
+      Assert.That(Server.Requests.Length, Is.EqualTo(status == 403 ? 1 : failures + 1));
+      if (status == 403) return;
+      Assert.That(config.NewContext()["pastry"].StringValue, Is.EqualTo("tofu"));
+      await config.Init();
+      await Task.Delay(30);
+      Assert.That(Server.Requests.Length, Is.EqualTo(failures + 1));
+    }
+
+    [Test]
+    public async Task InitialisingAProviderAgainAsksOnceMoreIfNoRequestHasSucceeded([Values] bool active, [Values] bool stored)
+    {
+      Server.Handler = r => r.Number == 1 ? r.Answer(503) : r.Answer(200, Environment(Feature(value: "\"tofu\"")));
+      var config = Config();
+      if (active) config.UseActivePolling(TimeSpan.Zero);
+      else config.UsePassivePolling(TimeSpan.Zero);
+      if (stored) config.AddStore(new OneFeatureStore("my-cache-store"));
+      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromSeconds(2)});
+      async Task<string> Read() => (await provider.ResolveStringValueAsync("pastry", "x", OpenFeature.Model.EvaluationContext.Empty)).Value;
+
+      if (stored) await provider.InitializeAsync(OpenFeature.Model.EvaluationContext.Empty);
+      else Assert.CatchAsync(() => provider.InitializeAsync(OpenFeature.Model.EvaluationContext.Empty));
+      await Eventually(() => Server.Requests.Length == 1);
+      await ((PollingEdgeService) config.EdgeService).OnlyRequest.WaitAsync(TimeSpan.FromSeconds(5));
+      if (stored) Assert.That(await Read(), Is.EqualTo("stored"));
+      Assert.That(Server.Requests.Length, Is.EqualTo(1));
+
+      await provider.InitializeAsync(OpenFeature.Model.EvaluationContext.Empty);
+      await Eventually(() => config.NewContext()["pastry"].StringValue == "tofu", "it asks again", 2000);
+      Assert.That(await Read(), Is.EqualTo("tofu"));
+      await provider.InitializeAsync(OpenFeature.Model.EvaluationContext.Empty);
+      await Task.Delay(50);
+      Assert.That(Server.Requests.Length, Is.EqualTo(2));
+      await provider.ShutdownAsync();
+    }
+
+    private sealed class OneFeatureStore : IFeatureStore
+    {
+      private readonly string _source;
+      public OneFeatureStore(string source) => _source = source;
+      public bool Connected => true;
+
+      public Task Attach(FeatureStoreTarget target)
+      {
+        target.Repository.UpdateFeatures(new[] {new FeatureState("id-pastry", "pastry", false, 0, FeatureValueType.STRING, "stored")}, _source);
+        return Task.CompletedTask;
+      }
+
+      public Task Close() => Task.CompletedTask;
+    }
+
     [TestCase(-1), TestCase(1), TestCase(4)]
     public void AShortIntervalIsAnError(int seconds)
     {
@@ -1044,12 +1114,21 @@ namespace FeatureHubTest
     public async Task ConnectingAsAContextIsBuiltAsksOnceForIt([Values] bool active, [Values(0, 60000)] int interval,
       [Values(200, 503)] int status)
     {
-      Server.Handler = r => r.Answer(status, Environment());
+      // so that it has not failed before the build asks, which would rightly ask again
+      var hasAsked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      Server.Handler = async r =>
+      {
+        await hasAsked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await r.Answer(status, Environment());
+      };
       for (var i = 0; i < 30; i++)
       {
         var config = Mode(Config(ServerKey), active ? ConnectionMode.ActivePolling : ConnectionMode.PassivePolling, Ms(interval));
+        hasAsked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var connecting = config.Init();
-        await config.NewContext().Attr("plan", $"uni{i}").Build();
+        var building = config.NewContext().Attr("plan", $"uni{i}").Build();
+        hasAsked.SetResult(true);
+        await building;
         await connecting;
       }
 

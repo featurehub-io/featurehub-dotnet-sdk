@@ -20,7 +20,8 @@ namespace FeatureHubSDK
   {
     /// <summary>
     /// How long initialisation waits for features, and, with a server evaluated API key, how long using a flag waits
-    /// for those of a new context. The default is 10 seconds.
+    /// for those of a new context. Each context has this long of its own, so using a flag takes longer if it first has to wait
+    /// for another's. The default is 10 seconds.
     /// </summary>
     public TimeSpan WaitForReady { get; set; } = TimeSpan.FromSeconds(10);
 
@@ -47,7 +48,7 @@ namespace FeatureHubSDK
     private readonly EdgeFeatureHubConfig _config;
     private readonly FeatureHubProviderOptions _options;
     private readonly object _lock = new object();
-    private readonly SemaphoreSlim _oneContext = new SemaphoreSlim(1);
+    private readonly List<Turn> _turns = new List<Turn>(); // the first is the one being used
     private readonly CancellationTokenSource _shutdown = new CancellationTokenSource();
     private readonly Channel<Happened> _events = Channel.CreateUnbounded<Happened>();
 
@@ -56,7 +57,24 @@ namespace FeatureHubSDK
     private bool _refused; // its first context was another user's, so it has yet to be initialised
     private volatile bool _started;
     private volatile bool _becameReady; // after its initialisation had failed. From then on it is running
-    private IDisposable _connectionEvents;
+    private IDisposable _following;
+    private volatile Task _sending = Task.CompletedTask;
+
+    /// <summary>
+    /// One context's, as only one's features are held at a time. The reads that want it while it waits, or is waited for,
+    /// share one request and one wait.
+    /// </summary>
+    private sealed class Turn
+    {
+      public readonly EvaluationAttributes Context;
+      public readonly TaskCompletionSource<bool> Starts = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      public readonly TaskCompletionSource<bool> Arrived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      public readonly CancellationTokenSource Unwanted = new CancellationTokenSource();
+      public int Readers;
+      public bool IsFetching;
+      public bool IsOver; // its wait has ended, so a later read has a turn of its own
+      public Turn(EvaluationAttributes context) => Context = context;
+    }
 
     /// <summary>
     /// An event to tell OpenFeature of, if it is still true by then.
@@ -111,7 +129,13 @@ namespace FeatureHubSDK
         }
 
         // the next flag used asks for the features of a context that differs
-        if (running) return failed ? Task.CompletedTask : _initialised;
+        if (running)
+        {
+          // unless the one request that its connection makes has failed: its features are a store's, or came from the
+          // connection before. That is for the user's current context. Not with the lock, as above
+          if (_started) Task.Run(AskOnceMore);
+          return failed ? Task.CompletedTask : _initialised;
+        }
 
         // one that never can is not started again
         if (!_started || _repository.Readyness == Readyness.Failed)
@@ -120,6 +144,18 @@ namespace FeatureHubSDK
         }
 
         return _initialised = Task.Run(() => InitialiseAgain(attributes, cancellationToken));
+      }
+    }
+
+    private void AskOnceMore()
+    {
+      try
+      {
+        if (_config.InitialisedAgain()) _ = _config.PollSafely();
+      }
+      catch (Exception e)
+      {
+        Log.Exception(this, "featurehub: the connection could not be made", e);
       }
     }
 
@@ -133,6 +169,7 @@ namespace FeatureHubSDK
     {
       if (attributes == null)
       {
+        _config.InitialisedAgain();
         _ = _config.PollSafely();
       }
       else
@@ -269,7 +306,7 @@ namespace FeatureHubSDK
           if (await settled.ConfigureAwait(false)) return true;
           if (step < AskAgain) return false;
 
-          using (OrderedDispatcher.Later()) _ = _config.PollSafely();
+          using (_repository.Later()) _ = _config.PollSafely();
           TellInBackground();
         }
       }
@@ -399,18 +436,22 @@ namespace FeatureHubSDK
 
     private void FollowEvents()
     {
-      _repository.FeaturesChangedHandler += FeaturesChanged;
-      _repository.ReadynessHandler += ReadynessChanged;
-      _connectionEvents = _repository.AddConnectionEventListener(happened => Emit(new Happened
+      // these only queue events, so nothing waits for them
+      _following = _repository.Follow(new FeatureHubRepository.ProviderListener
       {
-        Payload = Event(ProviderEventTypes.ProviderStale, happened == ConnectionEvent.EnvironmentStale
-          ? "The environment is stale: its features will not be updated again"
-          : "The connection has permanently failed: features will not be updated again"),
-        StoppedConnection = _repository.Connection
-      }));
+        Stopped = Stopped, Ready = BroughtUpToDate, FeaturesChanged = FeaturesChanged
+      });
     }
 
-    private void FeaturesChanged(object sender, IReadOnlyCollection<string> keys)
+    private void Stopped(ConnectionEvent happened, int connection) => Emit(new Happened
+    {
+      Payload = Event(ProviderEventTypes.ProviderStale, happened == ConnectionEvent.EnvironmentStale
+        ? "The environment is stale: its features will not be updated again"
+        : "The connection has permanently failed: features will not be updated again"),
+      StoppedConnection = connection
+    });
+
+    private void FeaturesChanged(IReadOnlyCollection<string> keys)
     {
       var changed = Event(ProviderEventTypes.ProviderConfigurationChanged, "Features have changed");
       changed.FlagsChanged = keys.ToList();
@@ -418,15 +459,10 @@ namespace FeatureHubSDK
     }
 
     // it never is once the connection has stopped for good, so another has replaced it
-    private void ReadynessChanged(object sender, Readyness readyness)
+    private void BroughtUpToDate() => Emit(new Happened
     {
-      if (readyness != Readyness.Ready) return;
-
-      Emit(new Happened
-      {
-        Payload = Event(ProviderEventTypes.ProviderReady, "Another connection has brought the features up to date"), EndsStale = true
-      });
-    }
+      Payload = Event(ProviderEventTypes.ProviderReady, "Another connection has brought the features up to date"), EndsStale = true
+    });
 
     private ProviderEventPayload Event(ProviderEventTypes type, string message, ErrorType? error = null) =>
       new ProviderEventPayload {ProviderName = GetMetadata().Name, Type = type, Message = message, ErrorType = error};
@@ -436,7 +472,7 @@ namespace FeatureHubSDK
 
     private void Emit(Happened happened) => _events.Writer.TryWrite(happened);
 
-    private void SendEvents() => Task.Run(async () =>
+    private void SendEvents() => _sending = Task.Run(async () =>
     {
       var stale = false; // have we said so?
       try
@@ -472,13 +508,8 @@ namespace FeatureHubSDK
     {
       _started = false;
       _shutdown.Cancel();
-      _connectionEvents?.Dispose();
-      if (_repository != null)
-      {
-        _repository.FeaturesChangedHandler -= FeaturesChanged;
-        _repository.ReadynessHandler -= ReadynessChanged;
-      }
-
+      _following?.Dispose();
+      await _sending.ConfigureAwait(false); // so that no event comes after this
       if (_options.CloseConfigOnShutdown) await _config.Close().ConfigureAwait(false);
     }
 
@@ -548,7 +579,7 @@ namespace FeatureHubSDK
         }
 
         // if there are none, a context that differs from the one they were asked for has its own asked for, below
-        if (!_repository.HasFeatures && (attributes == null || _repository.HeaderWanted == attributes.Header))
+        if (!_repository.HasFeatures && (attributes == null || _repository.HeaderWanted == attributes.Header && !IsAwaited(attributes)))
         {
           // when polling passively, nothing else asks for them again
           _ = _config.PollSafely();
@@ -560,21 +591,13 @@ namespace FeatureHubSDK
         if (_config.ServerEvaluation)
         {
           using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel, _shutdown.Token);
-          await _oneContext.WaitAsync(stop.Token).ConfigureAwait(false);
-          try
+          var (state, held) = await Read(key, attributes, stop.Token).ConfigureAwait(false);
+          if (state != FeatureHubRepository.ContextState.Held)
           {
-            var (state, held) = await HoldContext(key, attributes, stop.Token).ConfigureAwait(false);
-            if (state != FeatureHubRepository.ContextState.Held)
-            {
-              return Error(ErrorType.ProviderNotReady, "The features for this context have not been received.");
-            }
+            return Error(ErrorType.ProviderNotReady, "The features for this context have not been received.");
+          }
 
-            evaluation = held == null ? null : _repository.Evaluate(held, attributes);
-          }
-          finally
-          {
-            _oneContext.Release();
-          }
+          evaluation = held == null ? null : _repository.Evaluate(held, attributes);
         }
         else
         {
@@ -621,17 +644,111 @@ namespace FeatureHubSDK
       }
     }
 
+    private bool IsAwaited(EvaluationAttributes context)
+    {
+      lock (_turns) return _turns.Exists(t => !t.IsOver && t.Context.Header == context.Header);
+    }
+
     /// <summary>
-    /// Has the repository hold the features evaluated for this context, and gets one of them.
+    /// Gets a feature evaluated for this context, once it is its turn.
     /// </summary>
-    /// <returns>not Held if it cannot, or not in time</returns>
-    private async Task<(FeatureHubRepository.ContextState State, FeatureState Feature)> HoldContext(string key,
+    /// <returns>not Held if it did not arrive in time, or the context has changed again since</returns>
+    private async Task<(FeatureHubRepository.ContextState State, FeatureState Feature)> Read(string key,
       EvaluationAttributes context, CancellationToken cancel)
+    {
+      Turn turn;
+      lock (_turns)
+      {
+        turn = _turns.Find(t => !t.IsOver && t.Context.Header == context.Header);
+        if (turn == null)
+        {
+          _turns.Add(turn = new Turn(context));
+          if (_turns.Count == 1) turn.Starts.SetResult(true);
+        }
+
+        turn.Readers++;
+      }
+
+      try
+      {
+        await UnlessCancelled(turn.Starts.Task, cancel).ConfigureAwait(false);
+        bool fetches;
+        lock (_turns)
+        {
+          fetches = !turn.IsFetching;
+          turn.IsFetching = true;
+        }
+
+        if (fetches) _ = Fetch(turn);
+        await UnlessCancelled(turn.Arrived.Task, cancel).ConfigureAwait(false);
+        return await _repository.WaitForContext(context.Header, key, TimeSpan.Zero, CancellationToken.None).ConfigureAwait(false);
+      }
+      finally
+      {
+        // the next can only replace the features once all of these have read them
+        var isLast = false;
+        lock (_turns)
+        {
+          if (--turn.Readers == 0)
+          {
+            isLast = turn.IsOver = true;
+            _turns.Remove(turn);
+            if (_turns.Count > 0) _turns[0].Starts.TrySetResult(true);
+          }
+        }
+
+        if (isLast) turn.Unwanted.Cancel();
+      }
+    }
+
+    private async Task Fetch(Turn turn)
+    {
+      Exception failure = null;
+      try
+      {
+        await HoldContext(turn.Context, turn.Unwanted.Token).ConfigureAwait(false);
+      }
+      catch (Exception e)
+      {
+        failure = e;
+      }
+
+      lock (_turns) turn.IsOver = true;
+      if (failure == null)
+      {
+        turn.Arrived.SetResult(true);
+        return;
+      }
+
+      turn.Arrived.SetException(failure);
+      _ = turn.Arrived.Task.Exception; // whoever still waits is told of it
+    }
+
+    private static async Task UnlessCancelled(Task task, CancellationToken cancel)
+    {
+      if (!task.IsCompleted)
+      {
+        var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (cancel.Register(() => cancelled.TrySetResult(true)))
+        {
+          await Task.WhenAny(task, cancelled.Task).ConfigureAwait(false);
+        }
+
+        cancel.ThrowIfCancellationRequested();
+      }
+
+      await task.ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Has the repository hold the features evaluated for this context, if they arrive in time.
+    /// </summary>
+    private async Task HoldContext(EvaluationAttributes context, CancellationToken cancel)
     {
       if (_repository.HeaderWanted != context.Header)
       {
-        // Only one flag is read at a time, so one that a listener has another thread read must not wait for this
-        using (OrderedDispatcher.Later()) ChangeContext(context);
+        // only one context is used at a time, so a flag that a listener has another thread read must not wait for this
+        using (_repository.Later()) ChangeContext(context);
         TellInBackground();
       }
       else
@@ -639,14 +756,11 @@ namespace FeatureHubSDK
         await Refresh(cancel).ConfigureAwait(false);
       }
 
-      (FeatureHubRepository.ContextState State, FeatureState Feature) held = default;
       await WaitForFeatures(async (time, stop) =>
       {
-        var now = await _repository.WaitForContext(context.Header, key, time, stop).ConfigureAwait(false);
-        lock (_lock) held = now;
+        var now = await _repository.WaitForContext(context.Header, "", time, stop).ConfigureAwait(false);
         return now.State != FeatureHubRepository.ContextState.Waiting;
       }, cancel).ConfigureAwait(false);
-      lock (_lock) return held;
     }
 
     /// <summary>
@@ -656,11 +770,11 @@ namespace FeatureHubSDK
     {
       var before = _repository.FeatureHubUpdates;
       Task refresh;
-      using (OrderedDispatcher.Later()) refresh = _config.PollSafely();
+      using (_repository.Later()) refresh = _config.PollSafely();
       TellInBackground();
       if (refresh.IsCompleted || _repository.Readyness != Readyness.Ready) return;
 
-      using (var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel))
+      using (var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel, _shutdown.Token))
       {
         // the features can be used before listeners have been told of them
         await Task.WhenAny(refresh, _repository.WaitForUpdate(before, stop.Token), Task.Delay(_options.WaitForReady, stop.Token))

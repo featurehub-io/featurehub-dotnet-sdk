@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using IO.FeatureHub.SSE.Model;
 
@@ -38,7 +39,8 @@ namespace FeatureHubSDK
   }
 
   /// <summary>
-  /// The names of where features come from.
+  /// The names of where features come from. A feature store's ends in "-store", your own store's included. Any other is
+  /// FeatureHub, or stands for it.
   /// </summary>
   public static class FeatureSources
   {
@@ -50,6 +52,8 @@ namespace FeatureHubSDK
     public const string Redis = "redis-store";
     public const string Memcache = "memcache-store";
     public const string LocalYaml = "local-yaml-store";
+
+    internal static bool IsStore(string source) => source?.EndsWith("-store", StringComparison.Ordinal) == true;
   }
 
   /// <summary>

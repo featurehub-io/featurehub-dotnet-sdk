@@ -11,6 +11,10 @@ using Newtonsoft.Json.Linq;
 
 namespace FeatureHubSDK
 {
+  /// <summary>
+  /// A connection. If yours is replaced while it is still being made, what it goes on to say about itself is taken for the
+  /// newer one's, as the repository cannot tell which of them said it.
+  /// </summary>
   public interface IEdgeService
   {
     /// <summary>
@@ -67,6 +71,21 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
+    /// The same, for what there is more to do after. One of the application's own that fails to close is logged.
+    /// </summary>
+    internal static void CloseSafely(this IEdgeService edge)
+    {
+      try
+      {
+        edge.CloseForGood();
+      }
+      catch (Exception e)
+      {
+        Log.Exception(edge, "featurehub: a connection failed to close", e);
+      }
+    }
+
+    /// <summary>
     /// Null for a connection of the application's own.
     /// </summary>
     internal static FeatureHubRepository.Replacement ReplacementOf(IEdgeService edge) =>
@@ -98,6 +117,7 @@ namespace FeatureHubSDK
     private CancellationTokenSource _connection; // null until started
     private TaskCompletionSource<bool> _arrived = NewSignal();
     private string _header; // null until there is one
+    private FeatureHubRepository.ContextOf _context; // what it connected for. A later one can have the same header
     private bool _closed;
     private bool _stopped;
 
@@ -127,6 +147,7 @@ namespace FeatureHubSDK
     }
 
     internal TimeSpan ReadTimeout { get; }
+    internal IFeatureRepositoryContext Repository => _repository;
     internal FeatureHubRepository.Replacement Replacement { get; } = new FeatureHubRepository.Replacement();
 
     private static TaskCompletionSource<bool> NewSignal() =>
@@ -170,7 +191,11 @@ namespace FeatureHubSDK
     /// Connects for this context, and waits for its features. If another context replaces it meanwhile, waits for that
     /// one's, as this one's will not come.
     /// </summary>
-    public Task ContextChange(string newHeader)
+    public Task ContextChange(string newHeader) => ContextChange(newHeader, true);
+
+    /// <param name="isNew">false if the repository knows of it already. It can then have been told of a newer one since, which
+    /// is connected for instead</param>
+    internal Task ContextChange(string newHeader, bool isNew)
     {
       if (_config.ServerEvaluation)
       {
@@ -183,14 +208,19 @@ namespace FeatureHubSDK
           return Task.FromException(e);
         }
 
-        (_repository as FeatureHubRepository)?.ContextChanging(newHeader);
+        if (isNew) (_repository as FeatureHubRepository)?.ContextChanging(newHeader);
       }
 
+      CancellationTokenSource unwanted;
+      Task change;
       lock (_lock)
       {
-        var change = Change(newHeader ?? "");
-        return change.IsCompleted ? change : UntilNewest(change, _arrived);
+        change = Change(newHeader ?? "", out unwanted);
+        if (!change.IsCompleted) change = UntilNewest(change, _arrived);
       }
+
+      unwanted?.Cancel(); // not with the lock
+      return change;
     }
 
     private async Task UntilNewest(Task change, TaskCompletionSource<bool> arrived)
@@ -207,16 +237,23 @@ namespace FeatureHubSDK
       }
     }
 
-    private Task Change(string newHeader)
+    /// <param name="unwanted">the last stream, if it is replaced, to be cancelled without the lock</param>
+    private Task Change(string newHeader, out CancellationTokenSource unwanted)
     {
+      unwanted = null;
       lock (_lock)
       {
-        if (_config.ServerEvaluation && newHeader != (_header ?? "") && !_closed && !_stopped)
+        // a listener told that the context changes can have changed it again by now, which is then what is wanted
+        var context = _config.ServerEvaluation ? (_repository as FeatureHubRepository)?.ContextToAskFor : null;
+        if (context != null) newHeader = context.Header;
+
+        var isOther = newHeader != (_header ?? "") || _connection != null && context != _context;
+        if (_config.ServerEvaluation && isOther && !_closed && !_stopped)
         {
           _header = newHeader;
           _arrived.TrySetResult(true); // nothing more will arrive for the last context: see UntilNewest
           _arrived = NewSignal();
-          _connection?.Cancel();
+          unwanted = _connection;
           Connect();
           return _arrived.Task;
         }
@@ -227,18 +264,22 @@ namespace FeatureHubSDK
 
     public void Close()
     {
+      CancellationTokenSource unwanted;
       lock (_lock)
       {
         _closed = true;
-        _connection?.Cancel();
+        unwanted = _connection;
         _arrived.TrySetResult(true);
       }
+
+      unwanted?.Cancel(); // not with the lock
     }
 
     private void Connect()
     {
       _connection = new CancellationTokenSource();
       var stream = new Stream(this, _header ?? "", _arrived, _connection.Token);
+      _context = stream.Context;
       Task.Run(stream.Run);
     }
 
@@ -280,6 +321,8 @@ namespace FeatureHubSDK
         // until this context's features arrive we have none of its events, and an id would say that we do
         _missedAnEvent = owner._config.ServerEvaluation;
       }
+
+      public FeatureHubRepository.ContextOf Context => _receiver.Context;
 
       public async Task Run()
       {
@@ -332,7 +375,7 @@ namespace FeatureHubSDK
       {
         if (_cancel.IsCancellationRequested) return false;
 
-        using (OrderedDispatcher.Later())
+        using ((_owner._repository as FeatureHubRepository)?.Later())
         {
           if (!notify(() =>
           {
@@ -345,7 +388,7 @@ namespace FeatureHubSDK
         return true;
       }
 
-      private void TellListeners() => (_owner._repository as FeatureHubRepository)?.TellListenersInTime().Wait();
+      private void TellListeners() => (_owner._repository as FeatureHubRepository)?.TellListeners();
 
       /// <summary>
       /// Makes one connection, and handles its events until it ends.
@@ -377,8 +420,9 @@ namespace FeatureHubSDK
             Log.Info(this, $"featurehub: opening a stream to {_owner._host.ForMessages}");
             if (_owner._connectTimeout > TimeSpan.Zero) stop.CancelAfter(_owner._connectTimeout);
 
-            using (var response = await _owner._http
-                     .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stop.Token).ConfigureAwait(false))
+            using (var response = await SdkHttp.Send(
+                     client => _owner._http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, client), stop.Token,
+                     unwanted => unwanted.Dispose()).ConfigureAwait(false))
             {
               var status = (int) response.StatusCode;
               if (status != 200)
@@ -521,7 +565,7 @@ namespace FeatureHubSDK
           valid = data != "";
           if (valid)
           {
-            using (OrderedDispatcher.Later()) valid = _receiver.Notify(state, data);
+            using ((_owner._repository as FeatureHubRepository)?.Later()) valid = _receiver.Notify(state, data);
             // first, as one can change the context, and what waits for these features then waits for that one's
             TellListeners();
             if (state == SSEResultState.Features && valid) _arrived.TrySetResult(true);
