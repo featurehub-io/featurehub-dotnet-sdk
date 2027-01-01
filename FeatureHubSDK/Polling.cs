@@ -42,6 +42,7 @@ namespace FeatureHubSDK
     private bool _contextFetched;
     private bool _contextAsked; // a request for the context has finished, whether or not it worked
     private string _header;
+    private FeatureHubRepository.ContextOf _for; // what _header was asked for. A later one can have the same header
     private string _etag;
     private string _etagRequest;
     private bool _closed;
@@ -177,7 +178,12 @@ namespace FeatureHubSDK
         if (_start == null)
         {
           // a flag can be read before we are told of the context, and so can one with a connection that we replaced
-          if (SendsContext && _header == null) _header = (_repository as FeatureHubRepository)?.HeaderToAskFor;
+          if (SendsContext && _header == null)
+          {
+            _for = (_repository as FeatureHubRepository)?.ContextToAskFor;
+            _header = _for?.Header;
+          }
+
           _firstRequest = Task.Run(() => Request(true));
           _start = Start(_firstRequest);
           return _start;
@@ -301,15 +307,18 @@ namespace FeatureHubSDK
         if (Finished || _closedForGood) return Task.CompletedTask;
 
         // a listener told that the context changes can have changed it again by now, which is then what is wanted
-        if (SendsContext && _repository is FeatureHubRepository repository) header = repository.HeaderToAskFor;
+        var wanted = SendsContext ? (_repository as FeatureHubRepository)?.ContextToAskFor : null;
+        if (wanted != null) header = wanted.Header;
 
-        if (!_contextRequest.IsCompleted && header == (_header ?? "")) return _contextRequest;
+        var isOther = header != (_header ?? "") || _start != null && wanted != _for;
+        if (!_contextRequest.IsCompleted && !isOther) return _contextRequest;
 
         // the application asking again for a context whose request failed is a reason to try again
-        if (SendsContext && (header != (_header ?? "") ||
+        if (SendsContext && (isOther ||
                              _start != null && _firstRequest.IsCompleted && !_contextFetched))
         {
           _header = header;
+          _for = wanted;
           _contextFetched = _contextAsked = false;
           // even if this context comes back, its features have to be sent again
           _etag = _etagRequest = null;

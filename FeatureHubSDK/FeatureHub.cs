@@ -993,6 +993,11 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
+    /// What a connection is to ask for now. The same header can be another context: see ContextOf. It takes no lock.
+    /// </summary>
+    internal ContextOf ContextToAskFor => ContextFor(HeaderToAskFor);
+
+    /// <summary>
     /// What a request that is about to be made with this header is for. It takes no lock.
     /// </summary>
     internal ContextOf ContextFor(string header)
@@ -1375,11 +1380,16 @@ namespace FeatureHubSDK
     /// <summary>
     /// The context features are wanted for, or null if there has not been one.
     /// </summary>
-    internal string HeaderWanted
+    internal string HeaderWanted => LastContext?.Header;
+
+    /// <summary>
+    /// The context itself, which another with the same header is not: see ContextOf.
+    /// </summary>
+    internal ContextOf LastContext
     {
       get
       {
-        lock (_lock) return ContextWanted?.Header;
+        lock (_lock) return ContextWanted;
       }
     }
 

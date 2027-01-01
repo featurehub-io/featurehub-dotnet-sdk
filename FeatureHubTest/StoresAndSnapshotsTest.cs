@@ -228,6 +228,25 @@ namespace FeatureHubTest
         Context(("tags", new[] {"a,b", "c d"}), ("country", "nz"), ("userkey", "หลิงหลิง"))).ETag));
     }
 
+    // the user's plan changes as a listener is told of another change, and then back
+    [Test]
+    public async Task AValueWithCommasIsSentAsOneThoughTheContextChangedMeanwhile()
+    {
+      Server.Handler = r => r.Answer(200, "{\"features\":[]}");
+      var repository = new FeatureHubRepository();
+      var client = new FeatureSnapshotClient(repository, Server.Url + "/f", true, false, TimeSpan.FromMinutes(1));
+      var commas = EvaluationAttributes.FromMap(Context(("tags", new[] {"a,b"}), ("userkey", "ling")));
+      var paid = EvaluationAttributes.FromMap(Context(("plan", "paid"), ("userkey", "ling")));
+      repository.ContextChanging(paid.Header);
+      client.SetContext(paid);
+      client.SetContext(commas);
+      Assert.That(client.Context.Header, Is.EqualTo(paid.Header), "what is wanted now");
+      repository.ContextChanging(commas.Header);
+      await client.ContextChange(commas.Header, false);
+      Assert.That(Server.Requests.Single().Url, Is.EqualTo("/f?tags=a%2Cb&userkey=ling"));
+      client.Close();
+    }
+
     [Test]
     public async Task ASnapshotClientRetriesABusyServerAndRejectsBadSnapshots()
     {

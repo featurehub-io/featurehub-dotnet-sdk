@@ -184,7 +184,8 @@ namespace FeatureHubSDK
   {
     private readonly string _url;
     private readonly IFeatureRepositoryContext _repository;
-    private volatile EvaluationAttributes _context;
+    private const int Remembered = 8;
+    private readonly List<EvaluationAttributes> _contexts = new List<EvaluationAttributes>(); // the last few given, latest last
 
     public FeatureSnapshotClient(IFeatureRepositoryContext repository, string featuresUrl, bool sendContext,
       bool active, TimeSpan interval, ConnectionOptions options = null) : base(repository, active, interval,
@@ -200,12 +201,28 @@ namespace FeatureHubSDK
 
     internal override void SetContext(EvaluationAttributes context)
     {
-      // unless a listener has changed it again by now
-      var wanted = (_repository as FeatureHubRepository)?.HeaderToAskFor;
-      if (_context == null || _context.Header != wanted || context.Header == wanted) _context = context;
+      lock (_contexts)
+      {
+        _contexts.RemoveAll(c => c.Header == context.Header);
+        _contexts.Add(context);
+        if (_contexts.Count > Remembered) _contexts.RemoveAt(0);
+      }
     }
 
-    internal override EvaluationAttributes Context => _context;
+    // a listener can have changed it again since the latest was given
+    internal override EvaluationAttributes Context
+    {
+      get
+      {
+        var wanted = (_repository as FeatureHubRepository)?.HeaderToAskFor;
+        lock (_contexts) return Given(wanted) ?? _contexts.LastOrDefault();
+      }
+    }
+
+    private EvaluationAttributes Given(string header)
+    {
+      lock (_contexts) return _contexts.Find(c => c.Header == header);
+    }
 
     /// <summary>
     /// The server's URL, with the context added to its query, sorted by name so that every SDK sends the same one. An
@@ -215,8 +232,7 @@ namespace FeatureHubSDK
     {
       if (header == "") return _url;
 
-      var held = _context;
-      var context = held?.Header == header ? held.All : FromHeader(header);
+      var context = Given(header)?.All ?? FromHeader(header);
 
       var (path, query) = EdgeHost.Split(_url);
       var parameters = query.Where(p => !context.ContainsKey(EdgeHost.NameOf(p)))

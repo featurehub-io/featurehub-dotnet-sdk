@@ -1817,6 +1817,80 @@ namespace FeatureHubTest
       Assert.That(told, Is.EqualTo(brings == "one feature" ? 2 : 1));
     }
 
+    // found by Irina's review: the second free is a new context, so what was connected for the first brings nothing for it
+    [Test]
+    public async Task AListenerChangesThePlanBackAsItIsToldItChanges([Values("streaming", "active", "passive", "own server", "own")] string how,
+      [Values("build", "flag")] string by, [Values] bool waits)
+    {
+      if (how == "own" && by == "flag") return; // it answers at once, so it is Ready again before a listener is told
+
+      var config = Connect(how == "streaming" ? ConnectionMode.Streaming : ConnectionMode.PassivePolling, ServerKey);
+      if (how == "own server")
+      {
+        config = Track(EdgeFeatureHubConfig.ForFeaturesUrl(Server.Url, true));
+        Server.Handler = r => r.Answer(200, $"{{\"features\":[{Feature(value: $"\"{r.Url}\"")}]}}");
+      }
+
+      if (how == "streaming")
+      {
+        Server.Handler = async r =>
+        {
+          await r.OpenStream();
+          await r.Event("features", $"[{Feature(value: $"\"{r.Header("x-featurehub")}\"")}]");
+          for (var version = 2; version < 200; version++)
+          {
+            await Task.Delay(25);
+            await r.Event("feature", Feature(value: $"\"{r.Header("x-featurehub")} {r.Number} {version}\"", version: version));
+          }
+        };
+      }
+
+      if (how == "active") config.UseActivePolling(TimeSpan.FromMinutes(1));
+      else if (how != "streaming") config.UsePassivePolling(TimeSpan.FromMinutes(1));
+      FeatureReceiver receiver = null;
+      var own = new Applying(header =>
+      {
+        receiver = ((FeatureHubRepository) config.Repository).ForContext(header);
+        receiver.UpdateFeatures(new[] {new FeatureState("id-pastry", "pastry", false, 1, FeatureValueType.STRING, header)});
+        return Task.CompletedTask;
+      });
+      if (how == "own") config.EdgeService = own;
+
+      OpenFeature.Model.EvaluationContext On(string plan) => OpenFeature.Model.EvaluationContext.Builder().SetTargetingKey("ling").Set("plan", plan).Build();
+      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromSeconds(1)});
+      await provider.InitializeAsync(On("free"));
+      var context = await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+      Task back = null;
+      config.Repository.ReadynessHandler += (sender, now) =>
+      {
+        if (now != Readyness.Stale || back != null) return;
+        back = config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+        if (waits) back.Wait(TimeSpan.FromSeconds(3));
+      };
+
+      if (by == "build") await context.Attr("plan", "paid").Build();
+      else await provider.ResolveStringValueAsync("pastry", "x", On("paid"));
+      await Eventually(() => back != null);
+      await back.WaitAsync(TimeSpan.FromSeconds(5));
+      await Eventually(() => config.Readyness == Readyness.Ready, "free's features come", 2000);
+      string Read() => config.NewContext()["pastry"].StringValue;
+      Assert.That(Read(), Does.Contain("free"));
+      if (how == "streaming")
+      {
+        var before = Read();
+        await Eventually(() => Read() != before, "updates arrive", 2000);
+        Assert.That(Read(), Does.Contain("free"));
+      }
+
+      if (how == "own")
+      {
+        Assert.That(receiver.UpdateFeature(new FeatureState("id-pastry", "pastry", false, 2, FeatureValueType.STRING, "tofu")));
+        Assert.That(Read(), Is.EqualTo("tofu"));
+      }
+
+      await provider.ShutdownAsync();
+    }
+
     private sealed class Applying : IEdgeService
     {
       private readonly Func<string, Task> _change;

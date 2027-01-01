@@ -683,7 +683,8 @@ namespace FeatureHubSDK
     // it is for the application to build it again.
     private Task Fetch(IEdgeService edgeService)
     {
-      string header = null;
+      var repository = _repository as FeatureHubRepository;
+      FeatureHubRepository.ContextOf context = null;
       lock (_lock)
       {
         if (_untold == edgeService)
@@ -691,17 +692,17 @@ namespace FeatureHubSDK
           _untold = null;
           if (ServerEvaluation && !(edgeService is PollingEdgeService) && !(edgeService is EventServiceListener))
           {
-            header = (_repository as FeatureHubRepository)?.HeaderWanted;
+            context = repository?.LastContext;
           }
         }
       }
 
-      if (header == null) return edgeService.Poll();
+      if (context == null) return edgeService.Poll();
 
-      var told = Tell(edgeService, header, _repository);
+      var told = Tell(edgeService, context.Header, repository);
       // the user's plan can have changed by the time that was told, by another thread that told it sooner
-      var wanted = (_repository as FeatureHubRepository)?.HeaderWanted ?? header;
-      return wanted == header ? told : Task.WhenAll(told, Tell(edgeService, wanted, _repository, true));
+      var wanted = repository.LastContext;
+      return wanted == context ? told : Task.WhenAll(told, Tell(edgeService, wanted.Header, repository, true));
     }
 
     /// <summary>
@@ -724,6 +725,7 @@ namespace FeatureHubSDK
     private sealed class Told
     {
       public string Header;
+      public FeatureHubRepository.ContextOf Context; // a later one can have the same header
       public long Before; // how many full sets it, or another, had brought
       public TaskCompletionSource<bool> Answer;
     }
@@ -743,8 +745,9 @@ namespace FeatureHubSDK
       lock (told)
       {
         // a listener told that the context changes can have changed it again by now, which is then what is wanted
-        header = own?.HeaderWanted ?? header;
-        if (!evenIfTold && told.Header == header)
+        var context = own?.LastContext;
+        header = context?.Header ?? header;
+        if (!evenIfTold && told.Header == header && told.Context == context)
         {
           var last = told.Answer.Task;
           var answered = own == null ? last.Status == TaskStatus.RanToCompletion : own.FeatureHubSets != told.Before;
@@ -756,6 +759,7 @@ namespace FeatureHubSDK
         if (!polls)
         {
           told.Header = header;
+          told.Context = context;
           told.Before = own?.FeatureHubSets ?? 0;
           told.Answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         }

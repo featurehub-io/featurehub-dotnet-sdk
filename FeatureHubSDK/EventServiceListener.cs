@@ -102,6 +102,7 @@ namespace FeatureHubSDK
     private CancellationTokenSource _connection; // null until started
     private TaskCompletionSource<bool> _arrived = NewSignal();
     private string _header; // null until there is one
+    private FeatureHubRepository.ContextOf _context; // what it connected for. A later one can have the same header
     private bool _closed;
     private bool _stopped;
 
@@ -221,9 +222,11 @@ namespace FeatureHubSDK
       lock (_lock)
       {
         // a listener told that the context changes can have changed it again by now, which is then what is wanted
-        if (_config.ServerEvaluation && _repository is FeatureHubRepository repository) newHeader = repository.HeaderToAskFor;
+        var context = _config.ServerEvaluation ? (_repository as FeatureHubRepository)?.ContextToAskFor : null;
+        if (context != null) newHeader = context.Header;
 
-        if (_config.ServerEvaluation && newHeader != (_header ?? "") && !_closed && !_stopped)
+        var isOther = newHeader != (_header ?? "") || _connection != null && context != _context;
+        if (_config.ServerEvaluation && isOther && !_closed && !_stopped)
         {
           _header = newHeader;
           _arrived.TrySetResult(true); // nothing more will arrive for the last context: see UntilNewest
@@ -251,6 +254,7 @@ namespace FeatureHubSDK
     {
       _connection = new CancellationTokenSource();
       var stream = new Stream(this, _header ?? "", _arrived, _connection.Token);
+      _context = stream.Context;
       Task.Run(stream.Run);
     }
 
@@ -292,6 +296,8 @@ namespace FeatureHubSDK
         // until this context's features arrive we have none of its events, and an id would say that we do
         _missedAnEvent = owner._config.ServerEvaluation;
       }
+
+      public FeatureHubRepository.ContextOf Context => _receiver.Context;
 
       public async Task Run()
       {

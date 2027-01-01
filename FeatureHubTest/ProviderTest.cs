@@ -1331,9 +1331,9 @@ namespace FeatureHubTest
       await Task.Delay(150);
       ((FeatureHubRepository) config.Repository).MarkEnvironmentStale();
 
+      await Eventually(() => after.Count == 1);
       var again = Assert.ThrowsAsync<ProviderFatalException>(() => provider.InitializeAsync(EvaluationContext.Empty));
       Assert.That(again.Message, Does.Contain("create a new"));
-      await Eventually(() => after.Count == 1);
       await Task.Delay(300);
       Assert.That(provider.GetEventChannel().Reader.TryRead(out var _), Is.False);
     }

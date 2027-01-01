@@ -155,6 +155,32 @@ namespace FeatureHubTest
       Assert.That(_server.Writes, Is.Zero);
     }
 
+    // the write that is owed is for one version: a copy another process stored since is not replaced
+    [Test]
+    public async Task AWriteGivenUpAsTheStoreStartsIsOnlyMadeForItsVersion([Values] bool isCache)
+    {
+      var open = new TaskCompletionSource<bool>();
+      var writes = 0;
+      var store = new Store(_server, isCache, new SharedFeatureStoreOptions {Backoff = TimeSpan.Zero, RetryUpdateCount = 2}) {BeforeOpen = () => open.Task};
+      store.BeforeWrite = () => ++writes == 2 || writes == 3 ? Task.FromException(new TimeoutException()) : Task.CompletedTask;
+      var attached = Attach(store);
+      FeatureState Ling(long version, bool locked) => new FeatureState("ling", "ling", locked, version, FeatureValueType.STRING, "tofu");
+      _repository.UpdateFeatures(new[] {Ling(1, false)});
+      _repository.UpdateFeature(Ling(1, true));
+      open.SetResult(true);
+      await attached;
+      await ServerTest.Eventually(() => writes >= 3);
+      await Task.Delay(20);
+
+      _server.Set(FeatureSetJson.Write(new[] {Ling(2, true)}));
+      var reads = store.Reads;
+      _repository.UpdateFeature(Ling(2, false));
+      await ServerTest.Eventually(() => store.Reads > reads);
+      await Task.Delay(50);
+      Assert.That(FeatureSetJson.Read(_server.Item).Single().L, Is.True);
+      await store.Close();
+    }
+
     // own-store-is-a-store
     [TestCase("my-cache-store", null), TestCase("my-cache", "ling:2")]
     public async Task OnlyWhatIsNotFromAStoreIsWritten(string source, string expected)
