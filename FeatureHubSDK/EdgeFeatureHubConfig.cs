@@ -307,7 +307,7 @@ namespace FeatureHubSDK
         replaced = Replace();
       }
 
-      replaced?.CloseForGood();
+      replaced?.CloseSafely();
       TellListeners();
       return this;
     }
@@ -543,7 +543,9 @@ namespace FeatureHubSDK
       _told.Remove(made); // it can be one that was used before
       _made++;
       if (_replacedContext != null) (made as PollingEdgeService)?.SetContext(_replacedContext);
-      if (_closed) made.CloseForGood();
+      // one of the application's own is closed without the lock
+      var isOwn = !(made is PollingEdgeService) && !(made is EventServiceListener);
+      if (_closed && !isOwn) made.CloseSafely();
       StartAfresh(before);
       if (repository != null)
       {
@@ -551,7 +553,7 @@ namespace FeatureHubSDK
         repository.OnceTold(() => IsNoLongerNew(made));
       }
 
-      return null;
+      return _closed && isOwn ? made : null;
     }
 
     private void IsNoLongerNew(IEdgeService made)
@@ -563,7 +565,7 @@ namespace FeatureHubSDK
         if (!_leftOpen.Remove(made) || _edgeService == made) return;
       }
 
-      made.CloseForGood();
+      made.CloseSafely();
     }
 
     /// <summary>
@@ -597,7 +599,7 @@ namespace FeatureHubSDK
           }
 
           // a listener can have replaced it once more
-          replaced?.CloseForGood();
+          replaced?.CloseSafely();
         }
       }
       set
@@ -632,7 +634,7 @@ namespace FeatureHubSDK
           }
         }
 
-        replaced?.CloseForGood();
+        replaced?.CloseSafely();
         TellListeners();
       }
     }
@@ -660,8 +662,11 @@ namespace FeatureHubSDK
     /// </summary>
     public async Task Init()
     {
+      bool isFirst;
+      lock (_lock) isFirst = _storesAttached == null;
       await AttachStores().ConfigureAwait(false);
-      InitialisedAgain();
+      // building a context before this has already asked for the features of a server-evaluated key
+      if (!isFirst || !ServerEvaluation) InitialisedAgain();
       await Poll().ConfigureAwait(false);
     }
 
@@ -741,11 +746,12 @@ namespace FeatureHubSDK
 
       var told = _told.GetOrCreateValue(edgeService);
       TaskCompletionSource<bool> answer;
+      FeatureHubRepository.ContextOf context;
       var polls = false;
       lock (told)
       {
         // a listener told that the context changes can have changed it again by now, which is then what is wanted
-        var context = own?.LastContext;
+        context = own?.LastContext;
         header = context?.Header ?? header;
         if (!evenIfTold && told.Header == header && told.Context == context)
         {
@@ -793,7 +799,15 @@ namespace FeatureHubSDK
         else answer.TrySetResult(true);
         _ = answer.Task.Exception;
       }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-      return change;
+
+      // another thread can have told it a newer one meanwhile, which it may have heard before this one
+      string newer = null;
+      lock (told)
+      {
+        if (told.Header != header || told.Context != context) newer = told.Header;
+      }
+
+      return newer == null ? change : Task.WhenAll(change, Tell(edgeService, newer, repository, true));
     }
 
     /// <param name="repository">if not this config's, the context has its own connection to fill it, which closing
@@ -845,13 +859,17 @@ namespace FeatureHubSDK
         }
       }
 
-      edgeService.CloseForGood();
+      edgeService.CloseSafely();
       return edgeService;
     }
 
     private void CloseContextEdgeService(IEdgeService edgeService)
     {
-      lock (_lock) _contextEdgeServices.Remove(edgeService);
+      lock (_lock)
+      {
+        if (!_contextEdgeServices.Remove(edgeService)) return; // it has been closed
+      }
+
       edgeService.Close();
     }
 
@@ -991,13 +1009,13 @@ namespace FeatureHubSDK
         if (_closed) return;
         _closed = true;
         edgeService = _edgeService;
-        contexts = _contextEdgeServices.Concat(_leftOpen.Where(e => e != edgeService)).ToList();
+        contexts = _contextEdgeServices.Concat(_leftOpen).Where(e => e != edgeService).Distinct().ToList();
         _contextEdgeServices.Clear();
         _leftOpen.Clear();
       }
 
-      foreach (var context in contexts) context.CloseForGood();
-      edgeService?.CloseForGood();
+      foreach (var context in contexts) context.CloseSafely();
+      edgeService?.CloseSafely();
       await CloseStores().ConfigureAwait(false);
     }
 
@@ -1015,7 +1033,7 @@ namespace FeatureHubSDK
       if (attached == null) return;
 
       await attached.ConfigureAwait(false);
-      foreach (var store in _attached)
+      foreach (var store in _attached.Distinct().ToList())
       {
         try
         {

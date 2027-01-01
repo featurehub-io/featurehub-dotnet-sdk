@@ -41,6 +41,7 @@ namespace FeatureHubSDK
     private Task _contextRequest = Task.CompletedTask;
     private bool _contextFetched;
     private bool _contextAsked; // a request for the context has finished, whether or not it worked
+    private bool _hasSucceeded; // for any context
     private string _header;
     private FeatureHubRepository.ContextOf _for; // what _header was asked for. A later one can have the same header
     private string _etag;
@@ -203,15 +204,15 @@ namespace FeatureHubSDK
 
     /// <summary>
     /// The application initialises again. With an interval of 0 the next Poll asks once more if no request has succeeded, as
-    /// nothing else would. With a server-evaluated key building the context does that.
+    /// nothing else would. With a server-evaluated key it is for the user's current context.
     /// </summary>
     /// <returns>whether it will</returns>
     internal bool InitialisedAgain()
     {
       lock (_lock)
       {
-        if (_closed || Finished || SendsContext || _configuredInterval > TimeSpan.Zero) return false;
-        if (_start == null || !_firstRequest.IsCompleted || _contextFetched) return false;
+        if (_closed || Finished || _configuredInterval > TimeSpan.Zero) return false;
+        if (_start == null || !_firstRequest.IsCompleted || !_contextRequest.IsCompleted || _hasSucceeded) return false;
         _start = null;
         _contextAsked = false;
         return true;
@@ -283,7 +284,8 @@ namespace FeatureHubSDK
         if (isNew) (_repository as FeatureHubRepository)?.ContextChanging(header);
       }
 
-      var change = Change(header);
+      var change = Change(header, out var unwanted);
+      unwanted?.Cancel(); // not with the lock
       return change.IsCompleted ? change : UntilNewest(change);
     }
 
@@ -297,8 +299,10 @@ namespace FeatureHubSDK
       }
     }
 
-    private Task Change(string header)
+    /// <param name="unwanted">what is being fetched, if it no longer is, to be cancelled without the lock</param>
+    private Task Change(string header, out CancellationTokenSource unwanted)
     {
+      unwanted = null;
       header = header ?? "";
       bool answered;
 
@@ -322,7 +326,7 @@ namespace FeatureHubSDK
           _contextFetched = _contextAsked = false;
           // even if this context comes back, its features have to be sent again
           _etag = _etagRequest = null;
-          _context.Cancel(); // what is being fetched is no longer wanted
+          unwanted = _context;
           _context = new CancellationTokenSource();
           var request = _contextRequest = Task.Run(() => Request(true, true));
 
@@ -391,6 +395,7 @@ namespace FeatureHubSDK
 
         lock (_lock)
         {
+          _hasSucceeded |= succeeded;
           _lastFinished = _clock.Elapsed;
           // after a failure, wait as long again before trying
           if (context == _context.Token)
@@ -436,7 +441,22 @@ namespace FeatureHubSDK
           }
         }
 
-        using (var response = await _http.SendAsync(request, cancel).ConfigureAwait(false))
+        string answer = null;
+        using (var response = await SdkHttp.Send(async client =>
+               {
+                 var received = await _http.SendAsync(request, client).ConfigureAwait(false);
+                 try
+                 {
+                   var code = (int) received.StatusCode;
+                   if (code == 200 || IsStale(code)) answer = await received.Content.ReadAsStringAsync().ConfigureAwait(false);
+                   return received;
+                 }
+                 catch (Exception)
+                 {
+                   received.Dispose();
+                   throw;
+                 }
+               }, cancel, unwanted => unwanted.Dispose()).ConfigureAwait(false))
         {
           var status = (int) response.StatusCode;
           if (status == 304)
@@ -445,7 +465,7 @@ namespace FeatureHubSDK
           }
           else if (status == 200 || IsStale(status))
           {
-            var body = Decode(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
+            var body = Decode(answer);
             cancel.ThrowIfCancellationRequested();
             Apply(response, body, url, context, receiver);
             if (IsStale(status))
@@ -487,7 +507,7 @@ namespace FeatureHubSDK
     {
       lock (_lock)
       {
-        if (context.IsCancellationRequested) return; // it has changed
+        if (context.IsCancellationRequested || context != _context.Token) return; // it has changed
 
         _etag = response.Headers.TryGetValues("ETag", out var etags) ? etags.First() : body.Etag;
         _etagRequest = url;

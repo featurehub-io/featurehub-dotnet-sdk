@@ -1224,7 +1224,8 @@ namespace FeatureHubTest
           Assert.That(making.Wait(TimeSpan.FromSeconds(5)));
           var replaces = new Thread(() => config.EdgeService = newer);
           replaces.Start();
-          await Task.Delay(10);
+          // it waits for the connection being made, having seen which one there was
+          await Eventually(() => (replaces.ThreadState & ThreadState.WaitSleepJoin) != 0);
           goOn.Set();
           replaces.Join();
           await first.WaitAsync(TimeSpan.FromSeconds(5));
@@ -1367,18 +1368,54 @@ namespace FeatureHubTest
       {
         var config = Track(new EdgeFeatureHubConfig(Server.Url, ServerKey));
         var context = await config.NewContext().UserKey("ling").Attr("plan", "free").Build();
+        // made before, as it waits for a connection that is being made
+        var changed = config.NewContext().UserKey("ling").Attr("plan", "paid");
+        var repository = (FeatureHubRepository) config.Repository;
         slow = true;
         config.EdgeService = null;
         var read = Task.Run(() => context["pastry"].StringValue);
         Assert.That(begun.Wait(TimeSpan.FromSeconds(5)));
-        var changes = Task.Run(() => config.NewContext().UserKey("ling").Attr("plan", "paid").Build());
-        if (whileMade) await Task.Delay(50);
+        var changes = Task.Run(() => changed.Build());
+        if (whileMade) await Eventually(() => repository.HeaderWanted == paid);
         else await changes.WaitAsync(TimeSpan.FromSeconds(5));
         goOn.Set();
         await read;
         await changes;
         await Eventually(() => applied.Last() == paid);
         Assert.That(config.NewContext()["pastry"].StringValue, Is.EqualTo("own " + paid));
+      });
+    }
+
+    // the one user's plan changes on two threads, and the connection hears of the last one first
+    [Test]
+    public async Task AConnectionToldOfThePlansInTheWrongOrderIsToldTheLastAgain()
+    {
+      const string paid = "plan=paid,userkey=ling";
+      using var begun = new ManualResetEventSlim();
+      using var goOn = new ManualResetEventSlim();
+      var applied = new ConcurrentQueue<string>();
+      var slow = false;
+      await WithConnectionsOfYourOwn((r, c) => new Applies(r, applied, () =>
+      {
+        if (!slow || begun.IsSet) return;
+        begun.Set();
+        goOn.Wait(TimeSpan.FromSeconds(5));
+      }), async () =>
+      {
+        var config = Track(new EdgeFeatureHubConfig(Server.Url, ServerKey));
+        Task<IClientContext> On(string plan) => config.NewContext().UserKey("ling").Attr("plan", plan).Build();
+        await On("free");
+        slow = true;
+        var first = Task.Run(() => On("trial"));
+        Assert.That(begun.Wait(TimeSpan.FromSeconds(5)));
+        await On("paid").WaitAsync(TimeSpan.FromSeconds(5));
+        goOn.Set();
+        await first.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.That(applied.Last(), Is.EqualTo(paid));
+        Assert.That(config.NewContext()["pastry"].StringValue, Is.EqualTo("own " + paid));
+        var told = applied.Count;
+        await On("paid");
+        Assert.That(applied.Count, Is.EqualTo(told));
       });
     }
 
@@ -1889,6 +1926,136 @@ namespace FeatureHubTest
       }
 
       await provider.ShutdownAsync();
+    }
+
+    private sealed class ClosesSlowly : IEdgeService, IFeatureStore
+    {
+      public Action Closing = () => { };
+      public int Closed;
+      public bool ClientEvaluation => true;
+      public bool IsRequiresReplacementOnHeaderChange => false;
+      public bool Connected => true;
+      public Task Attach(FeatureStoreTarget target) => Task.CompletedTask;
+      public Task ContextChange(string newHeader) => Task.CompletedTask;
+      public Task Poll() => Task.CompletedTask;
+
+      public void Close()
+      {
+        Closing();
+        Closed++;
+      }
+
+      Task IFeatureStore.Close()
+      {
+        Close();
+        return Task.CompletedTask;
+      }
+    }
+
+    // listeners-still-true, no_locks: closing what the application supplied can wait for a thread that uses the SDK
+    [Test]
+    public async Task ClosingWhatIsYoursCanWaitForAFlag([Values("store", "connection")] string what,
+      [Values("close", "provider", "set", "null", "mode", "made late")] string how)
+    {
+      if (what == "store" && how != "close" && how != "provider") return;
+      var hung = new ConcurrentQueue<string>();
+      var own = new ClosesSlowly();
+      async Task Test()
+      {
+        var config = how == "made late" ? Track(new EdgeFeatureHubConfig(Server.Url, ClientKey)) : Connect(ConnectionMode.PassivePolling, ClientKey);
+        own.Closing = () => OnAnotherThread(hung, () =>
+        {
+          _ = config.NewContext()["pastry"].StringValue;
+          _ = config.EdgeService;
+          return Task.CompletedTask;
+        });
+        if (what == "store") config.AddStore(own);
+        else if (how != "made late") config.EdgeService = own;
+        var provider = new FeatureHubProvider(config);
+        if (how != "made late") await provider.InitializeAsync(OpenFeature.Model.EvaluationContext.Empty).WaitAsync(TimeSpan.FromSeconds(1)).ContinueWith(_ => { });
+        if (how == "provider") await provider.ShutdownAsync();
+        else if (how == "set") { config.EdgeService = new ClosesSlowly(); config.EdgeService = null; own.Close(); }
+        else if (how == "null") config.EdgeService = null;
+        else if (how == "mode") config.UseActivePolling(TimeSpan.FromMinutes(1));
+        else await config.Close();
+        if (how == "made late") _ = config.EdgeService;
+      }
+
+      if (how == "made late") await WithConnectionsOfYourOwn((r, c) => own, Test);
+      else await Test();
+      Assert.That(own.Closed, Is.GreaterThanOrEqualTo(1));
+      Assert.That(hung, Is.Empty);
+    }
+
+    private sealed class TellsWhenCancelled : System.Net.Http.DelegatingHandler
+    {
+      public Action Cancelled = () => { };
+      public TellsWhenCancelled() : base(new System.Net.Http.SocketsHttpHandler {UseProxy = false}) { }
+
+      protected override async Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request, CancellationToken cancel)
+      {
+        using (cancel.Register(() => Cancelled())) return await base.SendAsync(request, cancel);
+      }
+    }
+
+    // the same for an HttpClient of the application's, when a request is cancelled
+    [Test]
+    public async Task CancellingARequestCanWaitForAFlag([Values] ConnectionMode mode, [Values("close", "plan")] string how)
+    {
+      Server.Handler = r => r.Header("x-featurehub").Contains("free") ? r.Hold() : r.Answer(200, Environment(Feature()));
+      var hung = new ConcurrentQueue<string>();
+      var handler = new TellsWhenCancelled();
+      using var http = new System.Net.Http.HttpClient(handler) {Timeout = Timeout.InfiniteTimeSpan};
+      var config = Config(ServerKey, new ConnectionOptions {HttpClient = http});
+      if (mode == ConnectionMode.Streaming) config.UseStreaming();
+      else if (mode == ConnectionMode.ActivePolling) config.UseActivePolling(TimeSpan.FromMinutes(1));
+      else config.UsePassivePolling(TimeSpan.FromMinutes(1));
+      var told = 0;
+      handler.Cancelled = () =>
+      {
+        OnAnotherThread(hung, () =>
+        {
+          _ = config.PollSafely(); // as a flag does
+          return Task.CompletedTask;
+        });
+        Interlocked.Increment(ref told);
+      };
+      var context = config.NewContext().UserKey("ling").Attr("plan", "free");
+      _ = context.Build();
+      await Eventually(() => Server.Requests.Length == 1);
+      await Task.Delay(50);
+      if (how == "close") await config.Close();
+      else _ = config.NewContext().UserKey("ling").Attr("plan", "paid").Build();
+      await Eventually(() => told == 1, "it is cancelled", 9000);
+      Assert.That(hung, Is.Empty);
+    }
+
+    [Test]
+    public async Task AListenerCanRemoveItselfAsItIsTold([Values("connection", "update")] string which)
+    {
+      var config = Connect(ConnectionMode.PassivePolling, ClientKey);
+      await config.Init();
+      var repository = (FeatureHubRepository) config.Repository;
+      IDisposable listening = null;
+      var told = 0;
+      void Once()
+      {
+        listening.Dispose();
+        Interlocked.Increment(ref told);
+      }
+
+      listening = which == "connection" ? config.AddConnectionEventListener(_ => Once()) : repository.AddFeatureUpdateListener(_ => Once());
+      for (long version = 2; version < 4; version++)
+      {
+        repository.UpdateFeature(new FeatureState("id-pastry", "pastry", false, version, FeatureValueType.STRING, "tofu"));
+        await Task.Delay(30);
+      }
+
+      repository.MarkEnvironmentStale();
+      repository.Notify(SSEResultState.Failure, null);
+      await Eventually(() => told > 0);
+      await Task.Delay(50);
+      Assert.That(told, Is.EqualTo(1));
     }
 
     private sealed class Applying : IEdgeService

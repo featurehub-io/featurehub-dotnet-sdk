@@ -820,6 +820,126 @@ namespace FeatureHubTest
       Assert.That(fwend[2].At - fwend[1].At, Is.GreaterThanOrEqualTo(TimeSpan.FromMilliseconds(95)));
     }
 
+    // single-context, own_wait: a plan FeatureHub never answers for uses up none of the next one's time
+    [Test]
+    public async Task EachContextHasAWaitOfItsOwn([Values("passive", "active", "streaming", "own")] string how, [Values(1, 3)] int reads)
+    {
+      var asked = new ConcurrentQueue<string>();
+      async Task Answer(string plan, Func<Task> answer)
+      {
+        asked.Enqueue(plan);
+        if (plan == "plan=paid") return;
+        if (plan == "plan=gold") await Task.Delay(700);
+        await answer();
+      }
+
+      Server.Handler = r =>
+      {
+        var plan = r.Header("x-featurehub") ?? "";
+        return Task.WhenAll(Answer(plan, async () =>
+        {
+          if (how != "streaming")
+          {
+            await Echo(r);
+            return;
+          }
+
+          await r.OpenStream();
+          await r.Event("features", $"[{Feature(value: $"\"{plan}\"")}]");
+        }), r.Hold());
+      };
+      var config = Config(ServerKey);
+      if (how == "streaming") config.UseStreaming();
+      else if (how == "active") config.UseActivePolling(TimeSpan.FromMinutes(1));
+      else config.UsePassivePolling(TimeSpan.FromMinutes(1));
+      if (how == "own")
+      {
+        config.EdgeService = new Telling(header =>
+        {
+          var receiver = config.Repository.ForContext(header);
+          return Answer(header, () =>
+          {
+            receiver.UpdateFeatures(new[] {new FeatureState("id-pastry", "pastry", false, 1, FeatureValueType.STRING, header)});
+            return Task.CompletedTask;
+          });
+        });
+      }
+
+      var provider = new FeatureHubProvider(config, new FeatureHubProviderOptions {WaitForReady = TimeSpan.FromSeconds(1)});
+      _providers.Add(provider);
+      await provider.InitializeAsync(OnPlan("free"));
+
+      var clock = Stopwatch.StartNew();
+      var paid = Enumerable.Range(0, reads).Select(_ => provider.ResolveStringValueAsync("pastry", "x", OnPlan("paid"))).ToList();
+      var gold = Enumerable.Range(0, 2).Select(_ => provider.ResolveStringValueAsync("pastry", "x", OnPlan("gold"))).ToList();
+      foreach (var read in paid) Assert.That((await read).ErrorType, Is.EqualTo(ErrorType.ProviderNotReady));
+      Assert.That(clock.Elapsed.TotalSeconds, Is.InRange(0.95, 1.6), "they share one wait");
+      foreach (var read in gold) Assert.That((await read).Value, Is.EqualTo("plan=gold"));
+      Assert.That(asked, Is.EqualTo(new[] {"plan=free", "plan=paid", "plan=gold"}));
+    }
+
+    private sealed class Telling : IEdgeService
+    {
+      private readonly Func<string, Task> _change;
+      public Telling(Func<string, Task> change) => _change = change;
+      public bool ClientEvaluation => false;
+      public bool IsRequiresReplacementOnHeaderChange => false;
+      public Task ContextChange(string newHeader) => _change(newHeader);
+      public Task Poll() => Task.CompletedTask;
+
+      public void Close()
+      {
+      }
+    }
+
+    // one of the reads that share a wait is given up, and then all of them
+    [Test]
+    public async Task AReadThatIsCancelledLeavesTheOthersWaiting([Values] bool all)
+    {
+      Server.Handler = async r =>
+      {
+        if (r.Header("x-featurehub") == "plan=paid") await Task.Delay(300);
+        await Echo(r);
+      };
+      var provider = await Provide(Polling(ServerKey), 5000);
+      await provider.ResolveStringValueAsync("pastry", "x", OnPlan("free"));
+      using var cancel = new CancellationTokenSource();
+      var cancelled = provider.ResolveStringValueAsync("pastry", "x", OnPlan("paid"), cancel.Token);
+      var other = provider.ResolveStringValueAsync("pastry", "x", OnPlan("paid"), all ? cancel.Token : default);
+      var gold = provider.ResolveStringValueAsync("pastry", "x", OnPlan("gold"));
+      cancel.CancelAfter(100);
+      Assert.CatchAsync<OperationCanceledException>(() => cancelled);
+      if (all) Assert.CatchAsync<OperationCanceledException>(() => other);
+      else Assert.That((await other).Value, Is.EqualTo("plan=paid"));
+      Assert.That((await gold.WaitAsync(TimeSpan.FromSeconds(3))).Value, Is.EqualTo("plan=gold"));
+    }
+
+    // context-changed-by-a-listener, overtaken
+    [Test]
+    public async Task AReadOvertakenByAnotherContextNeverHasItsValue([Values("read", "build as it arrives", "build as it is asked for")] string how)
+    {
+      Server.Handler = Echo;
+      var config = Polling(ServerKey);
+      var provider = await Provide(config, 4000);
+      await provider.ResolveStringValueAsync("pastry", "x", OnPlan("free"));
+      Task<ResolutionDetails<string>> gold = null;
+      Task built = null;
+      config.Repository.ReadynessHandler += (sender, now) =>
+      {
+        if (gold != null || built != null || now != (how == "build as it is asked for" ? Readyness.Stale : Readyness.Ready)) return;
+        if (how == "read") gold = provider.ResolveStringValueAsync("pastry", "x", OnPlan("gold"));
+        else built = config.NewContext().Attr("plan", "gold").Build();
+      };
+      var clock = Stopwatch.StartNew();
+      var paid = await provider.ResolveStringValueAsync("pastry", "x", OnPlan("paid"));
+      Assert.That((paid.Value, paid.ErrorType), Is.EqualTo(("plan=paid", ErrorType.None)).Or.EqualTo(("x", ErrorType.ProviderNotReady)));
+      Assert.That(clock.Elapsed.TotalSeconds, Is.LessThan(2), "it does not wait for what will not come");
+      await Eventually(() => gold != null || built != null);
+      if (gold != null) Assert.That((await gold).Value, Is.EqualTo("plan=gold"));
+      else await built;
+      Assert.That((await provider.ResolveStringValueAsync("pastry", "x", OnPlan("gold"))).Value, Is.EqualTo("plan=gold"));
+    }
+
     // waiting-zero-interval: nothing asks again, so there is nothing to wait for
     [Test]
     public async Task PollingOnceDoesNotWaitForAContextWhoseRequestFailed([Values] bool active,

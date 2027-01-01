@@ -6,6 +6,7 @@ using System.Net.Http;
 using System.Net.Sockets;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace FeatureHubSDK
 {
@@ -177,6 +178,46 @@ namespace FeatureHubSDK
     // a redirect is not a valid answer to a request for a stream
     private static readonly Lazy<HttpClient> StreamingClient =
       new Lazy<HttpClient>(() => Create(new HttpClientHandler {AllowAutoRedirect = false}));
+
+    /// <summary>
+    /// Makes a request, until it is cancelled. The HttpClient can be the application's own. That may ignore being cancelled, so
+    /// the request is abandoned, and it may wait for a flag as it is told, so nothing waits for that.
+    /// </summary>
+    /// <param name="unwanted">disposes of an answer that comes after that</param>
+    public static async Task<T> Send<T>(Func<CancellationToken, Task<T>> send, CancellationToken cancel, Action<T> unwanted)
+    {
+      cancel.ThrowIfCancellationRequested();
+      var client = new CancellationTokenSource(); // not disposed of, as it can still be telling the client
+      var abandoned = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      using (cancel.Register(() =>
+      {
+        abandoned.TrySetResult(true);
+        Task.Run(() => Cancel(client));
+      }))
+      {
+        var sent = Task.Run(() => send(client.Token)); // it may not even return until there is an answer
+        if (await Task.WhenAny(sent, abandoned.Task).ConfigureAwait(false) == sent) return await sent.ConfigureAwait(false);
+
+        _ = sent.ContinueWith(t =>
+        {
+          if (t.Status == TaskStatus.RanToCompletion) unwanted(t.Result);
+          else _ = t.Exception; // nobody is left to tell
+        }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        throw new OperationCanceledException(cancel);
+      }
+    }
+
+    private static void Cancel(CancellationTokenSource client)
+    {
+      try
+      {
+        client.Cancel();
+      }
+      catch (Exception e)
+      {
+        Log.Warn(typeof(SdkHttp), $"featurehub: the HttpClient failed as a request was cancelled: {Describe(e)}");
+      }
+    }
 
     public static HttpClient Polling => PollingClient.Value;
     public static HttpClient Streaming => StreamingClient.Value;

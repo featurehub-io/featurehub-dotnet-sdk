@@ -60,13 +60,17 @@ if (await client.GetBooleanValueAsync("new-checkout", false, context)) {
   that is for the same user: once the provider knows who that is, from its context or the first evaluation, initialising it
   with no targeting key, or another one, fails and makes no request. Once it is running, initialising it with no targeting key
   changes nothing, and nor does doing so with the same user's changed attributes: the next evaluation fetches their features.
+  With a polling interval of 0 either makes one more request, for the user's current context, if none of the connection's has succeeded.
 - With a server-evaluated key, a configuration you have already built a context with is for that user. The provider then starts
   with that context if you give it no targeting key, and fails to initialise with another user's.
 
 There is an example ASP.NET server in the [`ToDoWebApiOpenFeature`](https://github.com/featurehub-io/featurehub-dotnet-sdk/tree/master/ToDoWebApiOpenFeature) folder.
 
 With a server-evaluated key only one context's features are held at a time. When that user's
-context changes, the next evaluation fetches its features and waits for them. If you have more than one user you must use
+context changes, the next evaluation fetches its features and waits for them, for as long as `WaitForReady`. An evaluation that
+first has to wait for an earlier context's features can take longer than that, as each context has a wait of its own. If the
+context changes again before a flag is read you get your default straight away, with a `PROVIDER_NOT_READY` error. Evaluations take their
+turn, so an event handler or listener must not wait for one, on its own thread or another. It can start one. If you have more than one user you must use
 a client-evaluated key: the first evaluation (or the context you initialise with, if it has a targeting key) says who the user
 is, and any with another targeting key, or without one, gives your default and an `INVALID_CONTEXT` error. So give the targeting
 key with every evaluation, or in OpenFeature's global context: if the first has none then the user is anonymous, and your real
@@ -135,9 +139,11 @@ There is an example in the [`ToDoWebApi`](https://github.com/featurehub-io/featu
 The interval is at least 5 seconds, or 0 to get the features once only. FeatureHub can set a different interval.
 
 Calling `config.Init()` again keeps the connection you have. With passive polling it makes one request if the interval has passed,
-with the user's current context if the key is server-evaluated. With a client-evaluated key and an interval of 0 it makes one more
-if none has succeeded yet, and so does initialising the OpenFeature provider again. Otherwise it makes none. Building the same context again does the
-same, but does not wait for the request.
+with the user's current context if the key is server-evaluated. With an interval of 0 it makes one more if none of this connection's
+has succeeded yet, and so does initialising the OpenFeature provider again. Otherwise it makes none.
+
+With a server-evaluated key, building the same context again does the same, but does not wait for the request. With a client-evaluated
+key, building a context never makes a request.
 
 An application can find out that it will get no more updates:
 
@@ -213,11 +219,14 @@ arrive after the context has changed again are then ignored, not taken for the n
 the first time it is needed the SDK calls `ContextChange` with your user's current context, in place of `Poll`. If that fails
 it is not called again until you `Build()` the context, or an OpenFeature evaluation has other attributes. Once your connection
 has brought a full set of features for the context, even an empty one, building the same context again calls `Poll` instead, and does
-not wait for it. If you name a source when you give the repository features, use `FeatureSources.Edge`. A name that ends in `-store`
-is taken for a feature store's.
+not wait for it. If you name a source when you give the repository features, use `FeatureSources.Edge`. Never use a name
+that ends in `-store`: the features would be taken for a feature store's, and not for FeatureHub's answer.
 
 If your connection is replaced while it is still being made (by your own code, in its constructor), say nothing more from it. The SDK
 cannot tell which connection reported something, so it would take that for the newer one's.
+
+The SDK waits for your code that makes a connection: your `FeatureHubConfig.defaultEdgeProvider`, and your connection's constructor.
+Neither must wait for another thread that uses the same configuration, as that thread can be waiting for the connection.
 
 ## Rollout strategies
 FeatureHub supports rollout strategies that are applied to individual feature values in a specific environment. This includes support of preset rules, e.g. per **_user key_**, **_country_**, **_device type_**, **_platform type_** as well as **_percentage splits_** rules and custom rules that you can create according to your application needs.
@@ -377,6 +386,10 @@ connection to FeatureHub, to override some of its features. Write your own with 
 
 A feature store of your own must name its source when it gives the repository features, and that name must end in `-store`:
 `repository.UpdateFeatures(features, "my-cache-store")`, say. With any other name its features are taken for FeatureHub's.
+
+`config.Init()`, and initialising the OpenFeature provider, wait for each store's `Attach`, which loads its features. So `Attach`, and
+what it uses to connect, must not wait for another thread that is doing either. Closing the configuration waits for `Attach` to
+finish, and closes each store and connection once. One that fails to close is logged, and the rest are still closed.
 
 ## Serving features to your own clients
 
@@ -544,7 +557,7 @@ So a full diagnostic, as we have in our ASP.NET example looks like this:
 ```
 
 You can connect it to the logger of your choice. A logger must not wait for another thread that uses the SDK, as the SDK can hold a
-lock while it logs.
+lock while it logs. One that blocks can also hold up a request, or a retry, that has yet to be sent.
 
 The SDK keeps API keys, the user's context, passwords and URLs with any of these out of what it logs. It cannot do so for a client
 that you give it. What that logs, and what an error's stack trace or a trace can reach through it, is your application's

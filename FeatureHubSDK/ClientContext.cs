@@ -272,7 +272,7 @@ namespace FeatureHubSDK
 
         if (_currentEdgeService != null && _currentEdgeService.IsRequiresReplacementOnHeaderChange)
         {
-          _currentEdgeService.Close();
+          _currentEdgeService.CloseSafely();
           _currentEdgeService = null;
           _replaces = !SharesConnection;
         }

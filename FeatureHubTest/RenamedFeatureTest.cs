@@ -30,7 +30,7 @@ namespace FeatureHubTest
     private static FeatureState State(string id, long version, string key, string value = "tofu", string strategies = null) =>
       SpecVectorsTest.State(id, version, key, value, strategies: strategies);
 
-    private string Held() => string.Join(" ", new[] {"old", "new", "other"}.Where(_repository.Exists)
+    private string Held() => string.Join(" ", new[] {"old", "new", "other", "third"}.Where(_repository.Exists)
       .Select(k => $"{k}:{_repository[k].StringValue}"));
 
     private void Hold(params FeatureState[] features)
@@ -174,6 +174,57 @@ namespace FeatureHubTest
       FromStore(true, changedFirst ? stored : stored.Reverse().ToArray());
       Assert.That(Held(), Is.EqualTo("new:newer other:two"));
       Assert.That(_told, Is.EquivalentTo(new[] {"new=newer", "changed new"}));
+    }
+
+    // key_in_use: one that is ignored still counts as in the store's set, so what is held of it is kept
+    [Test]
+    public void AFeatureIgnoredAsItsNewKeyIsInUseIsKeptUnderItsOwn([Values] bool withAnother, [Values(0, 1, 2)] int first)
+    {
+      Hold(State("1", 2, "new", "ling"), State("2", 1, "other", "orm"));
+      var stored = new[] {State("1", 1, "old", "ling"), State("2", 2, "new", "orm two"), State("3", 1, "new", "fiona")}
+        .Take(withAnother ? 3 : 2).ToList();
+      FromStore(true, stored.Skip(first).Concat(stored.Take(first)).ToArray());
+      Assert.That(Held(), Is.EqualTo("new:ling other:orm"));
+      Assert.That(_told, Is.Empty);
+    }
+
+    // renamed-feature-store, with two others under the key
+    [Test]
+    public void EveryOtherFeatureUnderAKeyInUseIsIgnored([Values(1, 2)] int version, [Values(0, 1, 2)] int first, [Values] bool reversed)
+    {
+      Hold(State("1", 2, "new", "ling"), State("2", 1, "other", "orm"), State("3", 1, "third", "fiona"));
+      var stored = new[] {State("1", 1, "old", "x"), State("2", 2, "new", "y"), State("3", version, "new", "z")};
+      var set = stored.Skip(first).Concat(stored.Take(first));
+      FromStore(true, (reversed ? set.Reverse() : set).ToArray());
+      Assert.That(Held(), Is.EqualTo("new:ling other:orm third:fiona"));
+      Assert.That(_told, Is.Empty);
+    }
+
+    [Test]
+    public void AStoresSetCanHaveAnOldCopyTwice()
+    {
+      Hold(State("1", 2, "new", "ling"));
+      FromStore(true, State("1", 1, "old"), State("1", 2, "other"), State("2", 1, "new", "orm"));
+      Assert.That(Held(), Is.EqualTo("new:ling"));
+      Assert.That(_told, Is.Empty);
+    }
+
+    [Test]
+    public void TheNewestOfTwoCopiesInAStoresSetIsUsed([Values] bool newestFirst, [Values("old", "older")] string key)
+    {
+      Hold(State("1", 2, "new", "ling"), State("2", 1, "other", "orm"));
+      var set = new[] {State("1", 1, key, "x"), State("2", 1, "other", "orm"), State("1", 3, "old", "kwong")};
+      FromStore(true, newestFirst ? set.Reverse().ToArray() : set);
+      Assert.That(Held(), Is.EqualTo("old:kwong other:orm"));
+    }
+
+    // update_rule_other_feature: a store adds to the end, an application's own too
+    [Test]
+    public void TheLastInAStoresSetIsTaken([Values(FeatureSources.Redis, "my-cache-store")] string source, [Values] bool newerFirst)
+    {
+      var set = new[] {State("1", 5, "new", "ling"), State("2", 1, "new", "orm")};
+      _repository.UpdateFeatures(newerFirst ? set : set.Reverse().ToArray(), source);
+      Assert.That(Held(), Is.EqualTo(newerFirst ? "new:orm" : "new:ling"));
     }
 
     // renamed-feature-store, every set of old copies, with keys held twice

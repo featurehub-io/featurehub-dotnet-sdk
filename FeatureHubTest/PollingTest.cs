@@ -755,7 +755,7 @@ namespace FeatureHubTest
       if (stored) await provider.InitializeAsync(OpenFeature.Model.EvaluationContext.Empty);
       else Assert.CatchAsync(() => provider.InitializeAsync(OpenFeature.Model.EvaluationContext.Empty));
       await Eventually(() => Server.Requests.Length == 1);
-      await Task.Delay(50);
+      await ((PollingEdgeService) config.EdgeService).OnlyRequest.WaitAsync(TimeSpan.FromSeconds(5));
       if (stored) Assert.That(await Read(), Is.EqualTo("stored"));
       Assert.That(Server.Requests.Length, Is.EqualTo(1));
 
@@ -1114,16 +1114,21 @@ namespace FeatureHubTest
     public async Task ConnectingAsAContextIsBuiltAsksOnceForIt([Values] bool active, [Values(0, 60000)] int interval,
       [Values(200, 503)] int status)
     {
+      // so that it has not failed before the build asks, which would rightly ask again
+      var hasAsked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
       Server.Handler = async r =>
       {
-        await Task.Delay(100); // so that it has not failed before the build asks, which would rightly ask again
+        await hasAsked.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await r.Answer(status, Environment());
       };
       for (var i = 0; i < 30; i++)
       {
         var config = Mode(Config(ServerKey), active ? ConnectionMode.ActivePolling : ConnectionMode.PassivePolling, Ms(interval));
+        hasAsked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var connecting = config.Init();
-        await config.NewContext().Attr("plan", $"uni{i}").Build();
+        var building = config.NewContext().Attr("plan", $"uni{i}").Build();
+        hasAsked.SetResult(true);
+        await building;
         await connecting;
       }
 

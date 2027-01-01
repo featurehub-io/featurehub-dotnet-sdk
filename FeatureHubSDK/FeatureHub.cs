@@ -691,12 +691,15 @@ namespace FeatureHubSDK
         // whatever the versions, the first set for a new context replaces all of the last one's
         var isNewContext = HoldsLastContexts;
         var applies = isNewContext ? Replaces.Everything : replaces;
+        var isStoresCopy = IsStoresCopy(applies, source);
+        // an old copy of a feature says nothing if there is a newer one with it
+        var current = isStoresCopy ? NewestOfEach(states) : states;
         // before one is chosen for each key, as another feature can have the key that one of these gave up
-        var outOfDate = IsStoresCopy(applies, source) ? RenamedSince(states) : new HashSet<FeatureState>();
+        var outOfDate = isStoresCopy ? RenamedSince(current) : new HashSet<FeatureState>();
         // Several environments can have the same key: the highest version is used, then the last. A store is for one,
         // and adds to the end, so its last is the one made again.
         var byKey = new Dictionary<string, FeatureState>();
-        foreach (var feature in states.Where(f => !outOfDate.Contains(f)))
+        foreach (var feature in current.Where(f => !outOfDate.Contains(f)))
         {
           if (replaces != Replaces.OtherFeatures || !byKey.TryGetValue(feature.Key, out var other) ||
               feature.VarVersion >= other.VarVersion)
@@ -1060,14 +1063,32 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
-    /// Those that are held under another key, and are no newer.
+    /// Without any that the same feature is newer than, in the order they came.
     /// </summary>
-    private HashSet<FeatureState> RenamedSince(IEnumerable<FeatureState> features)
+    private static List<FeatureState> NewestOfEach(IReadOnlyCollection<FeatureState> features)
+    {
+      var newest = new Dictionary<string, long>();
+      foreach (var feature in features.Where(f => !string.IsNullOrEmpty(f.Id)))
+      {
+        if (!newest.TryGetValue(feature.Id, out var version) || feature.VarVersion > version) newest[feature.Id] = feature.VarVersion;
+      }
+
+      return features.Where(f => string.IsNullOrEmpty(f.Id) || f.VarVersion == newest[f.Id]).ToList();
+    }
+
+    /// <summary>
+    /// Those that are held under another key, and are no newer. And any with the key that one of those is held under, as it
+    /// is still in use: they are ignored too, though they count as in the set.
+    /// </summary>
+    private HashSet<FeatureState> RenamedSince(IReadOnlyCollection<FeatureState> features)
     {
       var held = HeldById();
-      return new HashSet<FeatureState>(features.Where(f => !string.IsNullOrEmpty(f.Id) &&
+      var renamed = new HashSet<FeatureState>(features.Where(f => !string.IsNullOrEmpty(f.Id) &&
         held.TryGetValue(f.Id, out var holder) && f.VarVersion <= holder.State.VarVersion &&
         !(_features.TryGetValue(f.Key, out var sameKey) && sameKey.State?.Id == f.Id)));
+      var inUse = new HashSet<string>(renamed.Select(f => held[f.Id].State.Key));
+      renamed.UnionWith(features.Where(f => inUse.Contains(f.Key) && _features[f.Key].State.Id != f.Id));
+      return renamed;
     }
 
     /// <summary>
@@ -1420,7 +1441,8 @@ namespace FeatureHubSDK
         state = _hasFeatures && ContextWanted?.Header == header && _featuresContext?.Header == header &&
                 (_readyness == Readyness.Ready || StoppedForGood || _startsAfresh && (ContextWanted == _contextHeldFor || !HoldsLastContexts))
           ? ContextState.Held
-          : StoppedForGood ? ContextState.Unavailable
+          // or a listener, say, has changed it to another since
+          : StoppedForGood || ContextWanted != null && ContextWanted.Header != header ? ContextState.Unavailable
           : ContextState.Waiting;
         if (state == ContextState.Held && _features.TryGetValue(key, out var holder)) feature = holder.State;
         return state != ContextState.Waiting;

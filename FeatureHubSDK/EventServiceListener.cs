@@ -71,6 +71,21 @@ namespace FeatureHubSDK
     }
 
     /// <summary>
+    /// The same, for what there is more to do after. One of the application's own that fails to close is logged.
+    /// </summary>
+    internal static void CloseSafely(this IEdgeService edge)
+    {
+      try
+      {
+        edge.CloseForGood();
+      }
+      catch (Exception e)
+      {
+        Log.Exception(edge, "featurehub: a connection failed to close", e);
+      }
+    }
+
+    /// <summary>
     /// Null for a connection of the application's own.
     /// </summary>
     internal static FeatureHubRepository.Replacement ReplacementOf(IEdgeService edge) =>
@@ -196,11 +211,16 @@ namespace FeatureHubSDK
         if (isNew) (_repository as FeatureHubRepository)?.ContextChanging(newHeader);
       }
 
+      CancellationTokenSource unwanted;
+      Task change;
       lock (_lock)
       {
-        var change = Change(newHeader ?? "");
-        return change.IsCompleted ? change : UntilNewest(change, _arrived);
+        change = Change(newHeader ?? "", out unwanted);
+        if (!change.IsCompleted) change = UntilNewest(change, _arrived);
       }
+
+      unwanted?.Cancel(); // not with the lock
+      return change;
     }
 
     private async Task UntilNewest(Task change, TaskCompletionSource<bool> arrived)
@@ -217,8 +237,10 @@ namespace FeatureHubSDK
       }
     }
 
-    private Task Change(string newHeader)
+    /// <param name="unwanted">the last stream, if it is replaced, to be cancelled without the lock</param>
+    private Task Change(string newHeader, out CancellationTokenSource unwanted)
     {
+      unwanted = null;
       lock (_lock)
       {
         // a listener told that the context changes can have changed it again by now, which is then what is wanted
@@ -231,7 +253,7 @@ namespace FeatureHubSDK
           _header = newHeader;
           _arrived.TrySetResult(true); // nothing more will arrive for the last context: see UntilNewest
           _arrived = NewSignal();
-          _connection?.Cancel();
+          unwanted = _connection;
           Connect();
           return _arrived.Task;
         }
@@ -242,12 +264,15 @@ namespace FeatureHubSDK
 
     public void Close()
     {
+      CancellationTokenSource unwanted;
       lock (_lock)
       {
         _closed = true;
-        _connection?.Cancel();
+        unwanted = _connection;
         _arrived.TrySetResult(true);
       }
+
+      unwanted?.Cancel(); // not with the lock
     }
 
     private void Connect()
@@ -395,8 +420,9 @@ namespace FeatureHubSDK
             Log.Info(this, $"featurehub: opening a stream to {_owner._host.ForMessages}");
             if (_owner._connectTimeout > TimeSpan.Zero) stop.CancelAfter(_owner._connectTimeout);
 
-            using (var response = await _owner._http
-                     .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stop.Token).ConfigureAwait(false))
+            using (var response = await SdkHttp.Send(
+                     client => _owner._http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, client), stop.Token,
+                     unwanted => unwanted.Dispose()).ConfigureAwait(false))
             {
               var status = (int) response.StatusCode;
               if (status != 200)
